@@ -105,12 +105,20 @@ posts it. Use the ledger and trial balance to verify posting, and create a
 separate reversing draft to correct posted entries. Controllers can lock posted
 periods after outstanding drafts have been resolved.
 
-The first staging slice uses the general ledger in USD. The staged catalog entry
-is for fictional-data testing. Accounts payable and receivable, multi-account
-reconciliation, expense and payroll imports and accountant handoffs are part of
-the remaining issue #88 scope.
+Ledgerwell tracks USD receivables and payables, partial payments, credits,
+bank statements and posted bank matches. Import grouped journal rows from a
+payroll or expense source for independent approval. Run company statements and
+department profit and loss. Review external sales-tax amounts and flagged
+contractor payments with the accountant. Pilot-specific tax treatment and
+system-of-record acceptance are tracked in Clone Lab issue #88.
 
 Use `node .neander/migrate.mjs` with an isolated Postgres database for local work.
 Managed Publish uses the locked Drizzle migration profile and Identity Platform.
 For local browser testing, configure a dedicated Firebase Auth emulator tenant,
 the loopback origin and a local setup key. Never reuse those inputs in staging.
+
+For the local accounting integration walkthrough, migrate a fresh Postgres
+database, start the app with a dedicated Identity Platform emulator tenant,
+and set `LEDGERWELL_TEST_ORIGIN` and `COMPANY_SETUP_KEY` before running
+`node scripts/verify-daily-books.mjs`. The fixture replays two closes and
+compares receivables, payables and company statements to expected totals.

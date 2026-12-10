@@ -2,6 +2,47 @@
   "version": "7",
   "dialect": "postgresql",
   "entries": [
-    { "idx": 0, "version": "7", "when": 1796907000000, "tag": "0000_ledger", "breakpoints": false }
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1796907000000,
+      "tag": "0000_ledger",
+      "breakpoints": false
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1796907100000,
+      "tag": "0001_bank_statements",
+      "breakpoints": false
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796907200000,
+      "tag": "0002_open_items",
+      "breakpoints": false
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796907300000,
+      "tag": "0003_journal_batches",
+      "breakpoints": false
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796907400000,
+      "tag": "0004_departments_and_us",
+      "breakpoints": false
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796907500000,
+      "tag": "0005_private_attachments",
+      "breakpoints": false
+    }
   ]
 }

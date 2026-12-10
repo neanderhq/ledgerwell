@@ -13,7 +13,7 @@ secrets:
 x-neander:
   contract_version: 2
   managed_services:
-    web: [auth]
+    web: [auth, storage]
   migration: nextjs-drizzle
   ingress:
     service: web
