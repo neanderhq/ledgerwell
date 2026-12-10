@@ -95,3 +95,22 @@ review and GitHub auto-merge after the initial commit and branch protections are
 in place. Run the command with an organization account that can set repository
 properties. If enrollment fails after creation, inspect the existing project
 and use `protect --repo OWNER/NAME --clone-lab` to finish setup.
+
+## Ledgerwell
+
+Set up the controller using the workspace setup key supplied through Neander.
+A controller can create named finance accounts and choose preparer or reviewer
+access. A preparer makes a balanced, dated journal draft. A different reviewer
+posts it. Use the ledger and trial balance to verify posting, and create a
+separate reversing draft to correct posted entries. Controllers can lock posted
+periods after outstanding drafts have been resolved.
+
+The first staging slice uses the general ledger in USD. The staged catalog entry
+is for fictional-data testing. Accounts payable and receivable, multi-account
+reconciliation, expense and payroll imports and accountant handoffs are part of
+the remaining issue #88 scope.
+
+Use `node .neander/migrate.mjs` with an isolated Postgres database for local work.
+Managed Publish uses the locked Drizzle migration profile and Identity Platform.
+For local browser testing, configure a dedicated Firebase Auth emulator tenant,
+the loopback origin and a local setup key. Never reuse those inputs in staging.
