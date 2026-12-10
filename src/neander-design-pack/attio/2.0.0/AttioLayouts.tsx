@@ -20,10 +20,10 @@ export function AttioWorkspace({ sidebar, header, children, navigationLabel = 'N
   const closeNavigation = () => {
     if (!navigationOpen) return;
     setNavigationOpen(false);
-    opener.current?.focus();
+    requestAnimationFrame(() => opener.current?.focus());
   };
   useEffect(() => {
-    if (navigationOpen) navigation.current?.focus();
+    if (navigationOpen) navigation.current?.querySelector<HTMLButtonElement>(".at-nav-row")?.focus();
   }, [navigationOpen]);
   useEffect(() => { setNavigationOpen(false); }, [navigationKey, navigationCollapsed]);
   return <div className={`at-workspace${navigationCollapsed ? ' is-navigation-collapsed' : ''}`}>
@@ -33,8 +33,8 @@ export function AttioWorkspace({ sidebar, header, children, navigationLabel = 'N
       onClick={(event) => { if ((event.target as Element).closest('.at-nav-row')) closeNavigation(); }}>
       {sidebar}
     </div>
-    {navigationOpen && <Button variant="ghost" size="sm" type="button" className="at-workspace__scrim" aria-label="Close navigation" onClick={closeNavigation} />}
-    <main className="at-workspace__main">
+    {navigationOpen && <Button variant="ghost" size="sm" type="button" className="at-workspace__scrim" aria-label="Close navigation" tabIndex={-1} onClick={closeNavigation} />}
+    <main className="at-workspace__main" inert={navigationOpen}>
       <div className="at-workspace__header">
         <AttioButton ref={opener} className="at-workspace__menu-button" variant="ghost" leadingIcon="panel" aria-label="Open navigation" aria-expanded={navigationOpen} onClick={() => setNavigationOpen(true)} />
         {header}

@@ -274,7 +274,7 @@ export default function Page() {
     initials: member.name.split(/\s+/).slice(0, 2).map(word => word[0]).join("").toUpperCase(),
     showHome: false,
     objects: [{
-      id: "journals", label: "Journals", singular: "journal", icon: "note",
+      id: "journals", label: "Journals", singular: "journal", icon: "note", selectable: false, customColumns: false,
       columns: [
         { key: "date", label: "Date", kind: "date", sortable: true, width: 155 },
         { key: "status", label: "Status", sortable: true, width: 120 },
@@ -282,7 +282,7 @@ export default function Page() {
       ],
       records, views: ["table"], emptyState: { title: "No journals", description: "Create a draft to start recording transactions." },
     }, {
-      id: "accounts", label: "Chart of accounts", singular: "account", icon: "company",
+      id: "accounts", label: "Chart of accounts", singular: "account", icon: "company", selectable: false, customColumns: false,
       columns: [{ key: "code", label: "Code", width: 100, sortable: true }, { key: "kind", label: "Type", width: 200, sortable: true }],
       records: accounts.map(account => ({ id: account.code, name: account.name, fields: { code: account.code, kind: account.kind } })),
     }],

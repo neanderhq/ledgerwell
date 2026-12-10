@@ -220,3 +220,10 @@
   .at-pack button[aria-label="Previous record"],
   .at-pack button[aria-label="Next record"] { min-width: 44px; min-height: 44px; }
 }
+
+@media (max-width: 720px) {
+  .at-pack button.at-framework__record-link,
+  .at-pack .at-collection-toolbar button,
+  .at-pack .at-filter-toolbar button,
+  .at-pack .at-data-table__sort { min-height: 44px; min-width: 44px; }
+}
