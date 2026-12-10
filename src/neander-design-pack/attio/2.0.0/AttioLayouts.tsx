@@ -23,7 +23,11 @@ export function AttioWorkspace({ sidebar, header, children, navigationLabel = 'N
     requestAnimationFrame(() => opener.current?.focus());
   };
   useEffect(() => {
-    if (navigationOpen) navigation.current?.querySelector<HTMLButtonElement>(".at-nav-row")?.focus();
+    if (!navigationOpen) return;
+    const frame = requestAnimationFrame(() => {
+      navigation.current?.querySelector<HTMLButtonElement>(".at-nav-row")?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
   }, [navigationOpen]);
   useEffect(() => { setNavigationOpen(false); }, [navigationKey, navigationCollapsed]);
   return <div className={`at-workspace${navigationCollapsed ? ' is-navigation-collapsed' : ''}`}>
