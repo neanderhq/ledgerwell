@@ -1,0 +1,143 @@
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { applicationDefault, getApps, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
+import { cookies } from "next/headers";
+import { db, transaction } from "./db";
+import { field, Problem } from "./http";
+import { seedAccounts, type Member, type Role } from "./ledger";
+
+const cookie = "ledgerwell_session";
+
+export function configuration() {
+  const { NEANDER_AUTH_PROJECT_ID: projectId, NEANDER_AUTH_TENANT_ID: tenantId, NEANDER_AUTH_API_KEY: apiKey } = process.env;
+  if (!projectId || !tenantId || !apiKey) throw new Problem(503, "Managed sign-in is unavailable.");
+  if (process.env.FIREBASE_AUTH_EMULATOR_HOST && !/^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(process.env.LEDGERWELL_ORIGIN ?? "")) {
+    throw new Error("An identity emulator cannot be used in hosted mode.");
+  }
+  return { projectId, tenantId, apiKey };
+}
+
+function tenantAuth() {
+  const { projectId, tenantId } = configuration();
+  const name = "ledgerwell";
+  const app = getApps().find(candidate => candidate.name === name) ??
+    initializeApp({ credential: applicationDefault(), projectId }, name);
+  return getAuth(app).tenantManager().authForTenant(tenantId);
+}
+
+function emailAddress(value: unknown) {
+  const email = field(value, "email address", 254).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Problem(400, "Enter a valid email address.");
+  return email;
+}
+
+function passwordValue(value: unknown, minimum: number) {
+  if (typeof value !== "string" || value.length < minimum || value.length > 128) {
+    throw new Problem(400, `Enter a password of ${minimum} to 128 characters.`);
+  }
+  return value;
+}
+
+export async function signedIn(): Promise<Member & { name: string; email: string; locked_through: string | null }> {
+  const token = (await cookies()).get(cookie)?.value;
+  if (!token) throw new Problem(401, "Sign in to continue.");
+  const decoded = await tenantAuth().verifyIdToken(token, true).catch((error: { code?: string }) => {
+    if (["auth/internal-error", "app/invalid-credential", "app/network-error"].includes(error.code ?? "")) throw error;
+    throw new Problem(401, "Sign in again to continue.");
+  });
+  const { rows } = await db().query(
+    `select m.uid,m.workspace_id,m.role,m.email,w.name,w.locked_through::text
+     from members m join workspaces w on w.id=m.workspace_id where m.uid=$1`, [decoded.uid]);
+  if (!rows[0] || !decoded.email || rows[0].email !== decoded.email.toLowerCase()) {
+    throw new Problem(403, "This account has no workspace access.");
+  }
+  return rows[0];
+}
+
+export async function signIn(body: Record<string, unknown>, secure: boolean) {
+  const email = emailAddress(body.email);
+  const password = passwordValue(body.password, 1);
+  const { tenantId, apiKey } = configuration();
+  const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+  const base = emulator ? `http://${emulator}/identitytoolkit.googleapis.com` : "https://identitytoolkit.googleapis.com";
+  const response = await fetch(`${base}/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email, password, tenantId, returnSecureToken: true }),
+    cache: "no-store",
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    if (response.status === 429) throw new Problem(429, "Too many attempts. Try again shortly.");
+    if (response.status >= 500) throw new Problem(503, "Managed sign-in is temporarily unavailable.");
+    throw new Problem(401, "Check your email and password.");
+  }
+  const result = await response.json();
+  if (typeof result.idToken !== "string" || typeof result.localId !== "string") throw new Problem(503, "Managed sign-in is unavailable.");
+  const member = await db().query("select 1 from members where uid=$1 and email=$2", [result.localId, email]);
+  if (!member.rowCount) throw new Problem(403, "This account has no workspace access.");
+  (await cookies()).set(cookie, result.idToken, { httpOnly: true, secure, sameSite: "strict", path: "/", maxAge: 3600 });
+  return { signedIn: true };
+}
+
+export async function signOut() {
+  (await cookies()).delete(cookie);
+  return { signedIn: false };
+}
+
+async function createIdentity(email: string, password: string) {
+  const { tenantId } = configuration();
+  const uid = `ledgerwell-${createHash("sha256").update(tenantId + "\0" + email).digest("hex")}`;
+  const auth = tenantAuth();
+  try {
+    await auth.createUser({ uid, email, password });
+  } catch (caught) {
+    const { code } = caught as { code?: string };
+    if (code !== "auth/uid-already-exists" && code !== "auth/email-already-exists") throw caught;
+    const existing = await auth.getUserByEmail(email);
+    if (existing.uid !== uid) throw new Problem(409, "This address belongs to another account.");
+    // The caller has already checked under lock that this identity has no membership.
+    // Recover if the provider created the account before the database committed.
+    await auth.updateUser(uid, { password });
+  }
+  return uid;
+}
+
+export async function setup(body: Record<string, unknown>) {
+  const key = field(body.key, "setup key", 512);
+  const configured = process.env.COMPANY_SETUP_KEY;
+  if (!configured) throw new Problem(503, "Workspace setup is unavailable.");
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  if (!timingSafeEqual(digest(key), digest(configured))) throw new Problem(403, "Workspace setup is unavailable.");
+  const email = emailAddress(body.email);
+  const name = field(body.name, "workspace name", 80);
+  const password = passwordValue(body.password, 12);
+  return transaction(async (client) => {
+    await client.query("select pg_advisory_xact_lock(77542305)");
+    if ((await client.query("select 1 from workspaces limit 1")).rowCount) throw new Problem(409, "This workspace has already been set up.");
+    const workspace = randomUUID();
+    const uid = await createIdentity(email, password);
+    await client.query("insert into workspaces (id,name) values ($1,$2)", [workspace, name]);
+    await client.query("insert into members (workspace_id,uid,email,role) values ($1,$2,$3,'controller')", [workspace, uid, email]);
+    await seedAccounts(client, workspace);
+    return { created: true };
+  });
+}
+
+export async function addMember(member: Member, body: Record<string, unknown>) {
+  if (member.role !== "controller") throw new Problem(403, "Only a controller can add team members.");
+  const email = emailAddress(body.email);
+  const password = passwordValue(body.password, 12);
+  const role = body.role as Role;
+  if (role !== "preparer" && role !== "reviewer") throw new Problem(400, "Choose a valid role.");
+  return transaction(async (client) => {
+    await client.query("select id from workspaces where id=$1 for update", [member.workspace_id]);
+    if ((await client.query("select 1 from members where email=$1", [email])).rowCount) {
+      throw new Problem(409, "This account is already a team member.");
+    }
+    const uid = await createIdentity(email, password);
+    await client.query("insert into members (workspace_id,uid,email,role) values ($1,$2,$3,$4)", [member.workspace_id, uid, email, role]);
+    await client.query("insert into audit_events (workspace_id,actor,action,target) values ($1,$2,'member.added',$3)", [member.workspace_id, member.uid, uid]);
+    return { created: true };
+  });
+}

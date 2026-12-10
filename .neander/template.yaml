@@ -1,0 +1,23 @@
+contract_version: 1
+id: ledgerwell
+title: Ledgerwell
+description: |
+  Accounting workspace for preparing, reviewing and posting balanced journals.
+  Keep closed periods stable and trace trial balances back to the ledger.
+category: Business & Productivity
+best_for: Finance teams managing a shared general ledger
+features:
+  - Independent journal preparation and approval
+  - Immutable posting, reversing entries and period locks
+  - Trial balance review and CSV export
+included:
+  - Controller, preparer and reviewer accounts
+  - Starter chart of accounts in US dollars
+thumbnail: template/thumbnail.png
+commands:
+  install: [pnpm, install, --frozen-lockfile]
+  check: [pnpm, run, check]
+  test: [pnpm, run, test]
+  verify: [node, scripts/verify-production.mjs]
+seed:
+  command: [node, scripts/seed.mjs]
