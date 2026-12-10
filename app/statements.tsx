@@ -4,13 +4,14 @@ import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { spreadsheetText } from "./forms";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { DepartmentField, type Department } from "./departments";
 import { Field, WorkspaceForm } from "./forms";
 
 type Row = { code: string; name: string; kind: string; cents: string };
-type Report = { profitLoss: Row[]; balanceSheet: Row[]; start: string; end: string; netIncome: string; totalAssets: string; totalLiabilitiesAndEquity: string };
+type Report = { profitLoss: Row[]; balanceSheet: Row[] | null; department: string | null; start: string; end: string; netIncome: string; totalAssets: string | null; totalLiabilitiesAndEquity: string | null };
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 
-export function Statements({ load, money }: { load: Load; money: (cents: string) => string }) {
+export function Statements({ load, money, departments }: { load: Load; money: (cents: string) => string; departments: Department[] }) {
   const [report, setReport] = useState<Report>();
   const today = new Date().toISOString().slice(0, 10);
   function exportReport(rows: Row[], title: string) {
@@ -27,19 +28,22 @@ export function Statements({ load, money }: { load: Load; money: (cents: string)
   return <div className="grid gap-6">
     <WorkspaceForm label="Run statements" onSubmit={async data => {
       const params = new URLSearchParams({ from: String(data.get("from")), through: String(data.get("through")) });
+      const department = data.get("department");
+      if (department && department !== "all") params.set("department",String(department));
       setReport(await load<Report>("financial-statements?" + params));
     }}>
       <div className="grid gap-4 sm:grid-cols-2">
         <Field id="from" label="Period start" type="date" initial={today.slice(0,7) + "-01"} />
         <Field id="through" label="Period end" type="date" initial={today} />
       </div>
+      <DepartmentField id="department" departments={departments} />
     </WorkspaceForm>
     {report && <>
-      <StatementTable title="Profit and loss" subtitle={`${report.start} to ${report.end}`} rows={report.profitLoss}
+      <StatementTable title="Profit and loss" subtitle={`${report.department ? report.department + " · " : ""}${report.start} to ${report.end}`} rows={report.profitLoss}
         totals={[["Net income",report.netIncome]]} money={money} onExport={() => exportReport(report.profitLoss,"profit-and-loss")} />
-      <StatementTable title="Balance sheet" subtitle={`As of ${report.end}`} rows={report.balanceSheet}
-        totals={[["Total assets",report.totalAssets],["Total liabilities and equity",report.totalLiabilitiesAndEquity]]}
-        money={money} onExport={() => exportReport(report.balanceSheet,"balance-sheet")} />
+      {report.balanceSheet && <StatementTable title="Balance sheet" subtitle={`As of ${report.end}`} rows={report.balanceSheet}
+        totals={[["Total assets",report.totalAssets ?? "0"],["Total liabilities and equity",report.totalLiabilitiesAndEquity ?? "0"]]}
+        money={money} onExport={() => { if (report.balanceSheet) exportReport(report.balanceSheet,"balance-sheet"); }} />}
     </>}
   </div>;
 }

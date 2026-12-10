@@ -29,6 +29,13 @@
       "when": 1796907300000,
       "tag": "0003_journal_batches",
       "breakpoints": false
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796907400000,
+      "tag": "0004_departments_and_us",
+      "breakpoints": false
     }
   ]
 }

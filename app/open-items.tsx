@@ -2,6 +2,8 @@
 
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { DepartmentField, type Department } from "./departments";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Field, WorkspaceForm } from "./forms";
@@ -10,7 +12,7 @@ type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type Item = {
   id: string; kind: "receivable" | "payable"; counterparty: string; reference: string;
-  due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean;
+  due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean;
 };
 const today = () => new Date().toISOString().slice(0, 10);
 
@@ -24,16 +26,26 @@ function AccountField({ id, choices }: { id: string; choices: Account[] }) {
   </div>;
 }
 
-export function OpenItemEntry({ kind, accounts, load, refresh }: { kind: Item["kind"]; accounts: Account[]; load: Load; refresh: () => Promise<void> }) {
+export function OpenItemEntry({ kind, accounts, departments, load, refresh }: { kind: Item["kind"]; accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void> }) {
   const [id, setId] = useState("");
   const [saved, setSaved] = useState(0);
+  const [includeTax, setIncludeTax] = useState(false);
   const receivable = kind === "receivable";
   const document = receivable ? "invoice" : "bill";
   return <WorkspaceForm key={saved} label={`Save ${document} draft`} onSubmit={async data => {
     const itemId = id || crypto.randomUUID();
     setId(itemId);
-    await load("open-item", { ...Object.fromEntries(data), kind, id: itemId });
+    await load("open-item", {
+      ...Object.fromEntries(data), kind, id: itemId,
+      department: data.get("department") === "all" ? null : data.get("department"),
+      reportingVendor: data.get("reporting-vendor") === "on",
+      tax: includeTax ? {
+        jurisdiction: data.get("tax-jurisdiction"), reference: data.get("tax-reference"),
+        taxable: data.get("taxable"), charged: data.get("tax-charged"),
+      } : null,
+    });
     setId("");
+    setIncludeTax(false);
     await refresh();
     setSaved(index => index + 1);
   }}>
@@ -43,9 +55,23 @@ export function OpenItemEntry({ kind, accounts, load, refresh }: { kind: Item["k
     <div className="grid gap-4 sm:grid-cols-2">
       <Field id="date" label="Document date" type="date" initial={today()} />
       <Field id="due" label="Due date" type="date" initial={today()} />
-      <Field id="amount" label="Amount (USD)" />
+      <Field id="amount" label={receivable ? "Subtotal before tax (USD)" : "Amount (USD)"} />
+      <DepartmentField id="department" departments={departments} />
       <AccountField id="account" choices={accounts.filter(row => row.kind === (receivable ? "income" : "expense") && !row.bank_account)} />
     </div>
+    {receivable ? <>
+      <Label htmlFor="include-tax" className="min-h-11 w-fit">
+        <Checkbox id="include-tax" checked={includeTax} onCheckedChange={value => setIncludeTax(value === true)} /> Record sales tax from billing provider
+      </Label>
+      {includeTax && <div className="grid gap-4 sm:grid-cols-2">
+        <Field id="tax-jurisdiction" label="Source jurisdiction" />
+        <Field id="tax-reference" label="Billing provider reference" />
+        <Field id="taxable" label="Taxable subtotal (USD)" />
+        <Field id="tax-charged" label="Tax charged (USD)" />
+      </div>}
+    </> : <Label htmlFor="reporting-vendor" className="min-h-11 w-fit">
+      <Checkbox id="reporting-vendor" name="reporting-vendor" /> Include in contractor payment review
+    </Label>}
   </WorkspaceForm>;
 }
 
@@ -105,6 +131,14 @@ export function Aging({ kind, accounts, load, refresh, money }: {
           <Field id="amount" label="Amount (USD)" />
           <AccountField key={mode} id="account" choices={accounts.filter(row => mode === "payment" ? row.bank_account : row.kind === (kind === "receivable" ? "income" : "expense"))} />
         </div>
+        {selected.reporting_vendor && mode === "payment" && <div className="grid gap-2">
+          <Label htmlFor="method">Payment method</Label>
+          <Select name="method" required>
+            <SelectTrigger id="method" className="min-h-11 w-full"><SelectValue placeholder="Choose payment method" /></SelectTrigger>
+            <SelectContent>{[["ach","ACH"],["check","Check"],["card","Card"],["third-party","Payment network"],["other","Other"]].map(([value,label]) =>
+              <SelectItem key={value} value={value}>{label}</SelectItem>)}</SelectContent>
+          </Select>
+        </div>}
       </WorkspaceForm>
     </section>}
   </div>;

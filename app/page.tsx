@@ -6,6 +6,8 @@ import { Field, WorkspaceForm } from "./forms";
 import { Aging, OpenItemEntry } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
+import { AddDepartment, DepartmentField, type Department } from "./departments";
+import { TaxHandoff } from "./tax-handoff";
 import { AccountForm } from "./account-form";
 import { ImportStatementForm, StatementPanel, type Statement } from "./banking";
 import { Button } from "@/components/ui/button";
@@ -76,7 +78,7 @@ function Entry({ ready, onSignedIn }: { ready: boolean | null; onSignedIn: () =>
   </main>;
 }
 
-function DraftForm({ accounts, refresh }: { accounts: Account[]; refresh: () => Promise<void> }) {
+function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> }) {
   const [rows, setRows] = useState([0, 1]);
   const [next, setNext] = useState(2);
   const [version, setVersion] = useState(0);
@@ -85,7 +87,8 @@ function DraftForm({ accounts, refresh }: { accounts: Account[]; refresh: () => 
     const journalId = id || crypto.randomUUID();
     setId(journalId);
     await load("draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
-      lines: rows.map(row => ({ account: data.get(`account-${row}`), amount: data.get(`amount-${row}`) })) });
+      lines: rows.map(row => ({ account: data.get(`account-${row}`), amount: data.get(`amount-${row}`),
+        department: data.get(`department-${row}`) === "all" ? null : data.get(`department-${row}`) })) });
     await refresh();
     setId("");
     setRows([0, 1]);
@@ -98,7 +101,7 @@ function DraftForm({ accounts, refresh }: { accounts: Account[]; refresh: () => 
     <fieldset className="grid gap-3">
       <legend className="mb-2 text-sm font-semibold">Journal lines</legend>
       <p className="text-sm text-muted-foreground">Enter debits as positive amounts and credits as negative amounts.</p>
-      {rows.map((row, index) => <div key={row} className="grid gap-3 rounded-md border p-3 sm:grid-cols-[2fr_1fr_auto] sm:items-end">
+      {rows.map((row, index) => <div key={row} className="grid gap-3 rounded-md border p-3 sm:grid-cols-[2fr_1fr_1fr_auto] sm:items-end">
         <div className="grid gap-2">
           <Label htmlFor={`account-${row}`}>Account {index + 1}</Label>
           <Select name={`account-${row}`} required>
@@ -107,6 +110,7 @@ function DraftForm({ accounts, refresh }: { accounts: Account[]; refresh: () => 
           </Select>
         </div>
         <Field id={`amount-${row}`} label={`Amount ${index + 1}`} />
+        <DepartmentField id={`department-${row}`} departments={departments} />
         {rows.length > 2 && <Button variant="outline" className="min-h-11" type="button"
           aria-label={`Remove line ${index + 1}`} onClick={() => setRows(rows.filter(candidate => row !== candidate))}>Remove</Button>}
       </div>)}
@@ -194,19 +198,20 @@ function Reversal({ original, refresh }: { original: Journal; refresh: () => Pro
 }
 
 export default function Page() {
-  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[] }>();
+  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[] }>();
   const [ready, setReady] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const refresh = useCallback(async () => {
     const member = await load<Member>("workspace");
-    const [accounts, journals, team, statements, batches] = await Promise.all([
+    const [accounts, journals, team, statements, batches, departments] = await Promise.all([
       load<Account[]>("accounts"), load<Journal[]>("journals"),
       member.role === "controller" ? load<MemberRow[]>("team") : Promise.resolve([]),
       load<Statement[]>("statements"),
       load<Batch[]>("journal-batches"),
+      load<Department[]>("departments"),
     ]);
-    setSnapshot({ member, accounts, journals, team, statements, batches });
+    setSnapshot({ member, accounts, journals, team, statements, batches, departments });
   }, []);
   useEffect(() => {
     load<{ setupRequired: boolean }>("setup-status").then(value => setReady(value.setupRequired)).catch(() => setReady(false));
@@ -216,7 +221,7 @@ export default function Page() {
     {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} onSignedIn={refresh} />}
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
-  const { member, accounts, journals, team, statements, batches } = snapshot;
+  const { member, accounts, journals, team, statements, batches, departments } = snapshot;
   const canClose = member.role === "controller";
   const records: FrameworkRecord[] = journals.map(entry => {
     const status = entry.posted_at ? "Posted" : "Draft";
@@ -293,10 +298,10 @@ export default function Page() {
       emptyState: { title: "No journal batches", description: "Import a balanced CSV from your accounting source." },
     }],
     pages: [
-      { id: "draft", label: "New journal", title: "New journal", icon: "plus", content: <DraftForm accounts={accounts} refresh={refresh} /> },
+      { id: "draft", label: "New journal", title: "New journal", icon: "plus", content: <DraftForm accounts={accounts} departments={departments} refresh={refresh} /> },
       { id: "trial", label: "Trial balance", title: "Trial balance", icon: "chart", content: <Reports /> },
       { id: "financial", label: "Financial statements", title: "Financial statements", icon: "chart",
-        content: <Statements load={load} money={amount} /> },
+        content: <Statements load={load} money={amount} departments={departments} /> },
       { id: "import-journals", label: "Import journal CSV", title: "Import journal CSV", icon: "download",
         content: <BatchImport load={load} refresh={refresh} /> },
       { id: "import-statement", label: "Import bank CSV", title: "Import bank CSV", icon: "download",
@@ -306,10 +311,14 @@ export default function Page() {
       { id: "payables", label: "Payables", title: "Payables aging", icon: "chart",
         content: <Aging kind="payable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
       { id: "new-invoice", label: "New invoice", title: "New invoice", icon: "plus",
-        content: <OpenItemEntry kind="receivable" accounts={accounts} load={load} refresh={refresh} /> },
+        content: <OpenItemEntry kind="receivable" accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
       { id: "new-bill", label: "New bill", title: "New bill", icon: "plus",
-        content: <OpenItemEntry kind="payable" accounts={accounts} load={load} refresh={refresh} /> },
+        content: <OpenItemEntry kind="payable" accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
+      ...(member.role !== "preparer" ? [{ id: "tax", label: "US tax handoff", title: "US tax handoff", icon: "folder" as const,
+        content: <TaxHandoff load={load} money={amount} /> }] : []),
       ...(canClose ? [
+        { id: "department", label: "New department", title: "New department", icon: "plus" as const,
+          content: <AddDepartment create={async data => { await load("department", data); await refresh(); }} /> },
         { id: "new-account", label: "New account", title: "New account", icon: "plus" as const,
           content: <AccountForm create={async data => { await load("account", data); await refresh(); }} /> },
         { id: "close", label: "Period close", title: "Period close", icon: "clock" as const, content: <WorkspaceForm label="Lock period" onSuccess="Period locked." onSubmit={async data => {

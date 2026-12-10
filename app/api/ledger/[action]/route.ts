@@ -3,9 +3,10 @@ import { candidates, importStatement, listStatements, reconcile, statementDetail
 import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
+import { taxReport, vendorReport } from "@/server/jurisdictions/us";
 import { db } from "@/server/db";
 import { Problem } from "@/server/http";
-import { addAccount, draft, entries, lockPeriod, post, reverse, trialBalance } from "@/server/ledger";
+import { addAccount, addDepartment, draft, entries, lockPeriod, post, reverse, trialBalance } from "@/server/ledger";
 
 type Context = { params: Promise<{ action: string }> };
 export const dynamic = "force-dynamic";
@@ -36,13 +37,24 @@ export function GET(request: Request, context: Context) {
     const member = await signedIn();
     if (action === "workspace") return response(member);
     if (action === "journals") return response(await entries(member));
+    if (action === "departments") {
+      const { rows } = await db().query("select code,name from departments where workspace_id=$1 order by code", [member.workspace_id]);
+      return response(rows);
+    }
+    if (action === "us-tax-report" || action === "us-vendor-report") {
+      if (member.role === "preparer") throw new Problem(403, "Only reviewers can run tax reports.");
+      const params = new URL(request.url).searchParams;
+      return response(action === "us-tax-report"
+        ? await taxReport(member, { from: params.get("from"), through: params.get("through") })
+        : await vendorReport(member, params.get("year")));
+    }
     if (action === "accounts") {
       const { rows } = await db().query("select code,name,kind,bank_account from accounts where workspace_id=$1 order by code", [member.workspace_id]);
       return response(rows);
     }
     if (action === "financial-statements") {
       const params = new URL(request.url).searchParams;
-      return response(await financialStatements(member, params.get("from"), params.get("through")));
+      return response(await financialStatements(member, params.get("from"), params.get("through"), params.get("department")));
     }
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
     if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
@@ -111,6 +123,7 @@ export function POST(request: Request, context: Context) {
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
     if (action === "bank-reconcile") return response(await reconcile(member, body.id));
+    if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member") return response(await addMember(member, body), 201);
     if (action === "draft") return response(await draft(member, body), 201);

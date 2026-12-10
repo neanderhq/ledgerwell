@@ -17,12 +17,14 @@ export async function importBatch(member: Member, body: Record<string, unknown>)
   const source = field(body.source, "source", 70).toLowerCase();
   const csv = field(body.csv, "journal CSV", 240000);
   const [header, ...rows] = csvRows(csv);
-  if (header?.join(",") !== "reference,date,memo,account,amount" || rows.length === 0 || rows.length > 2500) {
+  const format = header?.join(",");
+  const hasDepartments = format === "reference,date,memo,account,amount,department";
+  if ((!hasDepartments && format !== "reference,date,memo,account,amount") || rows.length === 0 || rows.length > 2500) {
     throw new Problem(400, "Use the required five columns and 1 to 2,500 journal lines.");
   }
-  const raw = new Map<string, { date: string; memo: string; lines: { account: string; amount: string }[] }>();
+  const raw = new Map<string, { date: string; memo: string; lines: { account: string; amount: string; department: string | null }[] }>();
   rows.forEach((row, index) => {
-    if (row.length !== 5) throw new Problem(400, `Check the columns on row ${index + 2}.`);
+    if (row.length !== (hasDepartments ? 6 : 5)) throw new Problem(400, `Check the columns on row ${index + 2}.`);
     const reference = field(row[0], "source reference", 100);
     const date = bookDate(row[1]);
     const memo = field(row[2], "memo", 180);
@@ -33,7 +35,7 @@ export async function importBatch(member: Member, body: Record<string, unknown>)
       throw new Problem(400, `Use one date and memo per journal reference. Check row ${index + 2}.`);
     }
     const entry = prior ?? { date, memo, lines: [] };
-    entry.lines.push({ account, amount: row[4] });
+    entry.lines.push({ account, amount: row[4], department: hasDepartments && row[5] ? row[5] : null });
     raw.set(reference, entry);
   });
   if (raw.size > 500) throw new Problem(400, "Import at most 500 journals per batch.");

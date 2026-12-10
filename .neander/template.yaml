@@ -2,14 +2,16 @@ contract_version: 1
 id: ledgerwell
 title: Ledgerwell
 description: |
-  Accounting workspace for preparing, reviewing and posting balanced journals.
-  Keep closed periods stable and trace trial balances back to the ledger.
+  Track invoices, bills and statement reconciliation in a shared accounting workspace.
+  Review imported journals, close periods and export company financial statements.
 category: Business & Productivity
 best_for: Finance teams managing a shared general ledger
 features:
   - Independent journal preparation and approval
   - Immutable posting, reversing entries and period locks
-  - Trial balance review and CSV export
+  - Bank and card reconciliation, invoices and bills
+  - Company financial statements and department profit and loss
+  - Sales tax source and contractor payment exports
 included:
   - Controller, preparer and reviewer accounts
   - Starter chart of accounts in US dollars

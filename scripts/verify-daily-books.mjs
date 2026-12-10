@@ -11,6 +11,10 @@ const roles = ["controller","preparer","reviewer"].map(role => ({
   role, email: `${role}-${suffix}@ledgerwell.example`, password: randomUUID() + "s9#",
 }));
 const [controller, preparer, reviewer] = roles;
+if (process.env.LEDGERWELL_TEST_EMAIL && process.env.LEDGERWELL_TEST_PASSWORD) {
+  controller.email = process.env.LEDGERWELL_TEST_EMAIL;
+  controller.password = process.env.LEDGERWELL_TEST_PASSWORD;
+}
 const credentials = ({ email, password }) => ({ email, password });
 
 async function call(action, { actor, data, status = 200 } = {}) {
@@ -104,6 +108,16 @@ await call("batch-post", { actor: preparer, data: { id: payroll.id }, status: 40
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
 
+const octoberBank = { id: randomUUID(), account: "1000", start: "2026-10-01", end: oct, opening: "80.00", closing: "67.66",
+  csv: "reference,date,description,amount\npp-oct-4,2026-10-15,Payroll,-12.34" };
+await create("bank-import", octoberBank);
+const octoberMatches = await call(`bank-candidates?id=${octoberBank.id}&reference=pp-oct-4`, { actor: preparer });
+assert.equal(octoberMatches.length,1);
+assert.equal(octoberMatches[0].id,payrollJournals[0].id);
+await create("bank-match", { id: octoberBank.id, reference: "pp-oct-4", journal: octoberMatches[0].id, line: octoberMatches[0].line_no }, 200);
+await call("bank-reconcile", { actor: reviewer, data: { id: octoberBank.id } });
+await call("lock", { actor: controller, data: { date: oct } });
+
 const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });
 assert.equal(october.netIncome, "-3734");
 assert.equal(october.totalAssets, "34266");
@@ -113,3 +127,30 @@ assert.equal(september.netIncome, "38000");
 assert.equal(september.totalAssets, "38000");
 assert.equal(september.totalLiabilitiesAndEquity, september.totalAssets);
 console.log("Batch import, protected review, income statements and balance sheets tied out over two periods.");
+
+const taxed = { id: randomUUID(), kind: "receivable", counterparty: "Cedar Software", reference: "INV-109",
+  account: "4000", department: "SAL", date: "2026-11-01", due: "2026-11-30", amount: "100.00",
+  tax: { jurisdiction: "Test jurisdiction", reference: "tax-ref-412", taxable: "100.00", charged: "8.25" } };
+await create("open-item", taxed);
+await create("open-item", taxed);
+await post(taxed.id);
+const tax = await call("us-tax-report?from=2026-11-01&through=2026-11-30", { actor: reviewer });
+assert.equal(tax.sourceTax, "825");
+assert.equal(tax.ledgerMovement, "825");
+assert.equal(tax.rows[0].reference, taxed.reference);
+await call("us-tax-report?from=2026-11-01&through=2026-11-30", { actor: preparer, status: 403 });
+const department = await call("financial-statements?from=2026-11-01&through=2026-11-30&department=SAL", { actor: reviewer });
+assert.equal(department.netIncome, "10000");
+assert.equal(department.balanceSheet, null);
+
+const contractor = { ...bill, id: randomUUID(), counterparty: "Milo Consulting", reference: "CON-019",
+  date: "2026-11-01", due: "2026-11-30", amount: "325.00", reportingVendor: true };
+await create("open-item", contractor);
+await post(contractor.id);
+const payout = { id: randomUUID(), kind: "payment", item: contractor.id, account: "1000", date: "2026-11-09", amount: "325.00" };
+await create("settlement", payout, 400);
+await create("settlement", { ...payout, method: "ach" });
+await post(payout.id);
+const vendor = await call("us-vendor-report?year=2026", { actor: reviewer });
+assert.deepEqual(vendor.rows, [{ counterparty: "Milo Consulting", payment_method: "ach", paid_cents: "32500", payments: 1 }]);
+console.log("Department profit and loss and source-based US tax handoffs passed.");
