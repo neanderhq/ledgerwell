@@ -13,15 +13,20 @@ type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 
 export function Statements({ load, money, departments }: { load: Load; money: (cents: string) => string; departments: Department[] }) {
   const [report, setReport] = useState<Report>();
+  const scope = report?.department ? departments.find(item => item.code === report.department)?.name ?? report.department : "Company-wide";
   const today = new Date().toISOString().slice(0, 10);
   function exportReport(rows: Row[], title: string) {
     if (!report) return;
-    const cells = [["Account", "Name", "Classification", "USD cents"], ...rows.map(row => [row.code,spreadsheetText(row.name),row.kind,row.cents])];
+    const cells = [
+      ["Account", "Name", "Classification", "USD cents", "Scope", "Period start", "Period end"],
+      ...rows.map(row => [row.code,spreadsheetText(row.name),row.kind,row.cents,spreadsheetText(scope),title === "balance-sheet" ? "" : report.start,report.end]),
+    ];
     const csv = cells.map(values => values.map(value => '"' + value.replaceAll('"','""') + '"').join(",")).join("\r\n");
     const link = document.createElement("a");
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     link.href = url;
-    link.download = `ledgerwell-${title}-${report.end}.csv`;
+    const dateLabel = title === "balance-sheet" ? report.end : `${report.start}-to-${report.end}`;
+    link.download = `ledgerwell-${title}-${report.department?.toLowerCase() ?? "company"}-${dateLabel}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   }
@@ -39,7 +44,7 @@ export function Statements({ load, money, departments }: { load: Load; money: (c
       <DepartmentField id="department" departments={departments} />
     </WorkspaceForm>
     {report && <>
-      <StatementTable title="Profit and loss" subtitle={`${report.department ? report.department + " · " : ""}${report.start} to ${report.end}`} rows={report.profitLoss}
+      <StatementTable title="Profit and loss" subtitle={`${scope} · ${report.start} to ${report.end}`} rows={report.profitLoss}
         totals={[["Net income",report.netIncome]]} money={money} onExport={() => exportReport(report.profitLoss,"profit-and-loss")} />
       {report.balanceSheet && <StatementTable title="Balance sheet" subtitle={`As of ${report.end}`} rows={report.balanceSheet}
         totals={[["Total assets",report.totalAssets ?? "0"],["Total liabilities and equity",report.totalLiabilitiesAndEquity ?? "0"]]}

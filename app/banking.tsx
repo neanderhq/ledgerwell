@@ -78,6 +78,7 @@ export function StatementPanel({ statement, load, money, refresh, canReview }: {
   }
   const start = page * 25;
   return <div className="grid gap-5">
+    <p className="text-sm text-muted-foreground">{statement.starts_on} to {statement.ends_on} · {statement.reconciled_at ? "Reconciled" : "Open statement"}</p>
     <dl className="grid gap-2 sm:grid-cols-3">
       <div><dt className="text-sm text-muted-foreground">Opening balance</dt><dd>{money(statement.opening_cents)}</dd></div>
       <div><dt className="text-sm text-muted-foreground">Closing balance</dt><dd>{money(statement.closing_cents)}</dd></div>

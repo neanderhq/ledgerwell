@@ -4,6 +4,7 @@ import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-i
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
+import { listAttachments } from "@/server/attachments";
 import { db } from "@/server/db";
 import { Problem } from "@/server/http";
 import { addAccount, addDepartment, draft, entries, lockPeriod, post, reverse, trialBalance } from "@/server/ledger";
@@ -59,6 +60,7 @@ export function GET(request: Request, context: Context) {
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
     if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
     if (action === "batch-detail") return response(await batchDetail(member, new URL(request.url).searchParams.get("id")));
+    if (action === "attachments") return response(await listAttachments(member,new URL(request.url).searchParams.get("journal")));
     if (action === "journal-batches") return response(await listBatches(member));
     if (action === "statements") return response(await listStatements(member));
     if (action === "statement" || action === "bank-candidates") {

@@ -154,3 +154,32 @@ await post(payout.id);
 const vendor = await call("us-vendor-report?year=2026", { actor: reviewer });
 assert.deepEqual(vendor.rows, [{ counterparty: "Milo Consulting", payment_method: "ach", paid_cents: "32500", payments: 1 }]);
 console.log("Department profit and loss and source-based US tax handoffs passed.");
+
+if (process.env.LEDGERWELL_VOLUME_TEST === "1") {
+  const started = performance.now();
+  const size = 500;
+  for (let batch = 0; batch < 50; batch++) {
+    const rows = ["reference,date,memo,account,amount,department"];
+    for (let i = 0; i < size; i++) {
+      const ref = `volume-${batch}-${i}`;
+      rows.push(`${ref},2026-12-01,Volume fixture,5000,1.00,FIN`, `${ref},2026-12-01,Volume fixture,1000,-1.00,`);
+    }
+    const id = randomUUID();
+    await create("batch-import", { id, source: "Volume fixture", csv: rows.join("\n") });
+    await call("batch-post", { actor: reviewer, data: { id } });
+  }
+  const reviewers = [reviewer];
+  for (let i = 0; i < 9; i++) {
+    const actor = { email: `volume-${i}-${suffix}@ledgerwell.example`, password: randomUUID() + "j9#" };
+    await call("member", { actor: controller, data: { ...credentials(actor), role: "reviewer" }, status: 201 });
+    await call("sign-in", { actor, data: credentials(actor) });
+    reviewers.push(actor);
+  }
+  const reads = performance.now();
+  const reports = await Promise.all(reviewers.map(actor => call("financial-statements?from=2026-12-01&through=2026-12-31&department=FIN", { actor })));
+  assert.ok(reports.every(report => report.netIncome === "-2500000"));
+  console.log(JSON.stringify({
+    journalLines: size * 50 * 2, independentlyPostedJournals: size * 50, reviewSessions: reviewers.length,
+    batchAndAccountsMs: Math.round(reads - started), concurrentReportMs: Math.round(performance.now() - reads),
+  }));
+}

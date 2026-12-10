@@ -7,6 +7,7 @@ import { Aging, OpenItemEntry } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
 import { AddDepartment, DepartmentField, type Department } from "./departments";
+import { Attachments } from "./attachments";
 import { TaxHandoff } from "./tax-handoff";
 import { AccountForm } from "./account-form";
 import { ImportStatementForm, StatementPanel, type Statement } from "./banking";
@@ -239,7 +240,9 @@ export default function Page() {
             <TableCell>{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>
             <TableCell className="text-right tabular-nums">{amount(line.cents)}</TableCell>
           </TableRow>)}</TableBody>
-        </Table> }, ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
+        </Table> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
+          allowUpload={!entry.posted_at && (member.uid === entry.created_by || member.role === "controller")} /> },
+        ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
     };
   });
@@ -268,7 +271,7 @@ export default function Page() {
         { key: "status", label: "Status", width: 140 },
       ],
       records: statements.map(statement => ({
-        id: statement.id, name: statement.name,
+        id: statement.id, name: `${statement.name} · ${statement.starts_on} to ${statement.ends_on}`,
         fields: { start: statement.starts_on, end: statement.ends_on, unmatched: String(statement.unmatched), status: statement.reconciled_at ? "Reconciled" : "Open" },
         recordPage: {
           tabs: [{ id: "overview", label: "Transactions", icon: "note" }],

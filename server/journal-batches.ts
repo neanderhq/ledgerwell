@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { csvRows } from "./csv";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
-import { audit, insertDraft, parseLines, requireOpen, type Member } from "./ledger";
+import { audit, parseLines, requireOpen, type Member } from "./ledger";
 
 function sourceId(workspace: string, source: string, reference: string) {
   const bytes = createHash("sha256").update(JSON.stringify([workspace, source, reference])).digest();
@@ -54,12 +54,28 @@ export async function importBatch(member: Member, body: Record<string, unknown>)
     const existing = await client.query("select 1 from journals where workspace_id=$1 and id=any($2) limit 1",
       [member.workspace_id, entries.map(entry => entry.id)]);
     if (existing.rowCount) throw new Problem(409, "The batch includes a journal already imported from this source.");
+    const codes = [...new Set(entries.flatMap(entry => entry.lines.map(line => line.account)))];
+    const departments = [...new Set(entries.flatMap(entry => entry.lines.flatMap(line => line.department ? [line.department] : [])))];
+    const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [member.workspace_id,codes]);
+    const validDepartments = await client.query("select code from departments where workspace_id=$1 and code=any($2)", [member.workspace_id,departments]);
+    if (accounts.rowCount !== codes.length || validDepartments.rowCount !== departments.length) {
+      throw new Problem(400, "The batch references an unknown account or department.");
+    }
     await client.query("insert into journal_batches (workspace_id,id,source,file_hash,created_by) values ($1,$2,$3,$4,$5)",
       [member.workspace_id,id,source,hash,member.uid]);
-    for (const entry of entries) {
-      await insertDraft(client, member, entry);
-      await client.query("insert into journal_batch_items values ($1,$2,$3)", [member.workspace_id,id,entry.id]);
-    }
+    await client.query(
+      `insert into journals (workspace_id,id,book_date,memo,created_by)
+       select $1,entry.id,entry.book_date,entry.memo,$2
+       from jsonb_to_recordset($3) as entry(id uuid,book_date date,memo text)`,
+      [member.workspace_id,member.uid,JSON.stringify(entries)]);
+    await client.query(
+      `insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents,department_code)
+       select $1,entry.id,line.ordinality,line.data->>'account',(line.data->>'cents')::bigint,line.data->>'department'
+       from jsonb_to_recordset($2) as entry(id uuid,lines jsonb)
+       cross join lateral jsonb_array_elements(entry.lines) with ordinality as line(data,ordinality)`,
+      [member.workspace_id,JSON.stringify(entries)]);
+    await client.query("insert into journal_batch_items select $1,$2,unnest($3::uuid[])",
+      [member.workspace_id,id,entries.map(entry => entry.id)]);
     await audit(client, member, "journal_batch.imported", id);
     return { id };
   });

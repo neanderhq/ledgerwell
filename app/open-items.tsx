@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DepartmentField, type Department } from "./departments";
@@ -81,6 +81,15 @@ export function Aging({ kind, accounts, load, refresh, money }: {
   const [rows, setRows] = useState<Item[]>();
   const [date, setDate] = useState("");
   const [selected, setSelected] = useState<Item>();
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  const heading = useRef<HTMLHeadingElement | null>(null);
+  useEffect(() => {
+    if (selected) heading.current?.focus();
+  }, [selected]);
+  function closeSettlement() {
+    setSelected(undefined);
+    requestAnimationFrame(() => trigger.current?.focus());
+  }
   const [mode, setMode] = useState<"payment" | "credit">("payment");
   const [id, setId] = useState("");
   async function read(asOf: string) {
@@ -106,18 +115,18 @@ export function Aging({ kind, accounts, load, refresh, money }: {
             <p className="font-medium">{row.counterparty} · {row.reference}</p>
             <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
           </div>
-          {row.posted && <Button variant="outline" className="min-h-11" onClick={() => { setId(""); setSelected(row); }}>Record settlement</Button>}
+          {row.posted && <Button variant="outline" className="min-h-11" onClick={event => { trigger.current = event.currentTarget; setId(""); setSelected(row); }}>Record settlement</Button>}
         </li>)}</ul>}
     </section>}
     {selected && <section className="grid gap-4 border-t pt-5" aria-labelledby="settlement-heading">
-      <h2 id="settlement-heading" className="text-lg">{selected.reference} · {selected.counterparty}</h2>
+      <h2 id="settlement-heading" className="text-lg scroll-m-4" tabIndex={-1} ref={heading}>{selected.reference} · {selected.counterparty}</h2>
       <WorkspaceForm key={selected.id} label="Save settlement draft" onSubmit={async data => {
         const settlementId = id || crypto.randomUUID();
         setId(settlementId);
         await load("settlement", { ...Object.fromEntries(data), kind: mode, item: selected.id, id: settlementId });
         setId("");
-        setSelected(undefined);
         await Promise.all([refresh(), read(date)]);
+        closeSettlement();
       }}>
         <div className="grid gap-2">
           <Label htmlFor="settlement-kind">Settlement type</Label>
@@ -140,6 +149,7 @@ export function Aging({ kind, accounts, load, refresh, money }: {
           </Select>
         </div>}
       </WorkspaceForm>
+      <Button className="min-h-11 w-fit" variant="outline" onClick={closeSettlement}>Cancel settlement</Button>
     </section>}
   </div>;
 }
