@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+
+const origin = process.env.LEDGERWELL_TEST_ORIGIN;
+const setupKey = process.env.COMPANY_SETUP_KEY;
+assert.ok(origin && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin) && setupKey,
+  "Use a fresh local fixture workspace.");
+
+const suffix = randomUUID();
+const roles = ["controller","preparer","reviewer"].map(role => ({
+  role, email: `${role}-${suffix}@ledgerwell.example`, password: randomUUID() + "s9#",
+}));
+const [controller, preparer, reviewer] = roles;
+const credentials = ({ email, password }) => ({ email, password });
+
+async function call(action, { actor, data, status = 200 } = {}) {
+  const response = await fetch(origin + "/api/ledger/" + action, {
+    method: data ? "POST" : "GET",
+    headers: { ...(data ? { origin, "content-type": "application/json" } : {}), ...(actor?.cookie ? { cookie: actor.cookie } : {}) },
+    body: data ? JSON.stringify(data) : undefined,
+    signal: AbortSignal.timeout(10000),
+  });
+  const value = await response.json();
+  assert.equal(response.status, status, `${action}: ${value.message ?? ""}`);
+  if (action === "sign-in") actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
+  return value;
+}
+
+await call("setup", { data: { ...credentials(controller), key: setupKey, name: "Northline Systems" }, status: 201 });
+await call("sign-in", { actor: controller, data: credentials(controller) });
+for (const actor of [preparer, reviewer]) {
+  await call("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
+  await call("sign-in", { actor, data: credentials(actor) });
+}
+const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
+const post = id => call("post", { actor: reviewer, data: { id } });
+const sep = "2026-09-30";
+const oct = "2026-10-31";
+
+const invoice = { id: randomUUID(), kind: "receivable", counterparty: "Arbor Labs", reference: "INV-021", account: "4000",
+  date: "2026-09-05", due: "2026-09-25", amount: "500.00" };
+const bill = { id: randomUUID(), kind: "payable", counterparty: "Wren Office", reference: "BILL-190", account: "6100",
+  date: "2026-09-07", due: "2026-09-21", amount: "120.00" };
+for (const item of [invoice, bill]) {
+  await create("open-item", item);
+  await create("open-item", item);
+  await post(item.id);
+}
+
+const payment = { id: randomUUID(), kind: "payment", item: invoice.id, account: "1000", date: "2026-09-16", amount: "200.00" };
+await create("settlement", payment);
+await create("settlement", { ...payment, id: randomUUID(), amount: "301.00" }, 409);
+await post(payment.id);
+const transfer = { id: randomUUID(), kind: "payment", item: bill.id, account: "1000", date: "2026-09-19", amount: "120.00" };
+await create("settlement", transfer);
+await post(transfer.id);
+
+const bank = {
+  id: randomUUID(), account: "1000", start: "2026-09-01", end: sep, opening: "0.00", closing: "80.00",
+  csv: 'reference,date,description,amount\nrcpt-901,2026-09-16,"Receipt, Arbor",200.00\npmt-410,2026-09-19,Vendor payment,-120.00',
+};
+await create("bank-import", { ...bank, closing: "81.00" }, 409);
+assert.equal((await create("bank-import", bank)).id, bank.id);
+assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
+await call("bank-reconcile", { actor: reviewer, data: { id: bank.id }, status: 409 });
+await call("lock", { actor: controller, data: { date: sep }, status: 409 });
+for (const [reference, transaction] of [["rcpt-901", payment], ["pmt-410", transfer]]) {
+  const candidates = await call(`bank-candidates?id=${bank.id}&reference=${reference}`, { actor: preparer });
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].id, transaction.id);
+  await create("bank-match", { id: bank.id, reference, journal: transaction.id, line: candidates[0].line_no }, 200);
+}
+await call("bank-reconcile", { actor: preparer, data: { id: bank.id }, status: 403 });
+await call("bank-reconcile", { actor: reviewer, data: { id: bank.id } });
+await call("lock", { actor: controller, data: { date: sep } });
+assert.equal((await create("bank-import", bank)).id, bank.id);
+await create("bank-match", { id: bank.id, reference: "rcpt-901", journal: null }, 409);
+
+const credit = { id: randomUUID(), kind: "credit", item: invoice.id, account: "4000", date: "2026-10-02", amount: "25.00" };
+await create("settlement", credit);
+await post(credit.id);
+for (const [date, outstanding] of [[sep, "30000"], [oct, "27500"]]) {
+  const all = await call("open-items?date=" + date, { actor: reviewer });
+  assert.equal(all.find(row => row.id === invoice.id).outstanding_cents, outstanding);
+  assert.equal(all.find(row => row.id === bill.id).outstanding_cents, "0");
+  const balance = await call("trial-balance?date=" + date, { actor: reviewer });
+  assert.equal(balance.find(row => row.code === "1100").cents, outstanding);
+  assert.equal(balance.find(row => row.code === "2000").cents, "0");
+  assert.equal(balance.find(row => row.code === "1000").cents, "8000");
+}
+console.log("Bank import, document posting, partial payments, statement reconciliation, locked close and prior-period aging passed.");
+
+const payroll = {
+  id: randomUUID(), source: "Payroll provider",
+  csv: "reference,date,memo,account,amount\nOCT-PP-4,2026-10-15,October payroll,5000,12.34\nOCT-PP-4,2026-10-15,October payroll,1000,-12.34",
+};
+await create("batch-import", { ...payroll, csv: payroll.csv.replace("-12.34","-12.00") }, 400);
+assert.equal((await create("batch-import", payroll)).id, payroll.id);
+assert.equal((await create("batch-import", { ...payroll, id: randomUUID() })).id, payroll.id);
+const payrollJournals = await call("batch-detail?id=" + payroll.id, { actor: reviewer });
+assert.equal(payrollJournals.length, 1);
+await call("post", { actor: reviewer, data: { id: payrollJournals[0].id }, status: 409 });
+await call("batch-post", { actor: preparer, data: { id: payroll.id }, status: 403 });
+await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
+await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
+
+const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });
+assert.equal(october.netIncome, "-3734");
+assert.equal(october.totalAssets, "34266");
+assert.equal(october.totalLiabilitiesAndEquity, october.totalAssets);
+const september = await call("financial-statements?from=2026-09-01&through=2026-09-30", { actor: reviewer });
+assert.equal(september.netIncome, "38000");
+assert.equal(september.totalAssets, "38000");
+assert.equal(september.totalLiabilitiesAndEquity, september.totalAssets);
+console.log("Batch import, protected review, income statements and balance sheets tied out over two periods.");

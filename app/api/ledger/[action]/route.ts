@@ -1,7 +1,11 @@
 import { addMember, setup, signedIn, signIn, signOut } from "@/server/auth";
+import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
+import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
+import { financialStatements } from "@/server/statements";
+import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { db } from "@/server/db";
 import { Problem } from "@/server/http";
-import { draft, entries, lockPeriod, post, reverse, trialBalance } from "@/server/ledger";
+import { addAccount, draft, entries, lockPeriod, post, reverse, trialBalance } from "@/server/ledger";
 
 type Context = { params: Promise<{ action: string }> };
 export const dynamic = "force-dynamic";
@@ -33,10 +37,24 @@ export function GET(request: Request, context: Context) {
     if (action === "workspace") return response(member);
     if (action === "journals") return response(await entries(member));
     if (action === "accounts") {
-      const { rows } = await db().query("select code,name,kind from accounts where workspace_id=$1 order by code", [member.workspace_id]);
+      const { rows } = await db().query("select code,name,kind,bank_account from accounts where workspace_id=$1 order by code", [member.workspace_id]);
       return response(rows);
     }
+    if (action === "financial-statements") {
+      const params = new URL(request.url).searchParams;
+      return response(await financialStatements(member, params.get("from"), params.get("through")));
+    }
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
+    if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
+    if (action === "batch-detail") return response(await batchDetail(member, new URL(request.url).searchParams.get("id")));
+    if (action === "journal-batches") return response(await listBatches(member));
+    if (action === "statements") return response(await listStatements(member));
+    if (action === "statement" || action === "bank-candidates") {
+      const query = new URL(request.url).searchParams;
+      return response(action === "statement" ?
+        await statementDetails(member, query.get("id")) :
+        await candidates(member, query.get("id"), query.get("reference")));
+    }
     if (action === "team") {
       if (member.role !== "controller") throw new Problem(403, "Only a controller can view the team.");
       const { rows } = await db().query("select email,role from members where workspace_id=$1 order by email", [member.workspace_id]);
@@ -44,6 +62,32 @@ export function GET(request: Request, context: Context) {
     }
     return response({ message: "Page unavailable." }, 404);
   });
+}
+
+async function readForm(request: Request, limit: number) {
+  const reader = request.body?.getReader();
+  if (!reader) return {};
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let raw = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    bytes += value.byteLength;
+    if (bytes > limit) {
+      await reader.cancel();
+      throw new Problem(413, "This form is too large.");
+    }
+    raw += decoder.decode(value, { stream: true });
+  }
+  raw += decoder.decode();
+  try {
+    const body = JSON.parse(raw || "{}");
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
+    return body as Record<string, unknown>;
+  } catch {
+    throw new Problem(400, "Enter valid form values.");
+  }
 }
 
 export function POST(request: Request, context: Context) {
@@ -55,19 +99,19 @@ export function POST(request: Request, context: Context) {
     if (!request.headers.get("content-type")?.startsWith("application/json")) {
       throw new Problem(415, "Send the form as JSON.");
     }
-    const raw = await request.text();
-    if (raw.length > 32768) throw new Problem(413, "This form is too large.");
-    let body;
-    try {
-      body = JSON.parse(raw || "{}");
-    } catch {
-      throw new Problem(400, "Enter valid form values.");
-    }
-    if (!body || typeof body !== "object" || Array.isArray(body)) throw new Problem(400, "Enter valid form values.");
+    const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : 32768);
     if (action === "sign-in") return response(await signIn(body, expected.startsWith("https:")));
     if (action === "sign-out") return response(await signOut());
     if (action === "setup") return response(await setup(body), 201);
     const member = await signedIn();
+    if (action === "open-item") return response(await createOpenItem(member, body), 201);
+    if (action === "settlement") return response(await recordSettlement(member, body), 201);
+    if (action === "batch-import") return response(await importBatch(member, body), 201);
+    if (action === "batch-post") return response(await postBatch(member, body.id));
+    if (action === "bank-import") return response(await importStatement(member, body), 201);
+    if (action === "bank-match") return response(await updateMatch(member, body));
+    if (action === "bank-reconcile") return response(await reconcile(member, body.id));
+    if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member") return response(await addMember(member, body), 201);
     if (action === "draft") return response(await draft(member, body), 201);
     if (action === "post") return response(await post(member, body.id));
