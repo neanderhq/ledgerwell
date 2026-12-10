@@ -183,3 +183,22 @@ if (process.env.LEDGERWELL_VOLUME_TEST === "1") {
     batchAndAccountsMs: Math.round(reads - started), concurrentReportMs: Math.round(performance.now() - reads),
   }));
 }
+
+const departmentReader = {
+  email: process.env.LEDGERWELL_TEST_READER_EMAIL ?? `department-${suffix}@ledgerwell.example`,
+  password: process.env.LEDGERWELL_TEST_READER_PASSWORD ?? randomUUID() + "c9#",
+};
+await call("member", { actor:controller, data:{ ...credentials(departmentReader),role:"department-reader",department:"SAL" },status:201 });
+await call("sign-in",{ actor:departmentReader,data:credentials(departmentReader) });
+const scoped = await call("financial-statements?from=2026-11-01&through=2026-11-30",{ actor:departmentReader });
+assert.equal(scoped.department,"SAL");
+assert.equal(scoped.netIncome,"10000");
+assert.equal(scoped.balanceSheet,null);
+await call("financial-statements?from=2026-11-01&through=2026-11-30&department=FIN",{ actor:departmentReader,status:403 });
+await call("journals",{ actor:departmentReader,status:403 });
+await call("draft",{ actor:departmentReader,data:{},status:403 });
+await call("member-access",{ actor:controller,data:{ email:departmentReader.email,active:false } });
+await call("workspace",{ actor:departmentReader,status:403 });
+await call("member-access",{ actor:controller,data:{ email:departmentReader.email,active:true } });
+assert.equal((await call("workspace",{ actor:departmentReader })).role,"department-reader");
+console.log("Department readers are confined to their own profit and loss, and disabling access takes effect immediately.");

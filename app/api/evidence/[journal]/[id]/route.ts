@@ -18,6 +18,7 @@ async function attempt(handler: () => Promise<Response>) {
 export function GET(_: Request, context: Context) {
   return attempt(async () => {
     const member = await signedIn();
+    if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     const { journal,id } = await context.params;
     return getAttachment(member,journal,id);
   });
@@ -28,6 +29,7 @@ export function POST(request: Request, context: Context) {
     const expected = process.env.LEDGERWELL_ORIGIN ?? new URL(request.url).origin;
     if (request.headers.get("origin") !== expected) throw new Problem(403, "Reload the workspace before continuing.");
     const member = await signedIn();
+    if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     const { journal,id } = await context.params;
     return Response.json(await putAttachment(member,journal,id,request), { status: 201, headers });
   });

@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
 
-export type Role = "controller" | "reviewer" | "preparer";
+export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
 export type Line = { account: string; cents: string; department: string | null };
 export type Entry = { id: string; book_date: string; memo: string; lines: Line[] };
