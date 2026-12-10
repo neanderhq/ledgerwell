@@ -1,4 +1,4 @@
-import { addMember, setup, signedIn, signIn, signOut } from "@/server/auth";
+import { addMember, setMemberAccess, setup, signedIn, signIn, signOut } from "@/server/auth";
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
@@ -37,6 +37,16 @@ export function GET(request: Request, context: Context) {
     }
     const member = await signedIn();
     if (action === "workspace") return response(member);
+    if (member.role === "department-reader") {
+      if (action !== "financial-statements" || !member.department_code) {
+        throw new Problem(403, "This account can view its department report only.");
+      }
+      const params = new URL(request.url).searchParams;
+      if (params.has("department") && params.get("department") !== member.department_code) {
+        throw new Problem(403, "This account is assigned to a different department.");
+      }
+      return response(await financialStatements(member,params.get("from"),params.get("through"),member.department_code));
+    }
     if (action === "journals") return response(await entries(member));
     if (action === "departments") {
       const { rows } = await db().query("select code,name from departments where workspace_id=$1 order by code", [member.workspace_id]);
@@ -71,7 +81,7 @@ export function GET(request: Request, context: Context) {
     }
     if (action === "team") {
       if (member.role !== "controller") throw new Problem(403, "Only a controller can view the team.");
-      const { rows } = await db().query("select email,role from members where workspace_id=$1 order by email", [member.workspace_id]);
+      const { rows } = await db().query("select m.email,m.role,m.active,d.name as department from members m left join departments d on d.workspace_id=m.workspace_id and d.code=m.department_code where m.workspace_id=$1 order by m.email", [member.workspace_id]);
       return response(rows);
     }
     return response({ message: "Page unavailable." }, 404);
@@ -118,6 +128,7 @@ export function POST(request: Request, context: Context) {
     if (action === "sign-out") return response(await signOut());
     if (action === "setup") return response(await setup(body), 201);
     const member = await signedIn();
+    if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     if (action === "open-item") return response(await createOpenItem(member, body), 201);
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
@@ -127,6 +138,7 @@ export function POST(request: Request, context: Context) {
     if (action === "bank-reconcile") return response(await reconcile(member, body.id));
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
+    if (action === "member-access") return response(await setMemberAccess(member,body));
     if (action === "member") return response(await addMember(member, body), 201);
     if (action === "draft") return response(await draft(member, body), 201);
     if (action === "post") return response(await post(member, body.id));

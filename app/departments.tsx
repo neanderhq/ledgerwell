@@ -6,13 +6,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Field, WorkspaceForm } from "./forms";
 
 export type Department = { code: string; name: string };
-export function DepartmentField({ id, departments }: { id: string; departments: Department[] }) {
+export function DepartmentField({ id, departments, required = false }: { id: string; departments: Department[]; required?: boolean }) {
   return <div className="grid gap-2">
     <Label htmlFor={id}>Department</Label>
-    <Select name={id} defaultValue="all">
-      <SelectTrigger id={id} className="min-h-11 w-full"><SelectValue /></SelectTrigger>
+    <Select name={id} required={required} defaultValue={required ? undefined : "all"}>
+      <SelectTrigger id={id} className="min-h-11 w-full"><SelectValue placeholder="Choose department" /></SelectTrigger>
       <SelectContent>
-        <SelectItem value="all">No department selected</SelectItem>
+        {!required && <SelectItem value="all">No department selected</SelectItem>}
         {departments.map(d => <SelectItem key={d.code} value={d.code}>{d.name}</SelectItem>)}
       </SelectContent>
     </Select>

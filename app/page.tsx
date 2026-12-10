@@ -23,8 +23,8 @@ import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type Line = { account: string; cents: string };
 type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; batch_id: string | null; lines: Line[] };
-type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer"; locked_through: string | null };
-type MemberRow = Pick<Member, "email" | "role">;
+type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
+type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; department: string | null };
 type Balance = Account & { cents: string };
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -160,12 +160,14 @@ function Reports() {
   </div>;
 }
 
-function Team({ members, refresh }: { members: MemberRow[]; refresh: () => Promise<void> }) {
+function Team({ members, departments, refresh }: { members: MemberRow[]; departments: Department[]; refresh: () => Promise<void> }) {
   const [version, setVersion] = useState(0);
+  const [memberRole, setMemberRole] = useState("preparer");
   return <div className="grid gap-6">
     <WorkspaceForm key={version} label="Add member" onSubmit={async data => {
       await load("member", Object.fromEntries(data));
       await refresh();
+      setMemberRole("preparer");
       setVersion(value => value + 1);
     }}>
       {version > 0 && <p role="status" className="text-sm">Team member added.</p>}
@@ -173,15 +175,25 @@ function Team({ members, refresh }: { members: MemberRow[]; refresh: () => Promi
       <Field id="password" label="Initial password" type="password" autoComplete="new-password" hint="Use at least 12 characters. Share it securely with this team member." />
       <div className="grid gap-2">
         <Label htmlFor="role">Role</Label>
-        <Select name="role" required>
+        <Select name="role" value={memberRole} onValueChange={setMemberRole} required>
           <SelectTrigger id="role" className="min-h-11 w-full"><SelectValue placeholder="Choose role" /></SelectTrigger>
-          <SelectContent><SelectItem value="preparer">Preparer</SelectItem><SelectItem value="reviewer">Reviewer</SelectItem></SelectContent>
+          <SelectContent><SelectItem value="preparer">Preparer</SelectItem><SelectItem value="reviewer">Reviewer</SelectItem><SelectItem value="department-reader">Department reader</SelectItem></SelectContent>
         </Select>
       </div>
+      {memberRole === "department-reader" && <DepartmentField id="department" departments={departments} required />}
     </WorkspaceForm>
-    <Table><TableHeader><TableRow><TableHead>Email</TableHead><TableHead>Role</TableHead></TableRow></TableHeader>
-      <TableBody>{members.map(row => <TableRow key={row.email}><TableCell>{row.email}</TableCell><TableCell className="capitalize">{row.role}</TableCell></TableRow>)}</TableBody>
-    </Table>
+    <ul className="divide-y">
+      {members.map(row => <li key={row.email} className="flex flex-wrap items-center justify-between gap-3 py-3">
+        <div className="min-w-0">
+          <p className="break-all font-medium">{row.email}</p>
+          <p className="text-sm capitalize text-muted-foreground">{row.role.replace("-"," ")}{row.department ? ` · ${row.department}` : ""} · {row.active ? "Active" : "Disabled"}</p>
+        </div>
+        {row.role !== "controller" && <WorkspaceForm label={row.active ? "Disable access" : "Restore access"} variant="outline" onSubmit={async () => {
+          await load("member-access",{ email:row.email,active:!row.active });
+          await refresh();
+        }} />}
+      </li>)}
+    </ul>
   </div>;
 }
 
@@ -205,6 +217,11 @@ export default function Page() {
   const [loading, setLoading] = useState(true);
   const refresh = useCallback(async () => {
     const member = await load<Member>("workspace");
+    if (member.role === "department-reader") {
+      const departments = member.department_code && member.department_name ? [{ code: member.department_code, name: member.department_name }] : [];
+      setSnapshot({ member,accounts:[],journals:[],team:[],statements:[],batches:[],departments });
+      return;
+    }
     const [accounts, journals, team, statements, batches, departments] = await Promise.all([
       load<Account[]>("accounts"), load<Journal[]>("journals"),
       member.role === "controller" ? load<MemberRow[]>("team") : Promise.resolve([]),
@@ -223,6 +240,23 @@ export default function Page() {
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
   const { member, accounts, journals, team, statements, batches, departments } = snapshot;
+  const accountPage = { id: "account", label: "Your account", title: "Your account", icon: "settings" as const,
+    content: <WorkspaceForm label="Sign out" onSubmit={async () => {
+      await load("sign-out", {});
+      setError("");
+      setReady(false);
+      setSnapshot(undefined);
+    }}><p className="text-sm">{member.email} · {member.role.replace("-"," ")}</p></WorkspaceForm>,
+  };
+  if (member.role === "department-reader") {
+    const reader: AttioFrameworkModel = {
+      workspace: member.name, initials: member.name.trim()[0].toUpperCase(), objects: [],
+      pages: [{ id: "department-report", label: "Department report", title: "Department profit and loss", icon: "chart",
+        content: <Statements load={load} money={amount} departments={departments} selectedDepartment={member.department_code ?? undefined} /> },
+        accountPage],
+    };
+    return <AttioFramework model={reader} initialPage="page:department-report" />;
+  }
   const canClose = member.role === "controller";
   const records: FrameworkRecord[] = journals.map(entry => {
     const status = entry.posted_at ? "Posted" : "Draft";
@@ -331,14 +365,9 @@ export default function Page() {
           <p className="text-sm text-muted-foreground">{member.locked_through ? `Books are locked through ${member.locked_through}.` : "No periods are locked."} Closing prevents additional postings dated on or before the selected date.</p>
           <Field id="lock-date" label="Lock through" type="date" />
         </WorkspaceForm> },
-        { id: "team", label: "Team", title: "Team", icon: "people" as const, content: <Team members={team} refresh={refresh} /> },
+        { id: "team", label: "Team", title: "Team", icon: "people" as const, content: <Team members={team} departments={departments} refresh={refresh} /> },
       ] : []),
-      { id: "account", label: "Your account", title: "Your account", icon: "settings", content: <WorkspaceForm label="Sign out" onSubmit={async () => {
-        await load("sign-out", {});
-        setError("");
-        setReady(false);
-        setSnapshot(undefined);
-      }}><p className="text-sm">{member.email} · {member.role}</p></WorkspaceForm> },
+      accountPage,
     ],
   };
   return <AttioFramework model={model} initialPage="object:journals" actions={{

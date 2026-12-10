@@ -62,3 +62,9 @@
 .at-data-table__cell-content>.at-data-table__edit{flex:none}
 
 .at-data-table__sort{justify-content:flex-start}
+
+.at-pack .at-collection-toolbar__view { width: min(215px, 48vw); }
+@media (max-width: 720px) {
+  .at-data-table .at-table tbody tr:not(.at-data-table__group) > td.is-right { text-align: right; }
+  .at-data-table .at-table tbody tr:not(.at-data-table__group) > td.is-right::before { text-align: left; }
+}

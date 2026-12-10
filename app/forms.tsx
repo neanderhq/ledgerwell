@@ -18,8 +18,8 @@ export function Field({ id, label, type = "text", initial, autoComplete, hint }:
   </div>;
 }
 
-export function WorkspaceForm({ children, label, onSubmit, onSuccess }: {
-  children?: ReactNode; label: string; onSubmit: Submit; onSuccess?: string;
+export function WorkspaceForm({ children, label, onSubmit, onSuccess, variant = "default" }: {
+  children?: ReactNode; label: string; onSubmit: Submit; onSuccess?: string; variant?: "default" | "outline";
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string }>();
@@ -41,7 +41,7 @@ export function WorkspaceForm({ children, label, onSubmit, onSuccess }: {
   return <form className="grid w-full max-w-2xl gap-5" onSubmit={submit}>
     {children}
     {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-sm text-destructive" : "text-sm"}>{notice.text}</p>}
-    <Button className="w-fit min-h-11" type="submit" disabled={busy}>{busy ? "Working…" : label}</Button>
+    <Button className="w-fit min-h-11" variant={variant} type="submit" disabled={busy}>{busy ? "Working…" : label}</Button>
   </form>;
 }
 

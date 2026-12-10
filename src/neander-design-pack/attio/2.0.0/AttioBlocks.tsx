@@ -36,7 +36,13 @@ export function AttioNavItem({ icon, children, active = false, inset = false, ba
   const content = <>{iconTone ? <span className={`at-nav-row__object-icon at-nav-row__object-icon--${iconTone}`} aria-hidden="true"><Icon name={icon}/></span> : <Icon name={icon}/>}<span className="at-nav-row__label">{children}</span>{badge !== undefined && <AttioBadge>{badge}</AttioBadge>}</>;
   return onClick ? <Button variant="ghost" size="sm" aria-current={active ? 'page' : undefined} aria-label={title} title={title} className={className} onClick={onClick}>{content}</Button> : <div className={className} title={title}>{content}</div>;
 }
-export function AttioHeader({ children, actions }: { children: ReactNode; actions?: ReactNode }) { return <header className="at-main-head at-block-header"><strong>{children}</strong>{actions && <div className="at-block-header__actions">{actions}</div>}</header>; }
+export function AttioHeader({ children, actions, pageTitle = false }: { children: ReactNode; actions?: ReactNode; pageTitle?: boolean }) {
+  const Title = pageTitle ? "h1" : "strong";
+  return <header className="at-main-head at-block-header">
+    <Title className="at-block-header__title">{children}</Title>
+    {actions && <div className="at-block-header__actions">{actions}</div>}
+  </header>;
+}
 export function AttioTabs({ tabs, active, onChange, ariaLabel = 'Sections' }: { tabs: { id: string; label: string; icon?: IconName; count?: number }[]; active: string; onChange: (id: string) => void; ariaLabel?: string }) {
   return <Tabs value={active} onValueChange={onChange}><TabsList className="at-tabs at-block-tabs" aria-label={ariaLabel}>{tabs.map(tab => <TabsTrigger key={tab.id} value={tab.id}>{tab.icon && <Icon name={tab.icon}/>} {tab.label} {tab.count !== undefined && <AttioBadge>{tab.count}</AttioBadge>}</TabsTrigger>)}</TabsList></Tabs>;
 }

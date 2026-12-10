@@ -57,7 +57,7 @@ export function TaxHandoff({ load, money }: { load: Load; money: (value: string)
     <section className="grid gap-4 border-t pt-5" aria-labelledby="vendor-payments">
       <h2 id="vendor-payments" className="text-lg">Contractor payments</h2>
       <p className="text-sm text-muted-foreground">Export flagged vendor payments by payment method for the accountant to review.</p>
-      <WorkspaceForm label="Run contractor payment report" onSubmit={async data => {
+      <WorkspaceForm variant="outline" label="Run contractor payment report" onSubmit={async data => {
         setVendors(await load<Vendors>("us-vendor-report?year=" + encodeURIComponent(String(data.get("year")))));
       }}>
         <Field id="year" label="Calendar year" initial={today.slice(0,4)} />

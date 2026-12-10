@@ -91,3 +91,12 @@
   .at-pack .at-grid { grid-template-columns: minmax(0, 1fr); }
   .at-pack .at-list__row { flex-wrap: wrap; }
 }
+
+.at-pack .at-block-header__title { font: inherit; font-weight: 600; margin: 0; }
+.at-pack .at-page__head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--at-canvas);
+  padding-block: 6px;
+}

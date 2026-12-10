@@ -467,7 +467,7 @@ export function AttioFramework({ model, actions = {}, initialPage, theme = 'ligh
     {!simpleHeader && showMoreActions && <AttioMenu className="at-framework__more-menu" triggerClassName="at-framework__icon-button" triggerVariant="ghost" ariaLabel="More actions" align="end" label={<Icon name="more" size={15}/>} items={moreActionItems} onOpenChange={(open) => { if (open) actions.openMoreActions?.(); }}/>}
     {!simpleHeader && showAssistant && <AttioButton variant="secondary" className="at-framework__ask-button" leadingIcon="chat" aria-label={model.assistant?.label ?? 'Ask'} onClick={actions.openAssistant}>{model.assistant?.label ?? 'Ask'}</AttioButton>}
   </div> : undefined;
-  const header = <AttioHeader actions={headerActions}>{detail && collection ? <span className="at-framework__record-navigation">
+  const header = <AttioHeader actions={headerActions} pageTitle={Boolean(collection && !detail)}>{detail && collection ? <span className="at-framework__record-navigation">
     <Button ref={detailCloseButton} variant="ghost" size="sm" type="button" aria-label="Close record" onClick={closeDetail}><Icon name="close" size={13}/></Button>
     <Button variant="ghost" size="sm" type="button" className="is-previous" aria-label="Previous record" disabled={detailIndex <= 0} onClick={() => setDetailId(collection.records[detailIndex - 1]?.id ?? detail.id)}><Icon name="chevron" size={13}/></Button>
     <Button variant="ghost" size="sm" type="button" className="is-next" aria-label="Next record" disabled={detailIndex >= collection.records.length - 1} onClick={() => setDetailId(collection.records[detailIndex + 1]?.id ?? detail.id)}><Icon name="chevron" size={13}/></Button>
@@ -564,7 +564,7 @@ function ObjectView({ object, favorites, query, selected, onSelectionChange, det
   const hasRecordPage = (id: string) => Boolean(object.records.find((record) => record.id === id)?.recordPage);
   const columns: AttioColumn<FrameworkRow>[] = [{
     key: 'name', label: object.singular, sortable: true, width: 260, headerAction: object.customColumns === false ? undefined : 'add',
-    render: (_, row) => hasRecordPage(row.id) ? <Button variant="ghost" size="sm" type="button" className="at-framework__record-link" onClick={() => onDetail(row.id)}><span className="at-framework__record-icon"><Icon name={object.icon} size={10}/></span><span>{row.name}</span></Button> : <span className="at-framework__record-link"><span className="at-framework__record-icon"><Icon name={object.icon} size={10}/></span><span>{row.name}</span></span>,
+    render: (_, row) => hasRecordPage(row.id) ? <Button variant="ghost" size="sm" type="button" className="at-framework__record-link" title={row.name} onClick={() => onDetail(row.id)}><span className="at-framework__record-icon"><Icon name={object.icon} size={10}/></span><span title={row.name}>{row.name}</span></Button> : <span className="at-framework__record-link"><span className="at-framework__record-icon"><Icon name={object.icon} size={10}/></span><span title={row.name}>{row.name}</span></span>,
   }, ...availableColumns.filter((column) => column.key !== 'name' && !hidden.includes(column.key)).map((column) => ({
     key: column.key,
     label: column.label,

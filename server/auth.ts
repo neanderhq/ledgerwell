@@ -4,7 +4,7 @@ import { getAuth } from "firebase-admin/auth";
 import { cookies } from "next/headers";
 import { db, transaction } from "./db";
 import { field, Problem } from "./http";
-import { seedAccounts, type Member, type Role } from "./ledger";
+import { audit, seedAccounts, type Member, type Role } from "./ledger";
 
 const cookie = "ledgerwell_session";
 
@@ -38,7 +38,7 @@ function passwordValue(value: unknown, minimum: number) {
   return value;
 }
 
-export async function signedIn(): Promise<Member & { name: string; email: string; locked_through: string | null }> {
+export async function signedIn(): Promise<Member & { name: string; email: string; locked_through: string | null; department_code: string | null; department_name: string | null }> {
   const token = (await cookies()).get(cookie)?.value;
   if (!token) throw new Problem(401, "Sign in to continue.");
   const decoded = await tenantAuth().verifyIdToken(token, true).catch((error: { code?: string }) => {
@@ -46,8 +46,10 @@ export async function signedIn(): Promise<Member & { name: string; email: string
     throw new Problem(401, "Sign in again to continue.");
   });
   const { rows } = await db().query(
-    `select m.uid,m.workspace_id,m.role,m.email,w.name,w.locked_through::text
-     from members m join workspaces w on w.id=m.workspace_id where m.uid=$1`, [decoded.uid]);
+    `select m.uid,m.workspace_id,m.role,m.email,w.name,w.locked_through::text,m.department_code,d.name as department_name
+     from members m join workspaces w on w.id=m.workspace_id
+     left join departments d on d.workspace_id=m.workspace_id and d.code=m.department_code
+     where m.uid=$1 and m.active`, [decoded.uid]);
   if (!rows[0] || !decoded.email || rows[0].email !== decoded.email.toLowerCase()) {
     throw new Problem(403, "This account has no workspace access.");
   }
@@ -74,7 +76,7 @@ export async function signIn(body: Record<string, unknown>, secure: boolean) {
   }
   const result = await response.json();
   if (typeof result.idToken !== "string" || typeof result.localId !== "string") throw new Problem(503, "Managed sign-in is unavailable.");
-  const member = await db().query("select 1 from members where uid=$1 and email=$2", [result.localId, email]);
+  const member = await db().query("select 1 from members where uid=$1 and email=$2 and active", [result.localId, email]);
   if (!member.rowCount) throw new Problem(403, "This account has no workspace access.");
   (await cookies()).set(cookie, result.idToken, { httpOnly: true, secure, sameSite: "strict", path: "/", maxAge: 3600 });
   return { signedIn: true };
@@ -129,15 +131,39 @@ export async function addMember(member: Member, body: Record<string, unknown>) {
   const email = emailAddress(body.email);
   const password = passwordValue(body.password, 12);
   const role = body.role as Role;
-  if (role !== "preparer" && role !== "reviewer") throw new Problem(400, "Choose a valid role.");
+  if (role !== "preparer" && role !== "reviewer" && role !== "department-reader") throw new Problem(400, "Choose a valid role.");
+  const department = role === "department-reader" ? field(body.department, "department", 16) : null;
   return transaction(async (client) => {
     await client.query("select id from workspaces where id=$1 for update", [member.workspace_id]);
     if ((await client.query("select 1 from members where email=$1", [email])).rowCount) {
       throw new Problem(409, "This account is already a team member.");
     }
+    if (department && !(await client.query("select 1 from departments where workspace_id=$1 and code=$2", [member.workspace_id,department])).rowCount) {
+      throw new Problem(400, "Choose an available department.");
+    }
     const uid = await createIdentity(email, password);
-    await client.query("insert into members (workspace_id,uid,email,role) values ($1,$2,$3,$4)", [member.workspace_id, uid, email, role]);
+    await client.query("insert into members (workspace_id,uid,email,role,department_code) values ($1,$2,$3,$4,$5)", [member.workspace_id, uid, email, role, department]);
     await client.query("insert into audit_events (workspace_id,actor,action,target) values ($1,$2,'member.added',$3)", [member.workspace_id, member.uid, uid]);
     return { created: true };
+  });
+}
+
+export async function setMemberAccess(member: Member, body: Record<string, unknown>) {
+  if (member.role !== "controller") throw new Problem(403, "Only a controller can change team access.");
+  const email = emailAddress(body.email);
+  const active = body.active;
+  if (typeof active !== "boolean") throw new Problem(400, "Choose the member's access status.");
+  return transaction(async client => {
+    const item = await client.query(
+      "select uid,active from members where workspace_id=$1 and email=$2 and role<>'controller' for update",
+      [member.workspace_id,email]);
+    const subject = item.rows[0];
+    if (!subject) throw new Problem(404, "Team member unavailable.");
+    if (subject.active !== active) {
+      await client.query("update members set active=$3 where workspace_id=$1 and uid=$2",
+        [member.workspace_id,subject.uid,active]);
+      await audit(client,member,active ? "member.enabled" : "member.disabled",subject.uid);
+    }
+    return { active };
   });
 }

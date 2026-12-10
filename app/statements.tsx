@@ -11,7 +11,7 @@ type Row = { code: string; name: string; kind: string; cents: string };
 type Report = { profitLoss: Row[]; balanceSheet: Row[] | null; department: string | null; start: string; end: string; netIncome: string; totalAssets: string | null; totalLiabilitiesAndEquity: string | null };
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 
-export function Statements({ load, money, departments }: { load: Load; money: (cents: string) => string; departments: Department[] }) {
+export function Statements({ load, money, departments, selectedDepartment }: { load: Load; money: (cents: string) => string; departments: Department[]; selectedDepartment?: string }) {
   const [report, setReport] = useState<Report>();
   const scope = report?.department ? departments.find(item => item.code === report.department)?.name ?? report.department : "Company-wide";
   const today = new Date().toISOString().slice(0, 10);
@@ -33,7 +33,7 @@ export function Statements({ load, money, departments }: { load: Load; money: (c
   return <div className="grid gap-6">
     <WorkspaceForm label="Run statements" onSubmit={async data => {
       const params = new URLSearchParams({ from: String(data.get("from")), through: String(data.get("through")) });
-      const department = data.get("department");
+      const department = selectedDepartment ?? data.get("department");
       if (department && department !== "all") params.set("department",String(department));
       setReport(await load<Report>("financial-statements?" + params));
     }}>
@@ -41,7 +41,7 @@ export function Statements({ load, money, departments }: { load: Load; money: (c
         <Field id="from" label="Period start" type="date" initial={today.slice(0,7) + "-01"} />
         <Field id="through" label="Period end" type="date" initial={today} />
       </div>
-      <DepartmentField id="department" departments={departments} />
+      {!selectedDepartment && <DepartmentField id="department" departments={departments} />}
     </WorkspaceForm>
     {report && <>
       <StatementTable title="Profit and loss" subtitle={`${scope} · ${report.start} to ${report.end}`} rows={report.profitLoss}
