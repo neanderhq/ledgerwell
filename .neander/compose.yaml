@@ -32,10 +32,10 @@ x-neander:
       provider: Neander
       binding: public_origin
     - service: web
-      name: COMPANY_SETUP_KEY
-      required: true
-      source: user
-      provider: null
+      name: NEANDER_AUTH_FIRST_PUBLISHER_URL
+      required: false
+      source: provisioned
+      provider: IdentityPlatform
   probes:
     - path: /api/health
       success_status_range: 2xx

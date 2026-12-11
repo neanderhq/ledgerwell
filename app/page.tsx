@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { BookOpen } from "lucide-react";
 import { Field, WorkspaceForm } from "./forms";
+import { Entry } from "./entry";
 import { Aging, OpenItemEntry } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
@@ -50,33 +50,6 @@ function amount(value: string) {
   const cents = BigInt(value);
   const absolute = cents < 0n ? -cents : cents;
   return (cents < 0n ? "−" : "") + "$" + (absolute / 100n).toLocaleString("en-US") + "." + String(absolute % 100n).padStart(2, "0");
-}
-
-function Entry({ ready, onSignedIn }: { ready: boolean | null; onSignedIn: () => Promise<void> }) {
-  const [setupMode, setSetupMode] = useState(false);
-  return <main className="grid min-h-svh place-items-center bg-muted/40 p-4 sm:p-8">
-    <section className="w-full max-w-md rounded-xl border bg-card p-6 shadow-sm sm:p-9">
-      <div className="mb-6 flex items-center gap-2 text-sm font-semibold"><BookOpen size={18} aria-hidden /> Ledgerwell</div>
-      <h1 className="mb-2 text-3xl">{setupMode ? "Set up your workspace" : "Sign in"}</h1>
-      <p className="mb-7 text-sm text-muted-foreground">{setupMode ? "Create the controller account for this workspace." : "Access your accounting workspace."}</p>
-      <WorkspaceForm key={String(setupMode)} label={setupMode ? "Create workspace" : "Sign in"} onSubmit={async data => {
-        const input = Object.fromEntries(data);
-        if (setupMode) await load("setup", input);
-        await load("sign-in", { email: input.email, password: input.password });
-        await onSignedIn();
-      }}>
-        {setupMode && <>
-          <Field id="name" label="Workspace name" autoComplete="organization" />
-          <Field id="key" label="Setup key" type="password" autoComplete="off" />
-        </>}
-        <Field id="email" label="Email" type="email" autoComplete="username" />
-        <Field id="password" label="Password" type="password" autoComplete={setupMode ? "new-password" : "current-password"} />
-      </WorkspaceForm>
-      {ready && <Button className="mt-4 min-h-11" variant="outline" onClick={() => setSetupMode(!setupMode)}>
-        {setupMode ? "Back to sign in" : "Set up workspace"}
-      </Button>}
-    </section>
-  </main>;
 }
 
 function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> }) {
@@ -236,7 +209,7 @@ export default function Page() {
     Promise.resolve().then(refresh).catch((cause: RequestError) => { if (cause.status !== 401) setError(cause.message); }).finally(() => setLoading(false));
   }, [refresh]);
   if (!snapshot) return <>
-    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} onSignedIn={refresh} />}
+    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} load={load} onSignedIn={refresh} />}
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
   const { member, accounts, journals, team, statements, batches, departments } = snapshot;

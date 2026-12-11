@@ -1,10 +1,11 @@
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { applicationDefault, getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { cookies } from "next/headers";
 import { db, transaction } from "./db";
 import { field, Problem } from "./http";
 import { audit, seedAccounts, type Member, type Role } from "./ledger";
+import { publisherEmail } from "./publisher";
 
 const cookie = "ledgerwell_session";
 
@@ -56,19 +57,34 @@ export async function signedIn(): Promise<Member & { name: string; email: string
   return rows[0];
 }
 
-export async function signIn(body: Record<string, unknown>, secure: boolean) {
-  const email = emailAddress(body.email);
-  const password = passwordValue(body.password, 1);
+async function identityRequest(action: string, body: Record<string, unknown>) {
   const { tenantId, apiKey } = configuration();
   const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
   const base = emulator ? `http://${emulator}/identitytoolkit.googleapis.com` : "https://identitytoolkit.googleapis.com";
-  const response = await fetch(`${base}/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`, {
+  return fetch(`${base}/v1/accounts:${action}?key=${encodeURIComponent(apiKey)}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email, password, tenantId, returnSecureToken: true }),
+    body: JSON.stringify({ ...body, tenantId }),
     cache: "no-store",
     signal: AbortSignal.timeout(10000),
   });
+}
+
+async function establishSession(token: string, secure: boolean) {
+  (await cookies()).set(cookie, token, { httpOnly: true, secure, sameSite: "strict", path: "/", maxAge: 3600 });
+  return { signedIn: true };
+}
+
+async function signInMember(email: string, uid: string, token: string, secure: boolean) {
+  const member = await db().query("select 1 from members where uid=$1 and email=$2 and active", [uid, email]);
+  if (!member.rowCount) throw new Problem(403, "This account has no workspace access.");
+  return establishSession(token, secure);
+}
+
+export async function signIn(body: Record<string, unknown>, secure: boolean) {
+  const email = emailAddress(body.email);
+  const password = passwordValue(body.password, 1);
+  const response = await identityRequest("signInWithPassword", { email, password, returnSecureToken: true });
   if (!response.ok) {
     if (response.status === 429) throw new Problem(429, "Too many attempts. Try again shortly.");
     if (response.status >= 500) throw new Problem(503, "Managed sign-in is temporarily unavailable.");
@@ -76,10 +92,7 @@ export async function signIn(body: Record<string, unknown>, secure: boolean) {
   }
   const result = await response.json();
   if (typeof result.idToken !== "string" || typeof result.localId !== "string") throw new Problem(503, "Managed sign-in is unavailable.");
-  const member = await db().query("select 1 from members where uid=$1 and email=$2 and active", [result.localId, email]);
-  if (!member.rowCount) throw new Problem(403, "This account has no workspace access.");
-  (await cookies()).set(cookie, result.idToken, { httpOnly: true, secure, sameSite: "strict", path: "/", maxAge: 3600 });
-  return { signedIn: true };
+  return signInMember(email, result.localId, result.idToken, secure);
 }
 
 export async function signOut() {
@@ -105,25 +118,66 @@ async function createIdentity(email: string, password: string) {
   return uid;
 }
 
-export async function setup(body: Record<string, unknown>) {
-  const key = field(body.key, "setup key", 512);
-  const configured = process.env.COMPANY_SETUP_KEY;
-  if (!configured) throw new Problem(503, "Workspace setup is unavailable.");
-  const digest = (value: string) => createHash("sha256").update(value).digest();
-  if (!timingSafeEqual(digest(key), digest(configured))) throw new Problem(403, "Workspace setup is unavailable.");
+async function checkWorkspaceIsUnclaimed() {
+  const existing = await db().query("select 1 from workspaces limit 1");
+  if (existing.rowCount) throw new Problem(409, "This workspace has already been set up.");
+}
+
+export async function requestEmailLink(body: Record<string, unknown>, origin: string, forSetup: boolean) {
+  const email = emailAddress(body.email);
+  if (forSetup) {
+    await checkWorkspaceIsUnclaimed();
+    if (email !== await publisherEmail()) return { accepted: true };
+  } else {
+    const member = await db().query("select 1 from members where email=$1 and active", [email]);
+    if (!member.rowCount) return { accepted: true };
+  }
+  const destination = new URL("/", origin);
+  destination.searchParams.set("entry", forSetup ? "setup" : "sign-in");
+  const sent = await identityRequest("sendOobCode", {
+    requestType: "EMAIL_SIGNIN", email, continueUrl: destination.href, canHandleCodeInApp: true,
+  });
+  if (sent.status === 429) throw new Problem(429, "Wait a moment before requesting another link.");
+  if (!sent.ok) throw new Problem(503, "Sign-in links are temporarily unavailable.");
+  return { accepted: true };
+}
+
+async function redeemEmailLink(email: string, body: Record<string, unknown>) {
+  const code = field(body.code, "sign-in link code", 2048);
+  const response = await identityRequest("signInWithEmailLink", { email, oobCode: code });
+  if (response.status >= 500) throw new Problem(503, "Managed sign-in is temporarily unavailable.");
+  if (!response.ok) throw new Problem(401, "The link is invalid or expired. Request a new sign-in link.");
+  const result = await response.json();
+  if (typeof result.idToken !== "string") throw new Problem(503, "Managed sign-in is unavailable.");
+  const user = await tenantAuth().verifyIdToken(result.idToken, true).catch(() => null);
+  if (!user?.email_verified || user.email?.toLowerCase() !== email) {
+    throw new Problem(403, "Verify your email before continuing.");
+  }
+  return { uid: user.uid, token: result.idToken as string };
+}
+
+export async function signInWithLink(body: Record<string, unknown>, secure: boolean) {
+  const email = emailAddress(body.email);
+  const { uid, token } = await redeemEmailLink(email, body);
+  return signInMember(email, uid, token, secure);
+}
+
+export async function setup(body: Record<string, unknown>, secure: boolean) {
   const email = emailAddress(body.email);
   const name = field(body.name, "workspace name", 80);
-  const password = passwordValue(body.password, 12);
-  return transaction(async (client) => {
+  await checkWorkspaceIsUnclaimed();
+  if (email !== await publisherEmail()) throw new Problem(403, "Sign in with the email you used to publish Ledgerwell.");
+  const { uid, token } = await redeemEmailLink(email, body);
+  await transaction(async (client) => {
     await client.query("select pg_advisory_xact_lock(77542305)");
     if ((await client.query("select 1 from workspaces limit 1")).rowCount) throw new Problem(409, "This workspace has already been set up.");
     const workspace = randomUUID();
-    const uid = await createIdentity(email, password);
     await client.query("insert into workspaces (id,name) values ($1,$2)", [workspace, name]);
     await client.query("insert into members (workspace_id,uid,email,role) values ($1,$2,$3,'controller')", [workspace, uid, email]);
     await seedAccounts(client, workspace);
-    return { created: true };
   });
+  await establishSession(token, secure);
+  return { created: true };
 }
 
 export async function addMember(member: Member, body: Record<string, unknown>) {
