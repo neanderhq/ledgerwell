@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
 import { Aging, OpenItemEntry } from "./open-items";
@@ -184,6 +184,7 @@ function Reversal({ original, refresh }: { original: Journal; refresh: () => Pro
 }
 
 export default function Page() {
+  const focusWorkspace = useRef(false);
   const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[] }>();
   const [ready, setReady] = useState<boolean | null>(null);
   const [error, setError] = useState("");
@@ -208,8 +209,19 @@ export default function Page() {
     load<{ setupRequired: boolean }>("setup-status").then(value => setReady(value.setupRequired)).catch(() => setReady(false));
     Promise.resolve().then(refresh).catch((cause: RequestError) => { if (cause.status !== 401) setError(cause.message); }).finally(() => setLoading(false));
   }, [refresh]);
+  const workspaceOpen = Boolean(snapshot);
+  useEffect(() => {
+    if (!workspaceOpen || !focusWorkspace.current) return;
+    focusWorkspace.current = false;
+    const title = document.querySelector<HTMLElement>("main h1");
+    title?.setAttribute("tabindex", "-1");
+    title?.focus();
+  }, [workspaceOpen]);
   if (!snapshot) return <>
-    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} load={load} onSignedIn={refresh} />}
+    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} load={load} onSignedIn={async () => {
+      focusWorkspace.current = true;
+      await refresh();
+    }} />}
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
   const { member, accounts, journals, team, statements, batches, departments } = snapshot;

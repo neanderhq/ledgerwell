@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BookOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, WorkspaceForm } from "./forms";
@@ -14,6 +14,8 @@ export function Entry({ ready, load, onSignedIn }: {
 }) {
   const [mode, setMode] = useState<Mode>("password");
   const [link, setLink] = useState<{ code: string; setup: boolean }>();
+  const heading = useRef<HTMLHeadingElement>(null);
+  const moveFocus = useRef(false);
   useEffect(() => {
     const url = new URL(window.location.href);
     const code = url.searchParams.get("oobCode");
@@ -21,8 +23,17 @@ export function Entry({ ready, load, onSignedIn }: {
     const setup = url.searchParams.get("entry") === "setup"
       || url.searchParams.get("continueUrl") === `${url.origin}/?entry=setup`;
     window.history.replaceState(null, "", url.pathname);
-    queueMicrotask(() => setLink({ code, setup }));
+    queueMicrotask(() => {
+      moveFocus.current = true;
+      setLink({ code, setup });
+    });
   }, []);
+
+  function switchMode(next: Mode) {
+    moveFocus.current = true;
+    setLink(undefined);
+    setMode(next);
+  }
 
   const setup = link?.setup ?? mode === "setup";
   const password = !link && mode === "password";
@@ -35,10 +46,17 @@ export function Entry({ ready, load, onSignedIn }: {
     : setup ? "Use the email address you published with in Neander."
       : password ? "Access your accounting workspace." : "Sign in with a link sent to your email.";
 
+  useEffect(() => {
+    if (moveFocus.current) {
+      moveFocus.current = false;
+      heading.current?.focus();
+    }
+  }, [action]);
+
   return <main className="grid min-h-svh place-items-center bg-muted/40 p-4 sm:p-8">
     <section className="w-full max-w-md rounded-xl border bg-card p-6 shadow-sm sm:p-9">
       <div className="mb-6 flex items-center gap-2 text-sm font-semibold"><BookOpen size={18} aria-hidden /> Ledgerwell</div>
-      <h1 className="mb-2 text-3xl">{title}</h1>
+      <h1 ref={heading} tabIndex={-1} className="mb-2 text-3xl">{title}</h1>
       <p className="mb-7 text-sm text-muted-foreground">{description}</p>
       <WorkspaceForm key={action} label={label}
         onSuccess={!link && !password ? "If this address has access, check your email for a sign-in link." : undefined}
@@ -53,11 +71,11 @@ export function Entry({ ready, load, onSignedIn }: {
       </WorkspaceForm>
       <div className="mt-4 flex flex-wrap gap-2">
         {(link || mode !== "password") && <Button className="min-h-11" variant="outline"
-          onClick={() => { setLink(undefined); setMode("password"); }}>Back to sign in</Button>}
+          onClick={() => switchMode("password")}>Back to sign in</Button>}
         {!link && mode === "password" && <Button className="min-h-11" variant="outline"
-          onClick={() => setMode("link")}>Use an email link</Button>}
+          onClick={() => switchMode("link")}>Use an email link</Button>}
         {!link && ready && mode !== "setup" && <Button className="min-h-11" variant="outline"
-          onClick={() => setMode("setup")}>Set up workspace</Button>}
+          onClick={() => switchMode("setup")}>Set up workspace</Button>}
       </div>
     </section>
   </main>;
