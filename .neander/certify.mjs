@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
+import { setTimeout as pause } from "node:timers/promises";
 
 const configured = new URL(process.env.NEANDER_CERTIFICATION_ORIGIN ?? "");
 const origin = configured.origin;
 const local = configured.protocol === "http:" && ["localhost", "127.0.0.1"].includes(configured.hostname);
 assert.ok(configured.protocol === "https:" || local, "Use a staging or loopback origin");
-const key = process.env.NEANDER_CERTIFICATION_COMPANY_SETUP_KEY;
-assert.ok(key, "A setup input is required for certification");
+const publisher = local ? process.env.LEDGERWELL_TEST_EMAIL ?? "publisher@ledgerwell.example"
+  : process.env.NEANDER_CERTIFICATION_INBOX;
+assert.ok(publisher, "Use the inbox of the account publishing this disposable Ledgerwell instance");
 const suffix = randomUUID();
 const accounts = ["controller", "preparer", "reviewer"].map(role => ({
   role,
@@ -16,6 +18,7 @@ const accounts = ["controller", "preparer", "reviewer"].map(role => ({
   cookie: undefined,
 }));
 const [controller, preparer, reviewer] = accounts;
+controller.email = publisher;
 const credentials = ({ email, password }) => ({ email, password });
 
 async function request(action, { actor, data, status = 200 } = {}) {
@@ -28,17 +31,66 @@ async function request(action, { actor, data, status = 200 } = {}) {
   });
   assert.equal(response.status, status, `${data ? "POST" : "GET"} /api/ledger/${action}`);
   const body = await response.json();
-  if (action === "sign-in" && response.ok) {
+  if (["sign-in", "setup"].includes(action) && actor && response.ok) {
     actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
     assert.ok(actor.cookie, "Expected an authenticated session");
   }
   return body;
 }
 
+async function controllerLink() {
+  if (local) {
+    const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+    const project = process.env.NEANDER_AUTH_PROJECT_ID;
+    const tenant = process.env.NEANDER_AUTH_TENANT_ID;
+    assert.ok(emulator && /^127\.0\.0\.1:\d+$/.test(emulator) && project && tenant);
+    const response = await fetch(
+      `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
+      { signal: AbortSignal.timeout(5000) },
+    );
+    assert.equal(response.status, 200);
+    const messages = (await response.json()).oobCodes;
+    return messages.findLast(message => message.email === publisher && message.requestType === "EMAIL_SIGNIN")?.oobCode;
+  }
+  const token = process.env.NEANDER_CERTIFICATION_MAIL_TOKEN;
+  assert.ok(token, "Require the verified staging publisher's dedicated mailbox token");
+  const seen = new Set();
+  const deadline = Date.now() + 180_000;
+  async function mailbox(path) {
+    const response = await fetch(new URL(path, "https://api.mail.tm"), {
+      headers: { authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(response.status, 200, "Read the dedicated staging mailbox");
+    return response.json();
+  }
+  while (Date.now() < deadline) {
+    for (const row of (await mailbox("/messages"))["hydra:member"]) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      const message = await mailbox("/messages/" + encodeURIComponent(row.id));
+      if (!message.to.some(item => item.address === publisher)) continue;
+      for (const candidate of (message.text ?? "").match(/https:\/\/[^\s<>]+/g) ?? []) {
+        const url = URL.parse(candidate);
+        if (!url) continue;
+        const link = URL.parse(url.searchParams.get("link") ?? candidate);
+        const next = link && URL.parse(link.searchParams.get("continueUrl") ?? "");
+        if (next?.origin === origin && next.searchParams.get("entry") === "setup" && link.searchParams.has("oobCode")) {
+          return link.searchParams.get("oobCode");
+        }
+      }
+    }
+    await pause(3000);
+  }
+}
+
 assert.equal((await fetch(origin + "/api/ready", { signal: AbortSignal.timeout(15000) })).status, 200, "GET /api/ready");
 await request("journals", { status: 401 });
-await request("setup", { data: { ...credentials(controller), key, name: "Northline Systems" }, status: 201 });
-await request("sign-in", { actor: controller, data: credentials(controller) });
+await request("setup", { data: { email: preparer.email, name: "Other company", code: "invalid" }, status: 403 });
+await request("send-setup-link", { data: { email: controller.email } });
+const code = await controllerLink();
+assert.ok(code, "The first publisher received the normal verification link");
+await request("setup", { actor: controller, data: { email: controller.email, code, name: "Northline Systems" }, status: 201 });
+await request("setup", { data: { email: controller.email, code, name: "Another workspace" }, status: 409 });
 for (const actor of [preparer, reviewer]) {
   await request("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
   await request("sign-in", { actor, data: credentials(actor) });

@@ -2,19 +2,18 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
-const setupKey = process.env.COMPANY_SETUP_KEY;
-assert.ok(origin && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin) && setupKey,
-  "Use a fresh local fixture workspace.");
+const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+const project = process.env.NEANDER_AUTH_PROJECT_ID;
+const tenant = process.env.NEANDER_AUTH_TENANT_ID;
+assert.ok(origin && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
+  && /^127\.0\.0\.1:\d+$/.test(emulator ?? "") && project && tenant, "Use a fresh local workspace and identity emulator.");
 
 const suffix = randomUUID();
 const roles = ["controller","preparer","reviewer"].map(role => ({
   role, email: `${role}-${suffix}@ledgerwell.example`, password: randomUUID() + "s9#",
 }));
 const [controller, preparer, reviewer] = roles;
-if (process.env.LEDGERWELL_TEST_EMAIL && process.env.LEDGERWELL_TEST_PASSWORD) {
-  controller.email = process.env.LEDGERWELL_TEST_EMAIL;
-  controller.password = process.env.LEDGERWELL_TEST_PASSWORD;
-}
+controller.email = process.env.LEDGERWELL_TEST_EMAIL ?? "publisher@ledgerwell.example";
 const credentials = ({ email, password }) => ({ email, password });
 
 async function call(action, { actor, data, status = 200 } = {}) {
@@ -26,12 +25,23 @@ async function call(action, { actor, data, status = 200 } = {}) {
   });
   const value = await response.json();
   assert.equal(response.status, status, `${action}: ${value.message ?? ""}`);
-  if (action === "sign-in") actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
+  if (["sign-in", "setup"].includes(action) && actor) {
+    actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
+    assert.ok(actor.cookie);
+  }
   return value;
 }
 
-await call("setup", { data: { ...credentials(controller), key: setupKey, name: "Northline Systems" }, status: 201 });
-await call("sign-in", { actor: controller, data: credentials(controller) });
+await call("send-setup-link", { data: { email: controller.email } });
+const mailbox = await fetch(
+  `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
+  { signal: AbortSignal.timeout(5000) },
+);
+assert.equal(mailbox.status, 200);
+const { oobCodes } = await mailbox.json();
+const link = oobCodes.findLast(message => message.email === controller.email && message.requestType === "EMAIL_SIGNIN");
+assert.ok(link?.oobCode);
+await call("setup", { actor: controller, data: { email: controller.email, code: link.oobCode, name: "Northline Systems" }, status: 201 });
 for (const actor of [preparer, reviewer]) {
   await call("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
   await call("sign-in", { actor, data: credentials(actor) });

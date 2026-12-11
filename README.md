@@ -98,7 +98,10 @@ and use `protect --repo OWNER/NAME --clone-lab` to finish setup.
 
 ## Ledgerwell
 
-Set up the controller using the workspace setup key supplied through Neander.
+Publish in Neander, then open Ledgerwell and request a sign-in link with the
+publisher's verified email. Complete the link to name the company and become
+its first controller. After setup, sign in with an email link or an existing
+password.
 A controller can create named finance accounts and choose preparer or reviewer
 access. A preparer makes a balanced, dated journal draft. A different reviewer
 posts it. Use the ledger and trial balance to verify posting, and create a
@@ -114,11 +117,12 @@ system-of-record acceptance are tracked in Clone Lab issue #88.
 
 Use `node .neander/migrate.mjs` with an isolated Postgres database for local work.
 Managed Publish uses the locked Drizzle migration profile and Identity Platform.
-For local browser testing, configure a dedicated Firebase Auth emulator tenant,
-the loopback origin and a local setup key. Never reuse those inputs in staging.
+For local browser testing, use an isolated Firebase Auth emulator tenant and a
+loopback fixture for Neander's first-publisher endpoint. A managed published
+app receives that endpoint address from Neander.
 
 For the local accounting integration walkthrough, migrate a fresh Postgres
-database, start the app with a dedicated Identity Platform emulator tenant,
-and set `LEDGERWELL_TEST_ORIGIN` and `COMPANY_SETUP_KEY` before running
-`node scripts/verify-daily-books.mjs`. The fixture replays two closes and
+database and start the app with a dedicated Identity Platform emulator tenant.
+Give the test process the app origin and its emulator project and tenant.
+Run `node scripts/verify-daily-books.mjs`. The fixture replays two closes and
 compares receivables, payables and company statements to expected totals.

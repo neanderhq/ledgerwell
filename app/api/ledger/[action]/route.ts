@@ -1,4 +1,4 @@
-import { addMember, setMemberAccess, setup, signedIn, signIn, signOut } from "@/server/auth";
+import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, signInWithLink, signOut } from "@/server/auth";
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
@@ -33,7 +33,7 @@ export function GET(request: Request, context: Context) {
       const dbConfigured = Boolean(process.env.DATABASE_URL);
       if (!dbConfigured) return response({ setupRequired: false });
       const result = await db().query("select exists (select from workspaces) as initialized");
-      return response({ setupRequired: !result.rows[0].initialized && Boolean(process.env.COMPANY_SETUP_KEY) });
+      return response({ setupRequired: !result.rows[0].initialized });
     }
     const member = await signedIn();
     if (action === "workspace") return response(member);
@@ -125,8 +125,12 @@ export function POST(request: Request, context: Context) {
     }
     const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : 32768);
     if (action === "sign-in") return response(await signIn(body, expected.startsWith("https:")));
+    if (action === "send-setup-link" || action === "send-sign-in-link") {
+      return response(await requestEmailLink(body, expected, action === "send-setup-link"));
+    }
+    if (action === "redeem-sign-in-link") return response(await signInWithLink(body, expected.startsWith("https:")));
     if (action === "sign-out") return response(await signOut());
-    if (action === "setup") return response(await setup(body), 201);
+    if (action === "setup") return response(await setup(body, expected.startsWith("https:")), 201);
     const member = await signedIn();
     if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     if (action === "open-item") return response(await createOpenItem(member, body), 201);
