@@ -139,7 +139,7 @@ export function POST(request: Request, context: Context) {
     if (action === "batch-post") return response(await postBatch(member, body.id));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
-    if (action === "bank-reconcile") return response(await reconcile(member, body.id));
+    if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member-access") return response(await setMemberAccess(member,body));

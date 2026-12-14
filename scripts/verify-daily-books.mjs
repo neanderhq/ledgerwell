@@ -48,6 +48,7 @@ for (const actor of [preparer, reviewer]) {
 }
 const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
 const post = id => call("post", { actor: reviewer, data: { id } });
+const readBank = id => call("statement?id=" + id, { actor: reviewer });
 const sep = "2026-09-30";
 const oct = "2026-10-31";
 
@@ -76,7 +77,8 @@ const bank = {
 await create("bank-import", { ...bank, closing: "81.00" }, 409);
 assert.equal((await create("bank-import", bank)).id, bank.id);
 assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
-await call("bank-reconcile", { actor: reviewer, data: { id: bank.id }, status: 409 });
+const unmatchedBank = await readBank(bank.id);
+await call("bank-reconcile", { actor: reviewer, data: { id: bank.id, matchRevision: unmatchedBank.matchRevision }, status: 409 });
 await call("lock", { actor: controller, data: { date: sep }, status: 409 });
 for (const [reference, transaction] of [["rcpt-901", payment], ["pmt-410", transfer]]) {
   const candidates = await call(`bank-candidates?id=${bank.id}&reference=${reference}`, { actor: preparer });
@@ -84,8 +86,9 @@ for (const [reference, transaction] of [["rcpt-901", payment], ["pmt-410", trans
   assert.equal(candidates[0].id, transaction.id);
   await create("bank-match", { id: bank.id, reference, journal: transaction.id, line: candidates[0].line_no }, 200);
 }
-await call("bank-reconcile", { actor: preparer, data: { id: bank.id }, status: 403 });
-await call("bank-reconcile", { actor: reviewer, data: { id: bank.id } });
+const matchedBank = { id: bank.id, matchRevision: (await readBank(bank.id)).matchRevision };
+await call("bank-reconcile", { actor: preparer, data: matchedBank, status: 403 });
+await call("bank-reconcile", { actor: reviewer, data: matchedBank });
 await call("lock", { actor: controller, data: { date: sep } });
 assert.equal((await create("bank-import", bank)).id, bank.id);
 await create("bank-match", { id: bank.id, reference: "rcpt-901", journal: null }, 409);
@@ -125,7 +128,7 @@ const octoberMatches = await call(`bank-candidates?id=${octoberBank.id}&referenc
 assert.equal(octoberMatches.length,1);
 assert.equal(octoberMatches[0].id,payrollJournals[0].id);
 await create("bank-match", { id: octoberBank.id, reference: "pp-oct-4", journal: octoberMatches[0].id, line: octoberMatches[0].line_no }, 200);
-await call("bank-reconcile", { actor: reviewer, data: { id: octoberBank.id } });
+await call("bank-reconcile", { actor: reviewer, data: { id: octoberBank.id, matchRevision: (await readBank(octoberBank.id)).matchRevision } });
 await call("lock", { actor: controller, data: { date: oct } });
 
 const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });

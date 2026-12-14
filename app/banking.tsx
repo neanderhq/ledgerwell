@@ -14,6 +14,7 @@ type BankLine = {
   reference: string; bank_date: string; description: string; amount_cents: string;
   journal_id: string | null; memo: string | null;
 };
+type StatementDetails = { lines: BankLine[]; matchRevision: number };
 export type Statement = {
   id: string; name: string; starts_on: string; ends_on: string; unmatched: number;
   opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null;
@@ -59,13 +60,14 @@ export function ImportStatementForm({ accounts, load, refresh }: { accounts: Acc
 export function StatementPanel({ statement, load, money, refresh, canReview }: {
   statement: Statement; load: Load; money: (value: string) => string; refresh: () => Promise<void>; canReview: boolean;
 }) {
-  const [lines, setLines] = useState<BankLine[]>();
+  const [details, setDetails] = useState<StatementDetails>();
+  const lines = details?.lines;
   const [reviewLine, setReviewLine] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [error, setError] = useState("");
   const [options, setOptions] = useState<Candidate[]>();
   const query = "id=" + encodeURIComponent(statement.id);
-  const read = useCallback(async () => setLines(await load<BankLine[]>("statement?" + query)), [load, query]);
+  const read = useCallback(async () => setDetails(await load<StatementDetails>("statement?" + query)), [load, query]);
   useEffect(() => { Promise.resolve().then(read).catch(reason => setError(reason.message)); }, [read]);
   async function select(line: BankLine) {
     setOptions(undefined);
@@ -119,8 +121,8 @@ export function StatementPanel({ statement, load, money, refresh, canReview }: {
       <span className="text-sm">Page {page + 1}</span>
       <Button type="button" variant="outline" className="min-h-11" onClick={() => setPage(page + 1)} disabled={start + 25 >= lines.length}>Next</Button>
     </div>}
-    {canReview && !statement.reconciled_at && <WorkspaceForm label="Reconcile statement" onSuccess="Statement reconciled." onSubmit={async () => {
-      await load("bank-reconcile", { id: statement.id });
+    {canReview && !statement.reconciled_at && details && <WorkspaceForm label="Reconcile statement" onSuccess="Statement reconciled." onSubmit={async () => {
+      await load("bank-reconcile", { id: statement.id, matchRevision: details.matchRevision });
       await refresh();
     }} />}
   </div>;
