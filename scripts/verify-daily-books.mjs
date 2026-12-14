@@ -110,8 +110,10 @@ try {
     ["1000 · Operating cash", "Unassigned", "−$78.00"],
   ].entries()) {
     const row = batchRows.nth(index);
-    await expect(row.getByText(account, { exact: true })).toBeVisible();
-    await expect(row.getByText(`Department: ${allocation}`, { exact: true })).toBeVisible();
+    const department = `Department: ${allocation}`;
+    await expect(row).toBeVisible();
+    await expect(row).toHaveText(`${account} ${department} ${amount}`, { useInnerText: true });
+    await expect(row.getByText(department, { exact: true })).toBeVisible();
     await expect(row.getByText(amount, { exact: true })).toBeVisible();
   }
 } finally {
@@ -198,6 +200,7 @@ assert.equal((await create("batch-import", payroll)).id, payroll.id);
 assert.equal((await create("batch-import", { ...payroll, id: randomUUID() })).id, payroll.id);
 const payrollJournals = await call("batch-detail?id=" + payroll.id, { actor: reviewer });
 assert.equal(payrollJournals.length, 1);
+assert.deepEqual(payrollJournals[0].lines.map(line => line.department), [null, null]);
 await call("post", { actor: reviewer, data: { id: payrollJournals[0].id }, status: 409 });
 await call("batch-post", { actor: preparer, data: { id: payroll.id }, status: 403 });
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
