@@ -126,7 +126,7 @@ export async function batchDetail(member: Member, input: unknown) {
   const id = uuid(input);
   const { rows } = await db().query(
     `select j.id,j.memo,j.book_date::text,
-       json_agg(json_build_object('account',l.account_code,'name',a.name,'cents',l.amount_cents::text) order by l.line_no) as lines
+       json_agg(json_build_object('account',l.account_code,'name',a.name,'cents',l.amount_cents::text,'department',l.department_code) order by l.line_no) as lines
      from journal_batch_items i
      join journals j on j.workspace_id=i.workspace_id and j.id=i.journal_id
      join journal_lines l on l.workspace_id=j.workspace_id and l.journal_id=j.id
