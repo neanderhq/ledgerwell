@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { chromium, expect } from "@playwright/test";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -48,6 +49,90 @@ for (const actor of [preparer, reviewer]) {
 }
 const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
 const post = id => call("post", { actor: reviewer, data: { id } });
+
+const journal = {
+  id: randomUUID(), date: "2027-01-15", memo: "Allocated operating expenses",
+  lines: [
+    { account: "6100", amount: "11.00", department: "FIN" },
+    { account: "6100", amount: "22.00", department: "OPS" },
+    { account: "6100", amount: "4.00", department: null },
+    { account: "1000", amount: "-37.00", department: null },
+  ],
+};
+const batch = {
+  id: randomUUID(), source: "Allocated payroll",
+  csv: [
+    "reference,date,memo,account,amount,department",
+    "payroll,2027-01-15,January payroll,5000,31.00,FIN",
+    "payroll,2027-01-15,January payroll,5000,42.00,OPS",
+    "payroll,2027-01-15,January payroll,5000,5.00,",
+    "payroll,2027-01-15,January payroll,1000,-78.00,",
+  ].join("\n"),
+};
+await create("draft", journal);
+await create("batch-import", batch);
+
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage();
+  await page.goto(origin);
+  await page.getByLabel("Email").fill(reviewer.email);
+  await page.getByLabel("Password").fill(reviewer.password);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+  await page.getByRole("button", { name: journal.memo, exact: true }).click();
+  const journalReview = page.getByRole("region", { name: `${journal.memo} record panel` });
+  await expect(journalReview.getByRole("button", { name: "Post journal" })).toBeVisible();
+  const journalRows = journalReview.locator("tbody tr");
+  await expect(journalRows).toHaveCount(4);
+  for (const [index, [account, allocation, amount]] of [
+    ["Operating expense", "Finance (FIN)", "$11.00"],
+    ["Operating expense", "Operations (OPS)", "$22.00"],
+    ["Operating expense", "Unassigned", "$4.00"],
+    ["Operating cash", "Unassigned", "−$37.00"],
+  ].entries()) {
+    const row = journalRows.nth(index);
+    await expect(row.getByRole("cell", { name: allocation, exact: true })).toBeVisible();
+    await expect(row.getByRole("cell")).toHaveText([account, allocation, amount]);
+  }
+  await page.getByRole("button", { name: "Close record" }).click();
+
+  await page.getByRole("button", { name: "Journal batches", exact: true }).click();
+  await page.getByRole("button", { name: batch.source, exact: true }).click();
+  const batchReview = page.getByRole("region", { name: `${batch.source} record panel` });
+  await expect(batchReview.getByRole("button", { name: "Post batch" })).toBeVisible();
+  const batchRows = batchReview.locator("ol ul > li");
+  await expect(batchRows).toHaveCount(4);
+  for (const [index, [account, allocation, amount]] of [
+    ["5000 · Payroll expense", "Finance (FIN)", "$31.00"],
+    ["5000 · Payroll expense", "Operations (OPS)", "$42.00"],
+    ["5000 · Payroll expense", "Unassigned", "$5.00"],
+    ["1000 · Operating cash", "Unassigned", "−$78.00"],
+  ].entries()) {
+    const row = batchRows.nth(index);
+    await expect(row.getByText(account, { exact: true })).toBeVisible();
+    await expect(row.getByText(`Department: ${allocation}`, { exact: true })).toBeVisible();
+    await expect(row.getByText(amount, { exact: true })).toBeVisible();
+  }
+} finally {
+  await browser.close();
+}
+
+await post(journal.id);
+await call("batch-post", { actor: reviewer, data: { id: batch.id } });
+for (const [code, operating, payroll] of [
+  ["FIN", "1100", "3100"],
+  ["OPS", "2200", "4200"],
+  [null, "3700", "7800"],
+]) {
+  const params = new URLSearchParams({ from: journal.date, through: journal.date });
+  if (code) params.set("department", code);
+  const report = await call("financial-statements?" + params, { actor: reviewer });
+  assert.equal(report.department, code);
+  assert.equal(report.profitLoss.find(row => row.code === "6100").cents, operating);
+  assert.equal(report.profitLoss.find(row => row.code === "5000").cents, payroll);
+}
+
 const sep = "2026-09-30";
 const oct = "2026-10-31";
 

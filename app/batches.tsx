@@ -4,10 +4,12 @@ import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import type { Line } from "@/server/ledger";
+import { departmentLabel, type Department } from "./departments";
 import { Field, WorkspaceForm } from "./forms";
 
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
-type Journal = { id: string; memo: string; book_date: string; lines: { account: string; name: string; cents: string }[] };
+type Journal = { id: string; memo: string; book_date: string; lines: (Line & { name: string })[] };
 export type Batch = {
   id: string; source: string; created_by: string; posted_at: string | null;
   journals: number; first_date: string; last_date: string;
@@ -35,8 +37,8 @@ export function BatchImport({ load, refresh }: { load: Load; refresh: () => Prom
   </WorkspaceForm>;
 }
 
-export function BatchDetail({ batch, canPost, load, money, refresh }: {
-  batch: Batch; canPost: boolean; load: Load; money: (value: string) => string; refresh: () => Promise<void>;
+export function BatchDetail({ batch, departments, canPost, load, money, refresh }: {
+  batch: Batch; departments: Department[]; canPost: boolean; load: Load; money: (value: string) => string; refresh: () => Promise<void>;
 }) {
   const [data, setData] = useState<Journal[]>();
   const [error, setError] = useState("");
@@ -52,7 +54,11 @@ export function BatchDetail({ batch, canPost, load, money, refresh }: {
       {data.slice(start,start+20).map(journal => <li key={journal.id} className="grid gap-2 py-3">
         <p className="font-medium">{journal.memo} · {journal.book_date}</p>
         <ul className="grid gap-1">{journal.lines.map((line,index) => <li key={index} className="flex justify-between gap-3 text-sm">
-          <span>{line.account} · {line.name}</span><span className="tabular-nums">{money(line.cents)}</span>
+          <span className="wrap-anywhere">
+            {line.account} · {line.name}
+            <span className="block text-muted-foreground">Department: {departmentLabel(line.department, departments)}</span>
+          </span>
+          <span className="tabular-nums">{money(line.cents)}</span>
         </li>)}</ul>
       </li>)}
     </ol>}
