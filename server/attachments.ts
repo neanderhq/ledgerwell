@@ -84,11 +84,12 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
       if (existing.actor !== member.uid || existing.sha256 !== digest || existing.name !== name || existing.size !== buffer.length) {
         throw new Problem(409, "That attachment reference is already in use.");
       }
-      return Boolean(existing.stored_at);
+      if (existing.stored_at) return true;
     }
     const { rows: entries } = await client.query(
       "select created_by,posted_at,rejected_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal]);
     if (entries[0]?.rejected_at) throw new Problem(409, "This journal has been rejected.");
+    if (existing) return false;
     if (entries[0]?.posted_at || (entries[0]?.created_by !== member.uid && member.role !== "controller")) {
       throw new Problem(403, "Only the draft creator or a controller can attach supporting files.");
     }
@@ -117,6 +118,13 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
       }
     }
     await transaction(async client => {
+      await requireOpen(client,member);
+      const { rows: [pending] } = await client.query(
+        `select j.rejected_at from journal_attachments a
+         join journals j on j.workspace_id=a.workspace_id and j.id=a.journal_id
+         where a.workspace_id=$1 and a.journal_id=$2 and a.id=$3 and a.stored_at is null`,
+        [member.workspace_id,journal,id]);
+      if (pending?.rejected_at) throw new Problem(409, "This journal has been rejected.");
       const updated = await client.query(
         "update journal_attachments set stored_at=now() where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
         [member.workspace_id,journal,id]);

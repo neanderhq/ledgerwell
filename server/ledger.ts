@@ -65,15 +65,17 @@ export async function audit(client: PoolClient, member: Member, action: string, 
 }
 
 export async function insertDraft(client: PoolClient, member: Member, entry: Entry, reverses: string | null = null) {
-  const existing = await client.query("select 1 from journals where workspace_id=$1 and id=$2", [member.workspace_id, entry.id]);
-  if (existing.rowCount) {
-    const prior = await client.query(
-      `select book_date::text, memo, created_by, reverses from journals where workspace_id=$1 and id=$2`, [member.workspace_id, entry.id]);
+  const { rows: [prior] } = await client.query(
+    `select book_date::text, memo, created_by, reverses, rejected_at from journals where workspace_id=$1 and id=$2`,
+    [member.workspace_id, entry.id]);
+  if (prior) {
     const previous = await client.query(
       `select account_code as account,amount_cents::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no`, [member.workspace_id, entry.id]);
-    const row = prior.rows[0];
-    if (row.created_by === member.uid && row.book_date === entry.book_date && row.memo === entry.memo &&
-      row.reverses === reverses && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
+    if (prior.created_by === member.uid && prior.book_date === entry.book_date && prior.memo === entry.memo &&
+      prior.reverses === reverses && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) {
+      if (prior.rejected_at) throw new Problem(409, "This journal has been rejected.");
+      return;
+    }
     throw new Problem(409, "That journal reference is already in use.");
   }
   const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [

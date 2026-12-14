@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
+import migrationJournal from "../drizzle/meta/_journal.json" with { type: "json" };
 
 const connectionString = process.env.LEDGERWELL_TEST_DATABASE_URL;
 
@@ -19,12 +23,21 @@ test("independent rejection prevents posting and clears the period close blocker
   `)}`;
   const storage = `data:text/javascript,${encodeURIComponent(`
     const files = new Map();
+    let afterSave;
+    export let saves = 0;
+    export function afterNextSave(callback) { afterSave = callback; }
     export class Storage {
       bucket(name) {
         return { file(path) {
           const key = name + "/" + path;
           return {
-            async save(bytes) { files.set(key, Buffer.from(bytes)); },
+            async save(bytes) {
+              saves++;
+              files.set(key, Buffer.from(bytes));
+              const callback = afterSave;
+              afterSave = undefined;
+              await callback?.();
+            },
             async download() { return [files.get(key)]; },
           };
         } };
@@ -52,13 +65,42 @@ test("independent rejection prevents posting and clears the period close blocker
   const { db, transaction } = await import("../server/db.ts");
   const { seedAccounts } = await import("../server/ledger.ts");
   const { setActor } = await import(auth);
-  process.env.DATABASE_URL = connectionString;
+  const evidenceStorage = await import(storage);
+  const schema = `journal_rejection_${randomUUID().replaceAll("-", "")}`;
+  const databaseUrl = new URL(connectionString);
+  const options = databaseUrl.searchParams.get("options") ?? "";
+  databaseUrl.searchParams.set("options", `${options} -c search_path=${schema}`.trim());
+  process.env.DATABASE_URL = databaseUrl.href;
   process.env.NEANDER_STORAGE_BUCKET = "test-evidence";
   const pool = db();
-  t.after(() => pool.end());
-  await migrate(drizzle(pool), { migrationsFolder: "drizzle" });
+  await pool.query(`create schema ${schema}`);
+  t.after(async () => {
+    try {
+      await pool.query(`drop schema ${schema} cascade`);
+    } finally {
+      await pool.end();
+    }
+  });
+
+  const legacyMigrations = await mkdtemp(join(tmpdir(), "ledgerwell-migrations-"));
+  t.after(() => rm(legacyMigrations, { recursive: true, force: true }));
+  const entries = migrationJournal.entries.filter(entry => entry.idx < 7);
+  await mkdir(join(legacyMigrations, "meta"));
+  await writeFile(join(legacyMigrations, "meta", "_journal.json"), JSON.stringify({ ...migrationJournal, entries }));
+  await Promise.all(entries.map(({ tag }) => copyFile(join("drizzle", `${tag}.sql`), join(legacyMigrations, `${tag}.sql`))));
+  const database = drizzle(pool);
+  await migrate(database, { migrationsFolder: legacyMigrations, migrationsSchema: schema });
 
   const workspace = randomUUID();
+  const date = "2026-09-30";
+  const nextDate = "2026-10-01";
+  const item = randomUUID();
+  const invoice = {
+    id: item, kind: "receivable", counterparty: "Test customer", reference: "INV-1",
+    account: "4000", date: nextDate, due: nextDate, amount: "10.00",
+  };
+  const legacyInvoice = { ...invoice, id: randomUUID(), reference: "LEGACY-1" };
+  const legacyPayment = { id: randomUUID(), item, kind: "payment", account: "1000", date: nextDate, amount: "10.00" };
   const actors = Object.fromEntries(["controller", "preparer", "reviewer"].map(role => [role, {
     uid: randomUUID(), workspace_id: workspace, role,
   }]));
@@ -69,7 +111,19 @@ test("independent rejection prevents posting and clears the period close blocker
         [workspace, uid, `${role}@example.test`, role]);
     }
     await seedAccounts(client, workspace);
+    // These control-account journals predate the rejection column and have no links.
+    for (const [id, memo, account, controlCents] of [
+      [legacyInvoice.id, `Invoice ${legacyInvoice.reference} · ${legacyInvoice.counterparty}`, "4000", 1000],
+      [legacyPayment.id, `Payment for ${invoice.reference}`, "1000", -1000],
+    ]) {
+      await client.query("insert into journals (workspace_id,id,book_date,memo,created_by) values ($1,$2,$3,$4,$5)",
+        [workspace, id, nextDate, memo, actors.preparer.uid]);
+      await client.query(
+        "insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents) values ($1,$2,1,'1100',$3),($1,$2,2,$4,$5)",
+        [workspace, id, controlCents, account, -controlCents]);
+    }
   });
+  await migrate(database, { migrationsFolder: "drizzle", migrationsSchema: schema });
 
   const origin = "http://localhost";
   async function request(path, role, data, status = 200) {
@@ -87,8 +141,6 @@ test("independent rejection prevents posting and clears the period close blocker
   }
 
   const id = randomUUID();
-  const date = "2026-09-30";
-  const nextDate = "2026-10-01";
   const lines = [{ account: "1000", amount: "10.00" }, { account: "3000", amount: "-10.00" }];
   await request("draft", "preparer", {
     id, date, memo: "Opening balance draft", lines,
@@ -107,6 +159,12 @@ test("independent rejection prevents posting and clears the period close blocker
     assert.equal(response.status, status, `Upload as ${role}: ${JSON.stringify(body)}`);
     return body;
   }
+  function readEvidence(attachmentId) {
+    setActor(actors.reviewer);
+    return download(new Request(evidenceUrl(attachmentId)), {
+      params: Promise.resolve({ journal: id, id: attachmentId }),
+    });
+  }
   assert.deepEqual(await attach("preparer", attachment.id, 201), attachment);
   const reviewerDraft = randomUUID();
   await request("draft", "reviewer", {
@@ -120,27 +178,38 @@ test("independent rejection prevents posting and clears the period close blocker
   assert.equal((await request("lock", "controller", { date }, 409)).message,
     "Resolve the outstanding journals before closing this period.");
   await request("reject", "preparer", { id }, 403);
-  await request("reject", "reviewer", { id });
+  const pending = randomUUID();
+  evidenceStorage.afterNextSave(async () => {
+    await request("reject", "reviewer", { id });
+    assert.equal((await request("post", "reviewer", { id }, 409)).message, "This journal has been rejected.");
+    assert.deepEqual(await request("lock", "controller", { date }), { lockedThrough: date });
+  });
+  assert.equal((await attach("preparer", pending, 409)).message, "This journal has been rejected.");
   const journals = await request("journals", "controller");
   const rejected = journals.find(entry => entry.id === id);
   assert.ok(rejected);
   assert.match(rejected.rejected_at, /^\d{4}-\d{2}-\d{2}T/);
   assert.equal(rejected.posted_at, null);
-  assert.equal((await request("post", "reviewer", { id }, 409)).message, "This journal has been rejected.");
-  assert.deepEqual(await request("lock", "controller", { date }), { lockedThrough: date });
   for (const role of ["preparer", "controller"]) {
     assert.equal((await attach(role, randomUUID(), 409)).message, "This journal has been rejected.");
   }
+  const saves = evidenceStorage.saves;
+  assert.equal((await attach("preparer", pending, 409)).message, "This journal has been rejected.");
+  assert.deepEqual(await attach("preparer", attachment.id, 201), attachment);
+  assert.equal(evidenceStorage.saves, saves);
   assert.deepEqual(await request(`attachments?journal=${id}`, "reviewer"), [attachment]);
-  setActor(actors.reviewer);
-  const file = await download(new Request(evidenceUrl(attachment.id)), {
-    params: Promise.resolve({ journal: id, id: attachment.id }),
-  });
+  assert.equal((await readEvidence(pending)).status, 404);
+  const file = await readEvidence(attachment.id);
   assert.equal(file.status, 200);
   assert.equal(await file.text(), evidence);
   const { rows } = await pool.query("select actor from audit_events where workspace_id=$1 and action='journal.rejected' and target=$2",
     [workspace, id]);
   assert.deepEqual(rows, [{ actor: actors.reviewer.uid }]);
+
+  for (const legacy of [legacyInvoice, legacyPayment]) await request("reject", "reviewer", { id: legacy.id });
+  assert.equal((await request("open-item", "preparer", legacyInvoice, 409)).message, "This journal has been rejected.");
+  assert.deepEqual((await pool.query("select id from open_items where workspace_id=$1 and id=$2",
+    [workspace, legacyInvoice.id])).rows, []);
 
   await request("post", "controller", { id: reviewerDraft });
   // Create and post one linked journal at a time so it is the sole close blocker.
@@ -166,12 +235,12 @@ test("independent rejection prevents posting and clears the period close blocker
   const [batchJournal] = await request(`batch-detail?id=${batch}`, "reviewer");
   await verifyLinkedDraft(batchJournal.id, "batch-post", batch);
 
-  const item = randomUUID();
-  await request("open-item", "preparer", {
-    id: item, kind: "receivable", counterparty: "Test customer", reference: "INV-1",
-    account: "4000", date: nextDate, due: nextDate, amount: "10.00",
-  }, 201);
+  await request("open-item", "preparer", invoice, 201);
   await verifyLinkedDraft(item);
+
+  assert.equal((await request("settlement", "preparer", legacyPayment, 409)).message, "This journal has been rejected.");
+  assert.deepEqual((await pool.query("select id from item_settlements where workspace_id=$1 and id=$2",
+    [workspace, legacyPayment.id])).rows, []);
 
   const settlement = randomUUID();
   await request("settlement", "preparer", {
