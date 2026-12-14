@@ -11,6 +11,7 @@ import { Attachments } from "./attachments";
 import { TaxHandoff } from "./tax-handoff";
 import { AccountForm } from "./account-form";
 import { ImportStatementForm, StatementPanel, type Statement } from "./banking";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { spreadsheetText } from "./forms";
 import { Label } from "@/components/ui/label";
@@ -22,7 +23,7 @@ import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "
 
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type Line = { account: string; cents: string };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; batch_id: string | null; lines: Line[] };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -244,22 +245,24 @@ export default function Page() {
   }
   const canClose = member.role === "controller";
   const records: FrameworkRecord[] = journals.map(entry => {
-    const status = entry.posted_at ? "Posted" : "Draft";
+    const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
     const debit = amount(String(entry.lines.reduce((total, line) => total + (BigInt(line.cents) > 0n ? BigInt(line.cents) : 0n), 0n)));
     return {
       id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit },
       recordPage: {
-        properties: [{ label: "Journal date", icon: "clock", value: entry.book_date }, { label: "Status", icon: "check", value: status }],
         tabs: [{ id: "overview", label: "Journal", icon: "note" }],
-        primaryAction: !entry.posted_at && !entry.batch_id && member.role !== "preparer" && member.uid !== entry.created_by ?
+        primaryAction: status === "Draft" && !entry.batch_id && member.role !== "preparer" && member.uid !== entry.created_by ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
-        sections: [{ id: "lines", title: "Journal lines", content: <Table>
-          <TableHeader><TableRow><TableHead>Account</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
-          <TableBody>{entry.lines.map((line, index) => <TableRow key={index}>
-            <TableCell>{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>
-            <TableCell className="text-right tabular-nums">{amount(line.cents)}</TableCell>
-          </TableRow>)}</TableBody>
-        </Table> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
+        sections: [{ id: "lines", title: "Journal lines", content: <div className="grid gap-3">
+          <p className="flex items-center gap-2">Status <Badge variant="outline">{status}</Badge></p>
+          <Table>
+            <TableHeader><TableRow><TableHead>Account</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
+            <TableBody>{entry.lines.map((line, index) => <TableRow key={index}>
+              <TableCell>{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>
+              <TableCell className="text-right tabular-nums">{amount(line.cents)}</TableCell>
+            </TableRow>)}</TableBody>
+          </Table>
+        </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
           allowUpload={!entry.posted_at && (member.uid === entry.created_by || member.role === "controller")} /> },
         ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },

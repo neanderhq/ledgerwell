@@ -32,7 +32,7 @@ test("independent rejection prevents posting and clears the period close blocker
   });
   t.after(() => hooks.deregister());
 
-  const { POST } = await import("../app/api/ledger/[action]/route.ts");
+  const { GET, POST } = await import("../app/api/ledger/[action]/route.ts");
   const { db, transaction } = await import("../server/db.ts");
   const { seedAccounts } = await import("../server/ledger.ts");
   const { setActor } = await import(auth);
@@ -57,9 +57,11 @@ test("independent rejection prevents posting and clears the period close blocker
   const origin = "http://localhost";
   async function request(action, role, data, status = 200) {
     setActor(actors[role]);
-    const response = await POST(new Request(`${origin}/api/ledger/${action}`, {
+    const init = data === undefined ? undefined : {
       method: "POST", headers: { origin, "content-type": "application/json" }, body: JSON.stringify(data),
-    }), { params: Promise.resolve({ action }) });
+    };
+    const handler = init ? POST : GET;
+    const response = await handler(new Request(`${origin}/api/ledger/${action}`, init), { params: Promise.resolve({ action }) });
     const body = await response.json();
     assert.equal(response.status, status, `${action} as ${role}: ${JSON.stringify(body)}`);
     return body;
@@ -67,14 +69,29 @@ test("independent rejection prevents posting and clears the period close blocker
 
   const id = randomUUID();
   const date = "2026-09-30";
+  const lines = [{ account: "1000", amount: "10.00" }, { account: "3000", amount: "-10.00" }];
   await request("draft", "preparer", {
-    id, date, memo: "Opening balance draft",
-    lines: [{ account: "1000", amount: "10.00" }, { account: "3000", amount: "-10.00" }],
+    id, date, memo: "Opening balance draft", lines,
   }, 201);
-  await request("lock", "controller", { date }, 409);
+  const reviewerDraft = randomUUID();
+  await request("draft", "reviewer", {
+    id: reviewerDraft, date: "2026-10-01", memo: "Reviewer's draft", lines,
+  }, 201);
+  assert.equal((await request("reject", "preparer", { id: reviewerDraft }, 403)).message, "A reviewer must reject the journal.");
+  assert.equal((await request("reject", "reviewer", { id: reviewerDraft }, 403)).message, "Ask another reviewer to reject your journal.");
+  const drafts = await request("journals", "controller");
+  assert.equal(drafts.find(entry => entry.id === reviewerDraft).rejected_at, null);
+  assert.equal(drafts.find(entry => entry.id === id).rejected_at, null);
+  assert.equal((await request("lock", "controller", { date }, 409)).message,
+    "Resolve the outstanding journals before closing this period.");
   await request("reject", "preparer", { id }, 403);
   await request("reject", "reviewer", { id });
-  await request("post", "reviewer", { id }, 409);
+  const journals = await request("journals", "controller");
+  const rejected = journals.find(entry => entry.id === id);
+  assert.ok(rejected);
+  assert.match(rejected.rejected_at, /^\d{4}-\d{2}-\d{2}T/);
+  assert.equal(rejected.posted_at, null);
+  assert.equal((await request("post", "reviewer", { id }, 409)).message, "This journal has been rejected.");
   assert.deepEqual(await request("lock", "controller", { date }), { lockedThrough: date });
   const { rows } = await pool.query("select actor from audit_events where workspace_id=$1 and action='journal.rejected' and target=$2",
     [workspace, id]);
