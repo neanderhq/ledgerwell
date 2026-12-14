@@ -6,6 +6,7 @@ import { db, transaction } from "./db";
 import { field, Problem } from "./http";
 import { audit, seedAccounts, type Member, type Role } from "./ledger";
 import { publisherEmail } from "./publisher";
+import { importTenantPasswordUser } from "./tenant-password-enrollment";
 
 const cookie = "ledgerwell_session";
 
@@ -101,9 +102,30 @@ export async function signOut() {
 }
 
 async function createIdentity(email: string, password: string) {
-  const { tenantId } = configuration();
+  const config = configuration();
+  const { tenantId } = config;
   const uid = `ledgerwell-${createHash("sha256").update(tenantId + "\0" + email).digest("hex")}`;
   const auth = tenantAuth();
+  if (!process.env.FIREBASE_AUTH_EMULATOR_HOST) {
+    try {
+      await importTenantPasswordUser(config, { uid, email, password }, async () =>
+        (await applicationDefault().getAccessToken()).access_token);
+    } catch {
+      const existing = await auth.getUserByEmail(email).catch(() => null);
+      if (!existing) throw new Problem(503, "Managed password enrollment is temporarily unavailable.");
+      if (existing.uid !== uid) throw new Problem(409, "This address belongs to another account.");
+
+      // The provider may have created the identity before the membership committed.
+      const response = await identityRequest("signInWithPassword", { email, password, returnSecureToken: true }).catch(() => null);
+      if (!response || response.status === 429 || response.status >= 500) {
+        throw new Problem(503, "Managed password enrollment is temporarily unavailable.");
+      }
+      const result = response.ok ? await response.json().catch(() => null) : null;
+      if (result?.localId !== uid) throw new Problem(409, "Retry with the password used to create this account.");
+    }
+    return uid;
+  }
+
   try {
     await auth.createUser({ uid, email, password });
   } catch (caught) {
