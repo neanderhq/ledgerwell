@@ -50,6 +50,13 @@
       "when": 1796907600000,
       "tag": "0006_department_access",
       "breakpoints": false
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1796907700000,
+      "tag": "0007_public_auth_budget",
+      "breakpoints": false
     }
   ]
 }
