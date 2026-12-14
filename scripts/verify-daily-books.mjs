@@ -60,7 +60,7 @@ const journal = {
   ],
 };
 const batch = {
-  id: randomUUID(), source: "Allocated payroll",
+  id: randomUUID(), source: "allocated payroll",
   csv: [
     "reference,date,memo,account,amount,department",
     "payroll,2027-01-15,January payroll,5000,31.00,FIN",
@@ -291,6 +291,7 @@ assert.equal(scoped.netIncome,"10000");
 assert.equal(scoped.balanceSheet,null);
 await call("financial-statements?from=2026-11-01&through=2026-11-30&department=FIN",{ actor:departmentReader,status:403 });
 await call("journals",{ actor:departmentReader,status:403 });
+await call(`batch-detail?id=${batch.id}`, { actor: departmentReader, status: 403 });
 await call("draft",{ actor:departmentReader,data:{},status:403 });
 await call("member-access",{ actor:controller,data:{ email:departmentReader.email,active:false } });
 await call("workspace",{ actor:departmentReader,status:403 });
