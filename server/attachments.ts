@@ -115,12 +115,30 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
         throw new Problem(503, "The file has not been confirmed. Retry with the same file.");
       }
     }
-    await transaction(async client => {
+    const finalized = await transaction(async client => {
+      await requireOpen(client,member);
       const updated = await client.query(
-        "update journal_attachments set stored_at=now() where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
+        `update journal_attachments a set stored_at=now() from journals j
+         where a.workspace_id=$1 and a.journal_id=$2 and a.id=$3 and a.stored_at is null
+           and j.workspace_id=a.workspace_id and j.id=a.journal_id and j.posted_at is null`,
         [member.workspace_id,journal,id]);
-      if (updated.rowCount) await audit(client,member,"journal.attachment_added",id);
+      if (updated.rowCount) {
+        await audit(client,member,"journal.attachment_added",id);
+        return true;
+      }
+      const stored = await client.query(
+        "select 1 from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is not null",
+        [member.workspace_id,journal,id]);
+      return Boolean(stored.rowCount);
     });
+    if (!finalized) {
+      // Keep the reservation available for retry until object cleanup succeeds.
+      await file.delete({ ignoreNotFound: true });
+      await db().query(
+        "delete from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
+        [member.workspace_id,journal,id]);
+      throw new Problem(409, "The journal has already been posted.");
+    }
   }
   return { id,name,size:buffer.length };
 }
