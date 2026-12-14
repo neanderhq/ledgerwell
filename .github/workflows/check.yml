@@ -23,6 +23,15 @@ jobs:
   app:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: ledgerwell_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 15
     steps:
       - uses: actions/checkout@v6
         with:
@@ -33,6 +42,8 @@ jobs:
       - uses: pnpm/action-setup@v6
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
+        env:
+          LEDGERWELL_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/ledgerwell_test
       - run: pnpm audit --prod --audit-level high
   production:
     runs-on: ubuntu-24.04
