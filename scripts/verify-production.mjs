@@ -14,11 +14,12 @@ async function verifyJournalRejection(page) {
     created_by: 'fixture-preparer', posted_at: null, rejected_at: null, batch_id: null,
     lines: [{ account: '1000', cents: '1000' }, { account: '3000', cents: '-1000' }],
   };
+  const attachment = { id: randomUUID(), name: 'support.txt', size: 8 };
   // The route test covers the real transition. This fixture supplies both states to the built UI.
   const responses = {
     'setup-status': { setupRequired: false },
     workspace: { name: 'Test workspace', uid: 'fixture-reviewer', role: 'reviewer' },
-    accounts: [], journals: [journal], statements: [], 'journal-batches': [], departments: [], attachments: [],
+    accounts: [], journals: [journal], team: [], statements: [], 'journal-batches': [], departments: [], attachments: [attachment],
   };
   await page.route('**/api/ledger/**', async route => {
     const action = new URL(route.request().url()).pathname.split('/').at(-1);
@@ -35,10 +36,18 @@ async function verifyJournalRejection(page) {
   const row = page.getByRole('row').filter({ has: openJournal });
   const detail = page.getByRole('region', { name: 'Record details', exact: true });
   const post = detail.getByRole('button', { name: 'Post journal', exact: true });
+  const upload = detail.getByRole('button', { name: 'Attach file', exact: true });
+  const evidence = detail.getByRole('link', { name: attachment.name, exact: true });
   await expect(row.getByRole('cell', { name: 'Draft', exact: true })).toBeVisible();
   await openJournal.click();
   await expect(detail.getByText('Draft', { exact: true })).toBeVisible();
   await expect(post).toBeVisible();
+
+  responses.workspace = { ...responses.workspace, uid: 'fixture-controller', role: 'controller' };
+  await page.reload();
+  await openJournal.click();
+  await expect(upload).toBeVisible();
+  await expect(evidence).toBeVisible();
 
   journal.rejected_at = '2026-09-30T12:00:00.000Z';
   await page.reload();
@@ -46,6 +55,8 @@ async function verifyJournalRejection(page) {
   await openJournal.click();
   await expect(detail.getByText('Rejected', { exact: true })).toBeVisible();
   await expect(post).toHaveCount(0);
+  await expect(upload).toHaveCount(0);
+  await expect(evidence).toBeVisible();
 }
 
 let browser;

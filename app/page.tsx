@@ -263,7 +263,7 @@ export default function Page() {
             </TableRow>)}</TableBody>
           </Table>
         </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
-          allowUpload={!entry.posted_at && (member.uid === entry.created_by || member.role === "controller")} /> },
+          allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
         ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
     };

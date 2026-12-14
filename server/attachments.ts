@@ -87,7 +87,8 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
       return Boolean(existing.stored_at);
     }
     const { rows: entries } = await client.query(
-      "select created_by,posted_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal]);
+      "select created_by,posted_at,rejected_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal]);
+    if (entries[0]?.rejected_at) throw new Problem(409, "This journal has been rejected.");
     if (entries[0]?.posted_at || (entries[0]?.created_by !== member.uid && member.role !== "controller")) {
       throw new Problem(403, "Only the draft creator or a controller can attach supporting files.");
     }
