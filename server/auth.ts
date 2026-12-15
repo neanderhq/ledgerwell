@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { applicationDefault, getApps, initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import { cookies } from "next/headers";
@@ -6,7 +6,6 @@ import { db, transaction } from "./db";
 import { field, Problem } from "./http";
 import { audit, seedAccounts, type Member, type Role } from "./ledger";
 import { publisherEmail } from "./publisher";
-import { importTenantPasswordUser } from "./tenant-password-enrollment";
 
 const cookie = "ledgerwell_session";
 
@@ -101,45 +100,6 @@ export async function signOut() {
   return { signedIn: false };
 }
 
-async function createIdentity(email: string, password: string) {
-  const config = configuration();
-  const { tenantId } = config;
-  const uid = `ledgerwell-${createHash("sha256").update(tenantId + "\0" + email).digest("hex")}`;
-  const auth = tenantAuth();
-  if (!process.env.FIREBASE_AUTH_EMULATOR_HOST) {
-    try {
-      await importTenantPasswordUser(config, { uid, email, password }, async () =>
-        (await applicationDefault().getAccessToken()).access_token);
-    } catch {
-      const existing = await auth.getUserByEmail(email).catch(() => null);
-      if (!existing) throw new Problem(503, "Managed password enrollment is temporarily unavailable.");
-      if (existing.uid !== uid) throw new Problem(409, "This address belongs to another account.");
-
-      // The provider may have created the identity before the membership committed.
-      const response = await identityRequest("signInWithPassword", { email, password, returnSecureToken: true }).catch(() => null);
-      if (!response || response.status === 429 || response.status >= 500) {
-        throw new Problem(503, "Managed password enrollment is temporarily unavailable.");
-      }
-      const result = response.ok ? await response.json().catch(() => null) : null;
-      if (result?.localId !== uid) throw new Problem(409, "Retry with the password used to create this account.");
-    }
-    return uid;
-  }
-
-  try {
-    await auth.createUser({ uid, email, password });
-  } catch (caught) {
-    const { code } = caught as { code?: string };
-    if (code !== "auth/uid-already-exists" && code !== "auth/email-already-exists") throw caught;
-    const existing = await auth.getUserByEmail(email);
-    if (existing.uid !== uid) throw new Problem(409, "This address belongs to another account.");
-    // The caller has already checked under lock that this identity has no membership.
-    // Recover if the provider created the account before the database committed.
-    await auth.updateUser(uid, { password });
-  }
-  return uid;
-}
-
 async function checkWorkspaceIsUnclaimed() {
   const existing = await db().query("select 1 from workspaces limit 1");
   if (existing.rowCount) throw new Problem(409, "This workspace has already been set up.");
@@ -151,9 +111,16 @@ export async function requestEmailLink(body: Record<string, unknown>, origin: st
     await checkWorkspaceIsUnclaimed();
     if (email !== await publisherEmail()) return { accepted: true };
   } else {
-    const member = await db().query("select 1 from members where email=$1 and active", [email]);
-    if (!member.rowCount) return { accepted: true };
+    const eligible = await db().query(
+      "select 1 from members where email=$1 and active union all select 1 from member_invitations where email=$1",
+      [email]);
+    if (!eligible.rowCount) return { accepted: true };
   }
+  await sendEmailLink(email, origin, forSetup);
+  return { accepted: true };
+}
+
+async function sendEmailLink(email: string, origin: string, forSetup: boolean) {
   const destination = new URL("/", origin);
   destination.searchParams.set("entry", forSetup ? "setup" : "sign-in");
   const sent = await identityRequest("sendOobCode", {
@@ -161,7 +128,6 @@ export async function requestEmailLink(body: Record<string, unknown>, origin: st
   });
   if (sent.status === 429) throw new Problem(429, "Wait a moment before requesting another link.");
   if (!sent.ok) throw new Problem(503, "Sign-in links are temporarily unavailable.");
-  return { accepted: true };
 }
 
 async function redeemEmailLink(email: string, body: Record<string, unknown>) {
@@ -181,6 +147,25 @@ async function redeemEmailLink(email: string, body: Record<string, unknown>) {
 export async function signInWithLink(body: Record<string, unknown>, secure: boolean) {
   const email = emailAddress(body.email);
   const { uid, token } = await redeemEmailLink(email, body);
+  await transaction(async client => {
+    const workspace = await client.query(
+      `select w.id from workspaces w join member_invitations i on i.workspace_id=w.id
+       where i.email=$1 for update of w`, [email]);
+    if (!workspace.rowCount) return;
+    const { rows: [invite] } = await client.query(
+      `delete from member_invitations where workspace_id=$1 and email=$2
+       returning workspace_id,role,department_code,invited_by`, [workspace.rows[0].id, email]);
+    if (!invite) return;
+    if ((await client.query("select 1 from members where uid=$1 or email=$2", [uid, email])).rowCount) {
+      throw new Problem(409, "This identity already belongs to a team member.");
+    }
+    await client.query(
+      "insert into members (workspace_id,uid,email,role,department_code) values ($1,$2,$3,$4,$5)",
+      [invite.workspace_id, uid, email, invite.role, invite.department_code]);
+    await client.query(
+      "insert into audit_events (workspace_id,actor,action,target) values ($1,$2,'member.added',$3)",
+      [invite.workspace_id, invite.invited_by, uid]);
+  });
   return signInMember(email, uid, token, secure);
 }
 
@@ -202,25 +187,43 @@ export async function setup(body: Record<string, unknown>, secure: boolean) {
   return { created: true };
 }
 
-export async function addMember(member: Member, body: Record<string, unknown>) {
+export async function inviteMember(member: Member, body: Record<string, unknown>, origin: string) {
   if (member.role !== "controller") throw new Problem(403, "Only a controller can add team members.");
   const email = emailAddress(body.email);
-  const password = passwordValue(body.password, 12);
+  if ("password" in body) throw new Problem(400, "Team invitations use email links.");
   const role = body.role as Role;
   if (role !== "preparer" && role !== "reviewer" && role !== "department-reader") throw new Problem(400, "Choose a valid role.");
   const department = role === "department-reader" ? field(body.department, "department", 16) : null;
-  return transaction(async (client) => {
+  await transaction(async client => {
     await client.query("select id from workspaces where id=$1 for update", [member.workspace_id]);
     if ((await client.query("select 1 from members where email=$1", [email])).rowCount) {
       throw new Problem(409, "This account is already a team member.");
     }
-    if (department && !(await client.query("select 1 from departments where workspace_id=$1 and code=$2", [member.workspace_id,department])).rowCount) {
+    if (department && !(await client.query("select 1 from departments where workspace_id=$1 and code=$2", [member.workspace_id, department])).rowCount) {
       throw new Problem(400, "Choose an available department.");
     }
-    const uid = await createIdentity(email, password);
-    await client.query("insert into members (workspace_id,uid,email,role,department_code) values ($1,$2,$3,$4,$5)", [member.workspace_id, uid, email, role, department]);
-    await client.query("insert into audit_events (workspace_id,actor,action,target) values ($1,$2,'member.added',$3)", [member.workspace_id, member.uid, uid]);
-    return { created: true };
+    const invitation = await client.query(
+      `insert into member_invitations (workspace_id,email,role,department_code,invited_by)
+       values ($1,$2,$3,$4,$5) on conflict (email) do nothing`,
+      [member.workspace_id, email, role, department, member.uid]);
+    if (!invitation.rowCount) throw new Problem(409, "This address already has a pending invitation.");
+    await audit(client, member, "member.invited", email);
+  });
+  // The recipient can request a fresh link if delivery fails after the invitation commits.
+  const linkSent = await sendEmailLink(email, origin, false).then(() => true, () => false);
+  return { invited: true, linkSent };
+}
+
+export async function cancelInvitation(member: Member, body: Record<string, unknown>) {
+  if (member.role !== "controller") throw new Problem(403, "Only a controller can cancel invitations.");
+  const email = emailAddress(body.email);
+  return transaction(async client => {
+    await client.query("select id from workspaces where id=$1 for update", [member.workspace_id]);
+    const deleted = await client.query(
+      "delete from member_invitations where workspace_id=$1 and email=$2", [member.workspace_id, email]);
+    if (!deleted.rowCount) throw new Problem(404, "This invitation is no longer pending. Refresh the team list.");
+    await audit(client, member, "member.invitation_cancelled", email);
+    return { cancelled: true };
   });
 }
 

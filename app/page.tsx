@@ -24,7 +24,7 @@ import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; batch_id: string | null; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
-type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; department: string | null };
+type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; pending: boolean; department: string | null };
 type Balance = Account & { cents: string };
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -135,17 +135,20 @@ function Reports() {
 
 function Team({ members, departments, refresh }: { members: MemberRow[]; departments: Department[]; refresh: () => Promise<void> }) {
   const [version, setVersion] = useState(0);
+  const [inviteNotice, setInviteNotice] = useState("");
   const [memberRole, setMemberRole] = useState("preparer");
   return <div className="grid gap-6">
-    <WorkspaceForm key={version} label="Add member" onSubmit={async data => {
-      await load("member", Object.fromEntries(data));
+    <p role="status" className={inviteNotice ? "text-sm" : "sr-only"}>{inviteNotice}</p>
+    <WorkspaceForm key={version} label="Invite member" onSubmit={async data => {
+      const { linkSent } = await load<{ linkSent: boolean }>("member", Object.fromEntries(data));
+      setInviteNotice(linkSent
+        ? "Invitation sent. Access starts when the recipient signs in with the email link."
+        : "Invitation saved. Ask the recipient to request a link from the sign-in page.");
       await refresh();
       setMemberRole("preparer");
       setVersion(value => value + 1);
     }}>
-      {version > 0 && <p role="status" className="text-sm">Team member added.</p>}
       <Field id="email" label="Team member email" type="email" />
-      <Field id="password" label="Initial password" type="password" autoComplete="new-password" hint="Use at least 12 characters. Share it securely with this team member." />
       <div className="grid gap-2">
         <Label htmlFor="role">Role</Label>
         <Select name="role" value={memberRole} onValueChange={setMemberRole} required>
@@ -159,12 +162,19 @@ function Team({ members, departments, refresh }: { members: MemberRow[]; departm
       {members.map(row => <li key={row.email} className="flex flex-wrap items-center justify-between gap-3 py-3">
         <div className="min-w-0">
           <p className="break-all font-medium">{row.email}</p>
-          <p className="text-sm capitalize text-muted-foreground">{row.role.replace("-"," ")}{row.department ? ` · ${row.department}` : ""} · {row.active ? "Active" : "Disabled"}</p>
+          <p className="text-sm capitalize text-muted-foreground">{row.role.replace("-"," ")}{row.department ? ` · ${row.department}` : ""} · {row.pending ? "Invitation pending" : row.active ? "Active" : "Disabled"}</p>
         </div>
-        {row.role !== "controller" && <WorkspaceForm label={row.active ? "Disable access" : "Restore access"} variant="outline" onSubmit={async () => {
-          await load("member-access",{ email:row.email,active:!row.active });
-          await refresh();
-        }} />}
+        {row.role !== "controller" && <WorkspaceForm
+          label={row.pending ? "Cancel invitation" : row.active ? "Disable access" : "Restore access"}
+          variant="outline" onSubmit={async () => {
+            if (row.pending) {
+              await load("member-invitation-cancel", { email: row.email });
+              setInviteNotice("Invitation cancelled.");
+            } else {
+              await load("member-access", { email: row.email, active: !row.active });
+            }
+            await refresh();
+          }} />}
       </li>)}
     </ul>
   </div>;

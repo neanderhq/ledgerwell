@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import AxeBuilder from "@axe-core/playwright";
 import { chromium, expect } from "@playwright/test";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
@@ -11,11 +12,10 @@ assert.ok(origin && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
 
 const suffix = randomUUID();
 const roles = ["controller","preparer","reviewer"].map(role => ({
-  role, email: `${role}-${suffix}@ledgerwell.example`, password: randomUUID() + "s9#",
+  role, email: `${role}-${suffix}@ledgerwell.example`,
 }));
 const [controller, preparer, reviewer] = roles;
 controller.email = process.env.LEDGERWELL_TEST_EMAIL ?? "publisher@ledgerwell.example";
-const credentials = ({ email, password }) => ({ email, password });
 
 async function call(action, { actor, data, status = 200 } = {}) {
   const response = await fetch(origin + "/api/ledger/" + action, {
@@ -26,27 +26,80 @@ async function call(action, { actor, data, status = 200 } = {}) {
   });
   const value = await response.json();
   assert.equal(response.status, status, `${action}: ${value.message ?? ""}`);
-  if (["sign-in", "setup"].includes(action) && actor) {
-    actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
-    assert.ok(actor.cookie);
+  const session = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
+  if (["setup", "redeem-sign-in-link"].includes(action) && response.ok) {
+    assert.ok(actor && session, "Expected a session after verified redemption");
+    actor.cookie = session;
+  } else {
+    assert.equal(session, undefined, "This request must not issue a session");
   }
   return value;
 }
 
-await call("send-setup-link", { data: { email: controller.email } });
-const mailbox = await fetch(
-  `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
-  { signal: AbortSignal.timeout(5000) },
-);
-assert.equal(mailbox.status, 200);
-const { oobCodes } = await mailbox.json();
-const link = oobCodes.findLast(message => message.email === controller.email && message.requestType === "EMAIL_SIGNIN");
-assert.ok(link?.oobCode);
-await call("setup", { actor: controller, data: { email: controller.email, code: link.oobCode, name: "Northline Systems" }, status: 201 });
-for (const actor of [preparer, reviewer]) {
-  await call("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
-  await call("sign-in", { actor, data: credentials(actor) });
+async function emailCode(email) {
+  const mailbox = await fetch(
+    `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
+    { signal: AbortSignal.timeout(5000) },
+  );
+  assert.equal(mailbox.status, 200);
+  const { oobCodes } = await mailbox.json();
+  const code = oobCodes.findLast(message => message.email === email && message.requestType === "EMAIL_SIGNIN")?.oobCode;
+  assert.ok(code, "Expected a sign-in email for the intended recipient");
+  return code;
 }
+
+async function invite(actor, department) {
+  const result = await call("member", {
+    actor: controller, data: { email: actor.email, role: actor.role, department }, status: 201,
+  });
+  assert.deepEqual(result, { invited: true, linkSent: true });
+}
+
+async function redeem(actor) {
+  await call("redeem-sign-in-link", { actor, data: { email: actor.email, code: await emailCode(actor.email) } });
+}
+
+await call("send-setup-link", { data: { email: controller.email } });
+await call("setup", {
+  actor: controller, data: { email: controller.email, code: await emailCode(controller.email), name: "Northline Systems" }, status: 201,
+});
+
+const password = randomUUID() + "s9#";
+await call("member", { actor: controller, data: { email: reviewer.email, role: reviewer.role, password }, status: 400 });
+// A legitimate tenant identity can exist before it receives a workspace invitation.
+const identity = await fetch(`http://${emulator}/identitytoolkit.googleapis.com/v1/accounts:signUp?key=ledgerwell-test`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ email: reviewer.email, password, tenantId: tenant, returnSecureToken: true }),
+  signal: AbortSignal.timeout(5000),
+});
+assert.equal(identity.status, 200);
+const { idToken, localId } = await identity.json();
+assert.ok(idToken && localId);
+
+await invite(reviewer);
+const pending = (await call("team", { actor: controller })).find(row => row.email === reviewer.email);
+assert.ok(pending?.pending && !pending.active);
+await call("sign-in", { data: { email: reviewer.email, password }, status: 403 });
+await call("workspace", { actor: { cookie: `ledgerwell_session=${idToken}` }, status: 403 });
+await call("member-access", { actor: controller, data: { email: reviewer.email, active: true }, status: 404 });
+await call("redeem-sign-in-link", {
+  data: { email: `wrong-${suffix}@ledgerwell.example`, code: await emailCode(reviewer.email) },
+  status: 401,
+});
+assert.ok((await call("team", { actor: controller })).find(row => row.email === reviewer.email)?.pending);
+await call("send-sign-in-link", { data: { email: reviewer.email } });
+await redeem(reviewer);
+const activated = await call("workspace", { actor: reviewer });
+assert.equal(activated.role, "reviewer");
+assert.equal(activated.uid, localId);
+const active = (await call("team", { actor: controller })).find(row => row.email === reviewer.email);
+assert.ok(active?.active && !active.pending);
+await invite(preparer);
+await redeem(preparer);
+await call("member", {
+  actor: preparer, data: { email: `uninvited-${suffix}@ledgerwell.example`, role: "reviewer" }, status: 403,
+});
 const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
 const post = id => call("post", { actor: reviewer, data: { id } });
 
@@ -74,10 +127,40 @@ await create("batch-import", batch);
 
 const browser = await chromium.launch();
 try {
+  for (const [width, height] of [[375, 600], [375, 812], [390, 844], [820, 900], [1280, 600], [1440, 900]]) {
+    const context = await browser.newContext({ viewport: { width, height } });
+    try {
+      await context.addCookies([{ name: "ledgerwell_session", value: controller.cookie.split("=")[1], url: origin }]);
+      const team = await context.newPage();
+      await team.goto(origin);
+      const navigation = team.getByRole("button", { name: "Open navigation" });
+      if (width <= 720) await navigation.click();
+      await team.getByRole("button", { name: "Team", exact: true }).click();
+      const invitee = `cancel-${width}-${height}-${suffix}@ledgerwell.example`;
+      await expect(team.getByLabel("Initial password")).toHaveCount(0);
+      await team.getByLabel("Team member email").fill(invitee);
+      await team.getByRole("button", { name: "Invite member" }).press("Enter");
+      const pendingRow = team.getByRole("listitem").filter({ hasText: invitee });
+      await expect(pendingRow.getByText(/Invitation pending/)).toBeVisible();
+      const { violations } = await new AxeBuilder({ page: team }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+      assert.deepEqual(violations.map(({ id }) => id), [], `Team accessibility at ${width}px`);
+      assert.ok(await team.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `Team fits at ${width}px`);
+      const cancelledCode = await emailCode(invitee);
+      await pendingRow.getByRole("button", { name: "Cancel invitation" }).click();
+      await expect(pendingRow).toHaveCount(0);
+      await call("redeem-sign-in-link", { data: { email: invitee, code: cancelledCode }, status: 403 });
+    } finally {
+      await context.close();
+    }
+  }
   const page = await browser.newPage();
-  await page.goto(origin);
+  await call("send-sign-in-link", { data: { email: reviewer.email } });
+  const link = new URL(origin);
+  link.searchParams.set("entry", "sign-in");
+  link.searchParams.set("oobCode", await emailCode(reviewer.email));
+  await page.goto(link.href);
+  await page.getByText("Enter the email address where you received the link.").waitFor();
   await page.getByLabel("Email").fill(reviewer.email);
-  await page.getByLabel("Password").fill(reviewer.password);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
   await page.getByRole("button", { name: journal.memo, exact: true }).click();
@@ -268,9 +351,9 @@ if (process.env.LEDGERWELL_VOLUME_TEST === "1") {
   }
   const reviewers = [reviewer];
   for (let i = 0; i < 9; i++) {
-    const actor = { email: `volume-${i}-${suffix}@ledgerwell.example`, password: randomUUID() + "j9#" };
-    await call("member", { actor: controller, data: { ...credentials(actor), role: "reviewer" }, status: 201 });
-    await call("sign-in", { actor, data: credentials(actor) });
+    const actor = { email: `volume-${i}-${suffix}@ledgerwell.example`, role: "reviewer" };
+    await invite(actor);
+    await redeem(actor);
     reviewers.push(actor);
   }
   const reads = performance.now();
@@ -284,10 +367,10 @@ if (process.env.LEDGERWELL_VOLUME_TEST === "1") {
 
 const departmentReader = {
   email: process.env.LEDGERWELL_TEST_READER_EMAIL ?? `department-${suffix}@ledgerwell.example`,
-  password: process.env.LEDGERWELL_TEST_READER_PASSWORD ?? randomUUID() + "c9#",
+  role: "department-reader",
 };
-await call("member", { actor:controller, data:{ ...credentials(departmentReader),role:"department-reader",department:"SAL" },status:201 });
-await call("sign-in",{ actor:departmentReader,data:credentials(departmentReader) });
+await invite(departmentReader, "SAL");
+await redeem(departmentReader);
 const scoped = await call("financial-statements?from=2026-11-01&through=2026-11-30",{ actor:departmentReader });
 assert.equal(scoped.department,"SAL");
 assert.equal(scoped.netIncome,"10000");

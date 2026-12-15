@@ -102,11 +102,14 @@ Publish in Neander, then open Ledgerwell and request a sign-in link with the
 publisher's verified email. Complete the link to name the company and become
 its first controller. After setup, sign in with an email link or an existing
 password.
-A controller can create named finance accounts and choose preparer or reviewer
-access. A preparer makes a balanced, dated journal draft. A different reviewer
-posts it. Use the ledger and trial balance to verify posting, and create a
-separate reversing draft to correct posted entries. Controllers can lock posted
-periods after outstanding drafts have been resolved.
+A controller can invite finance team members by email and assign a role. Invited
+members gain access when they redeem their sign-in link. They can request a new
+link from the sign-in page.
+
+A preparer makes a balanced, dated journal draft. A different reviewer posts it.
+Use the ledger and trial balance to verify posting, and create a separate
+reversing draft to correct posted entries. Controllers can lock posted periods
+after outstanding drafts have been resolved.
 
 Ledgerwell tracks USD receivables and payables, partial payments, credits,
 bank statements and posted bank matches. Import grouped journal rows from a

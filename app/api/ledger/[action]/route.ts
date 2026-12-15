@@ -1,4 +1,4 @@
-import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, signInWithLink, signOut } from "@/server/auth";
+import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, signInWithLink, signOut } from "@/server/auth";
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
@@ -81,7 +81,15 @@ export function GET(request: Request, context: Context) {
     }
     if (action === "team") {
       if (member.role !== "controller") throw new Problem(403, "Only a controller can view the team.");
-      const { rows } = await db().query("select m.email,m.role,m.active,d.name as department from members m left join departments d on d.workspace_id=m.workspace_id and d.code=m.department_code where m.workspace_id=$1 order by m.email", [member.workspace_id]);
+      const { rows } = await db().query(
+        `select m.email,m.role,m.active,false as pending,d.name as department
+         from members m left join departments d on d.workspace_id=m.workspace_id and d.code=m.department_code
+         where m.workspace_id=$1
+         union all
+         select i.email,i.role,false,true,d.name
+         from member_invitations i left join departments d on d.workspace_id=i.workspace_id and d.code=i.department_code
+         where i.workspace_id=$1
+         order by email`, [member.workspace_id]);
       return response(rows);
     }
     return response({ message: "Page unavailable." }, 404);
@@ -143,7 +151,8 @@ export function POST(request: Request, context: Context) {
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member-access") return response(await setMemberAccess(member,body));
-    if (action === "member") return response(await addMember(member, body), 201);
+    if (action === "member-invitation-cancel") return response(await cancelInvitation(member, body));
+    if (action === "member") return response(await inviteMember(member, body, expected), 201);
     if (action === "draft") return response(await draft(member, body), 201);
     if (action === "post") return response(await post(member, body.id));
     if (action === "reverse") return response(await reverse(member, body), 201);
