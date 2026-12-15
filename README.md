@@ -123,6 +123,7 @@ app receives that endpoint address from Neander.
 
 For the local accounting integration walkthrough, migrate a fresh Postgres
 database and start the app with a dedicated Identity Platform emulator tenant.
-Give the test process the app origin and its emulator project and tenant.
+Give the test process the app origin, its emulator project and tenant, and the
+same isolated `DATABASE_URL` as the app so it can check reconciliation audit events.
 Run `node scripts/verify-daily-books.mjs`. The fixture replays two closes and
 compares receivables, payables and company statements to expected totals.

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import pg from "pg";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -7,6 +8,8 @@ const project = process.env.NEANDER_AUTH_PROJECT_ID;
 const tenant = process.env.NEANDER_AUTH_TENANT_ID;
 assert.ok(origin && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
   && /^127\.0\.0\.1:\d+$/.test(emulator ?? "") && project && tenant, "Use a fresh local workspace and identity emulator.");
+const connectionString = process.env.DATABASE_URL;
+assert.ok(connectionString, "Set DATABASE_URL to the app's isolated test database.");
 
 const suffix = randomUUID();
 const roles = ["controller","preparer","reviewer"].map(role => ({
@@ -86,9 +89,44 @@ for (const [reference, transaction] of [["rcpt-901", payment], ["pmt-410", trans
   assert.equal(candidates[0].id, transaction.id);
   await create("bank-match", { id: bank.id, reference, journal: transaction.id, line: candidates[0].line_no }, 200);
 }
-const matchedBank = { id: bank.id, matchRevision: (await readBank(bank.id)).matchRevision };
-await call("bank-reconcile", { actor: preparer, data: matchedBank, status: 403 });
-await call("bank-reconcile", { actor: reviewer, data: matchedBank });
+const matchedBank = await readBank(bank.id);
+assert.equal(matchedBank.matchRevision, unmatchedBank.matchRevision + 2);
+assert.deepEqual(matchedBank.lines.map(line => line.journal_id), [payment.id, transfer.id]);
+await call("bank-reconcile", {
+  actor: preparer, data: { id: bank.id, matchRevision: matchedBank.matchRevision }, status: 403,
+});
+const staleApproval = await call("bank-reconcile", {
+  actor: reviewer, data: { id: bank.id, matchRevision: unmatchedBank.matchRevision }, status: 409,
+});
+assert.equal(staleApproval.message, "Matches changed. Reload the statement and review them again.");
+
+const { workspace_id: workspaceId, uid: reviewerId } = await call("workspace", { actor: reviewer });
+const db = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+await db.connect();
+try {
+  const readReconciliation = async () => {
+    const { rows } = await db.query(
+      `select s.reconciled_at, s.reconciled_by, (select count(*)::int from audit_events a
+       where a.workspace_id=s.workspace_id and a.target=s.id::text and a.action='statement.reconciled') as audit_count
+       from bank_statements s where s.workspace_id=$1 and s.id=$2`,
+      [workspaceId, bank.id],
+    );
+    assert.equal(rows.length, 1, "Expected the imported statement in the isolated database");
+    return rows[0];
+  };
+  assert.deepEqual(await readReconciliation(), { reconciled_at: null, reconciled_by: null, audit_count: 0 });
+
+  const reloadedBank = await readBank(bank.id);
+  assert.deepEqual(reloadedBank, matchedBank);
+  await call("bank-reconcile", { actor: reviewer, data: { id: bank.id, matchRevision: reloadedBank.matchRevision } });
+  const reconciledBank = await readReconciliation();
+  assert.ok(reconciledBank.reconciled_at);
+  assert.equal(reconciledBank.reconciled_by, reviewerId);
+  assert.equal(reconciledBank.audit_count, 1);
+} finally {
+  await db.end();
+}
+console.log("Stale bank approval was rejected without closing or auditing the statement. Reloaded approval succeeded.");
 await call("lock", { actor: controller, data: { date: sep } });
 assert.equal((await create("bank-import", bank)).id, bank.id);
 await create("bank-match", { id: bank.id, reference: "rcpt-901", journal: null }, 409);
