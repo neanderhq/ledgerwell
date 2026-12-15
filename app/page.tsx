@@ -186,7 +186,6 @@ function Reversal({ original, refresh }: { original: Journal; refresh: () => Pro
 export default function Page() {
   const focusWorkspace = useRef(false);
   const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[] }>();
-  const [ready, setReady] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const refresh = useCallback(async () => {
@@ -206,7 +205,6 @@ export default function Page() {
     setSnapshot({ member, accounts, journals, team, statements, batches, departments });
   }, []);
   useEffect(() => {
-    load<{ setupRequired: boolean }>("setup-status").then(value => setReady(value.setupRequired)).catch(() => setReady(false));
     Promise.resolve().then(refresh).catch((cause: RequestError) => { if (cause.status !== 401) setError(cause.message); }).finally(() => setLoading(false));
   }, [refresh]);
   const workspaceOpen = Boolean(snapshot);
@@ -218,7 +216,7 @@ export default function Page() {
     title?.focus();
   }, [workspaceOpen]);
   if (!snapshot) return <>
-    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} load={load} onSignedIn={async () => {
+    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry load={load} onSignedIn={async () => {
       focusWorkspace.current = true;
       await refresh();
     }} />}
@@ -229,7 +227,6 @@ export default function Page() {
     content: <WorkspaceForm label="Sign out" onSubmit={async () => {
       await load("sign-out", {});
       setError("");
-      setReady(false);
       setSnapshot(undefined);
     }}><p className="text-sm">{member.email} · {member.role.replace("-"," ")}</p></WorkspaceForm>,
   };

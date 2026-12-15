@@ -1,4 +1,5 @@
 import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, signInWithLink, signOut } from "@/server/auth";
+import { admitPublicAuth } from "@/server/auth-admission";
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
@@ -11,6 +12,7 @@ import { addAccount, addDepartment, draft, entries, lockPeriod, post, reverse, t
 
 type Context = { params: Promise<{ action: string }> };
 export const dynamic = "force-dynamic";
+const publicAuthPosts = new Set(["sign-in", "send-setup-link", "send-sign-in-link", "redeem-sign-in-link", "setup"]);
 
 function response(body: unknown, status = 200) {
   return Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -32,6 +34,7 @@ export function GET(request: Request, context: Context) {
     if (action === "setup-status") {
       const dbConfigured = Boolean(process.env.DATABASE_URL);
       if (!dbConfigured) return response({ setupRequired: false });
+      await admitPublicAuth(request);
       const result = await db().query("select exists (select from workspaces) as initialized");
       return response({ setupRequired: !result.rows[0].initialized });
     }
@@ -124,6 +127,7 @@ export function POST(request: Request, context: Context) {
       throw new Problem(415, "Send the form as JSON.");
     }
     const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : 32768);
+    if (publicAuthPosts.has(action)) await admitPublicAuth(request);
     if (action === "sign-in") return response(await signIn(body, expected.startsWith("https:")));
     if (action === "send-setup-link" || action === "send-sign-in-link") {
       return response(await requestEmailLink(body, expected, action === "send-setup-link"));
