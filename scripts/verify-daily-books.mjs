@@ -576,12 +576,12 @@ try {
   await page.getByText("Record batch ACH", { exact: true }).click();
   await page.getByRole("combobox", { name: "Customer", exact: true }).click();
   const customerOption = page.getByRole("option", { name: achCustomer, exact: true });
-  assert((await customerOption.boundingBox()).height >= 44, "The customer option is tappable");
+  await expect.poll(async () => (await customerOption.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
   await customerOption.click();
   await page.getByLabel("ACH date", { exact: true }).fill(achDate);
   await page.getByRole("combobox", { name: "Account", exact: true }).click();
   const bankOption = page.getByRole("option", { name: /Fictional ACH bank/ });
-  assert((await bankOption.boundingBox()).height >= 44, "The bank option is tappable");
+  await expect.poll(async () => (await bankOption.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
   await bankOption.click();
   await page.getByLabel(/ACH-100/).fill(firstAch.amount);
   await expect(page.getByRole("button", { name: "Save ACH draft", exact: true })).toBeDisabled();
