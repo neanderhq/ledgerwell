@@ -164,7 +164,7 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
       }
       throw new Problem(409, "Clear the existing grouped payout before changing its sources.");
     }
-    if (input.matchRevision !== undefined && input.matchRevision !== statement.match_revision) {
+    if ((current.rows.length || input.matchRevision !== undefined) && input.matchRevision !== statement.match_revision) {
       throw new Problem(409, "Matches changed. Reload the statement and review them again.");
     }
     if (match) {

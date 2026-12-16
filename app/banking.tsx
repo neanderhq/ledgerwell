@@ -112,26 +112,17 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
             {line.payout_sources.map(source => <li key={source.id + ":" + source.line_no}>
               <a className="break-words underline" href={"#journals/" + source.id}>{source.memo}</a>
               <span className="text-muted-foreground"> · {source.book_date} · {money(source.amount_cents)}</span>
-              {!line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
-          options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
-            statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}
-            load={load} money={money} saved={async () => {
-              setReviewLine(undefined);
-              await Promise.all([read(), refresh()]);
-            }} />}
-        {reviewLine?.reference === line.reference && !options && !error &&
-          <p role="status" className="text-sm text-muted-foreground">Loading posted journal lines…</p>}
-      </li>)}
+            </li>)}
           </ul>
         </>}
         {!statement.reconciled_at && line.journal_id && <WorkspaceForm label="Clear match" onSubmit={async () => {
-          await load("bank-match", { id: statement.id, reference: line.reference, journal: null, ...(line.payout_sources.length ? { matchRevision: details?.matchRevision } : {}) });
+          await load("bank-match", { id: statement.id, reference: line.reference, journal: null, matchRevision: details?.matchRevision });
           await Promise.all([read(), refresh()]);
         }} />}
         {!line.journal_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" && options?.reference === line.reference && (options.choices.length ? <WorkspaceForm label="Match transaction" onSubmit={async data => {
           const choice = options.choices.find(option => `${option.id}:${option.line_no}` === data.get("match-choice"));
           if (!choice) throw new Error("Select a posted journal line.");
-          await load("bank-match", { id: statement.id, reference: line.reference, journal: choice.id, line: choice.line_no });
+          await load("bank-match", { id: statement.id, reference: line.reference, journal: choice.id, line: choice.line_no, matchRevision: details?.matchRevision });
           setReviewLine(undefined);
           await Promise.all([read(), refresh()]);
         }}>

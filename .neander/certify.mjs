@@ -51,6 +51,8 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   assert.equal((await detail()).matchRevision, matched.matchRevision, "Repeating the save leaves allocation and revision unchanged");
   await create("bank-match", { ...payload, reference: "payout-two", journal: laterCash, matchRevision: matched.matchRevision }, 409);
   await create("bank-match", { id: statement, reference: "payout-one", journal: null, matchRevision: matched.matchRevision - 1 }, 409);
+  await request("bank-match", { actor: controller, status: 409, data: { id: statement, reference: "payout-one", journal: null } });
+  assert.deepEqual(await detail(), matched, "An older client cannot clear a newer grouped match without its revision");
   await create("bank-match", { id: statement, reference: "payout-one", journal: null, matchRevision: matched.matchRevision }, 200);
   const cleared = await detail();
   assert.equal(cleared.lines[0].journal_id, null);
