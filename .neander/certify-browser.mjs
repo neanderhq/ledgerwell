@@ -151,6 +151,7 @@ export async function bankRuleJourney(page, check, fixture, controllerCookie, pr
       await match("stale-oct").click();
       await page.getByText("The bank rule suggestion changed. Review suggestions again.", { exact: true }).waitFor();
       await preview.and(page.locator(":focus")).waitFor();
+      assert.equal(await match("stale-oct").count(), 0);
       assert.equal((await fixture.detail(id)).matchRevision, 0);
       await fixture.matchOther(id);
       await preview.click();

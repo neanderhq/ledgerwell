@@ -101,11 +101,13 @@ export function BankRuleReview({ statement, matchRevision, load, money, readStat
 }) {
   const [preview, setPreview] = useState<Preview>();
   const [message, setMessage] = useState("");
+  const [confirmationError, setConfirmationError] = useState("");
   const previewButton = useRef<HTMLButtonElement>(null);
   const stale = preview !== undefined && preview.matchRevision !== matchRevision;
   return <section className="grid gap-3" aria-label="Bank rule review">
     <WorkspaceForm label="Review bank rule suggestions" buttonRef={previewButton} onSubmit={async () => {
       setMessage("");
+      setConfirmationError("");
       try {
         await readStatement();
         setPreview(await load<Preview>("bank-rule-preview?id=" + statement));
@@ -114,6 +116,7 @@ export function BankRuleReview({ statement, matchRevision, load, money, readStat
       }
     }} />
     {message && <p role="status">{message}</p>}
+    {confirmationError && <p role="alert" className="text-sm text-destructive">{confirmationError}</p>}
     {preview && (stale ? <p role="status">Statement matches changed. Review suggestions again.</p>
       : preview.truncated ? <p role="status">There are more than 100 qualifying rows. Review this statement manually.</p>
       : <>
@@ -130,6 +133,9 @@ export function BankRuleReview({ statement, matchRevision, load, money, readStat
                 setPreview(undefined);
                 setMessage("Rule match saved. Review suggestions again for remaining rows.");
                 await refresh();
+              } catch (cause) {
+                setPreview(undefined);
+                setConfirmationError(cause instanceof Error ? cause.message : "Review the rule suggestions again.");
               } finally {
                 requestAnimationFrame(() => previewButton.current?.focus());
               }
