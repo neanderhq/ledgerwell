@@ -87,9 +87,10 @@ export async function recordSettlement(member: Member, body: Record<string, unkn
     await requireOpen(client, member, date);
     const found = await client.query(
       `select i.kind,i.reference,i.reporting_vendor,i.amount_cents::text,j.book_date::text,
-        coalesce(sum(s.amount_cents) filter (where s.id<>$3),0)::text as applied
+        coalesce(sum(s.amount_cents) filter (where s.id<>$3 and draft.rejected_at is null),0)::text as applied
        from open_items i join journals j on j.workspace_id=i.workspace_id and j.id=i.id and j.posted_at is not null
        left join item_settlements s on s.workspace_id=i.workspace_id and s.item_id=i.id
+       left join journals draft on draft.workspace_id=s.workspace_id and draft.id=s.id
        where i.workspace_id=$1 and i.id=$2 group by i.workspace_id,i.id,j.book_date`, [member.workspace_id, item, id]);
     const open = found.rows[0];
     if (!open) throw new Problem(404, "Posted item unavailable.");
@@ -120,12 +121,83 @@ export async function recordSettlement(member: Member, body: Record<string, unkn
     const existing = await client.query(
       "select item_id,kind,amount_cents::text,payment_method from item_settlements where workspace_id=$1 and id=$2",
       [member.workspace_id, id]);
-    if (existing.rows[0] && (existing.rows[0].item_id !== item || existing.rows[0].kind !== kind || existing.rows[0].amount_cents !== String(cents) || existing.rows[0].payment_method !== method)) {
+    if (existing.rows.some(row => row.item_id !== item || row.kind !== kind || row.amount_cents !== String(cents) || row.payment_method !== method)) {
       throw new Problem(409, "That settlement reference is already in use.");
     }
     await insertDraft(client, member, { id, book_date: date, memo: `${kind === "payment" ? "Payment" : "Credit"} for ${open.reference}`, lines });
     if (!existing.rowCount) {
       await client.query("insert into item_settlements values ($1,$2,$3,$4,$5,$6)", [member.workspace_id, id, item, kind, String(cents), method]);
+    }
+    return { id };
+  });
+}
+
+export async function recordAchBatch(member: Member, body: Record<string, unknown>) {
+  const id = uuid(body.id);
+  const account = field(body.account, "account", 20);
+  const date = bookDate(body.date);
+  if (!Array.isArray(body.allocations) || body.allocations.length < 2 || body.allocations.length > 20) {
+    throw new Problem(400, "Allocate the ACH payment to 2–20 posted items.");
+  }
+  const allocations = body.allocations.map((allocation: unknown) => {
+    if (!allocation || typeof allocation !== "object" || Array.isArray(allocation)) throw new Problem(400, "Choose valid allocations.");
+    const { item, amount } = allocation as Record<string, unknown>;
+    const [whole, fraction = ""] = positiveAmount(amount).split(".");
+    return { itemId: uuid(item), cents: BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0")) };
+  }).sort((a, b) => a.itemId.localeCompare(b.itemId));
+  if (new Set(allocations.map(row => row.itemId)).size !== allocations.length) {
+    throw new Problem(400, "Choose each invoice or bill only once.");
+  }
+  return transaction(async client => {
+    await requireOpen(client, member, date);
+    const bank = await client.query(
+      "select 1 from accounts where workspace_id=$1 and code=$2 and kind='asset' and bank_account",
+      [member.workspace_id, account]);
+    if (!bank.rowCount) throw new Problem(400, "Choose a cash account for the ACH payment.");
+    const { rows: items } = await client.query(
+      `select i.id, i.kind, i.counterparty, i.amount_cents::text, j.book_date::text,
+         coalesce(sum(s.amount_cents) filter (where s.id<>$3 and draft.rejected_at is null),0)::text as applied
+       from open_items i join journals j on j.workspace_id=i.workspace_id and j.id=i.id and j.posted_at is not null
+       left join item_settlements s on s.workspace_id=i.workspace_id and s.item_id=i.id
+       left join journals draft on draft.workspace_id=s.workspace_id and draft.id=s.id
+       where i.workspace_id=$1 and i.id=any($2::uuid[]) group by i.workspace_id,i.id,j.book_date`,
+      [member.workspace_id, allocations.map(row => row.itemId), id]);
+    if (items.length !== allocations.length) throw new Problem(404, "A posted invoice or bill is unavailable.");
+    const { kind, counterparty } = items[0];
+    if (items.some(item => item.kind !== kind || item.counterparty !== counterparty)) {
+      throw new Problem(400, "Choose invoices for one customer or bills for one supplier.");
+    }
+    const byId = new Map(items.map(item => [item.id, item]));
+    for (const { itemId, cents } of allocations) {
+      const item = byId.get(itemId)!;
+      if (date < item.book_date) throw new Problem(400, "The ACH date cannot precede a selected document.");
+      if (cents > BigInt(item.amount_cents) - BigInt(item.applied)) {
+        throw new Problem(409, "An allocation exceeds the balance after other settlement drafts.");
+      }
+    }
+    const existing = await client.query(
+      "select item_id,kind,amount_cents::text,payment_method from item_settlements where workspace_id=$1 and id=$2 order by item_id",
+      [member.workspace_id, id]);
+    if (existing.rowCount && (existing.rowCount !== allocations.length || existing.rows.some((row, index) =>
+      row.item_id !== allocations[index].itemId || row.kind !== "payment" ||
+      row.amount_cents !== String(allocations[index].cents) || row.payment_method !== "ach"))) {
+      throw new Problem(409, "That ACH reference is already in use.");
+    }
+    const receivable = kind === "receivable";
+    const total = allocations.reduce((sum, allocation) => sum + allocation.cents, 0n);
+    const lines = [
+      { account, cents: String(receivable ? total : -total), department: null },
+      ...allocations.map(({ cents }) => ({ account: receivable ? "1100" : "2000",
+        cents: String(receivable ? -cents : cents), department: null })),
+    ];
+    if (total > 99_999_999_999_999n) throw new Problem(400, "The ACH total exceeds the supported amount.");
+    const memo = `Batch ACH ${receivable ? "receipt" : "payment"} · ${counterparty}`.slice(0, 180);
+    await insertDraft(client, member, { id, book_date: date, memo, lines });
+    if (!existing.rowCount) {
+      await client.query(
+        `insert into item_settlements (workspace_id,id,item_id,kind,amount_cents,payment_method)
+         select $1,$2,item,'payment',amount,'ach' from unnest($3::uuid[],$4::bigint[]) allocation(item,amount)`,
+        [member.workspace_id, id, allocations.map(row => row.itemId), allocations.map(row => String(row.cents))]);
     }
     return { id };
   });

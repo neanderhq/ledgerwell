@@ -529,3 +529,124 @@ try {
 } finally {
   await manualBrowser.close();
 }
+
+const achDate = "2027-07-12";
+const achAsOf = "2027-07-31";
+const achCustomer = "Fictional ACH Customer";
+const achBank = "1044";
+await call("account", { actor: controller, data: { code: achBank, name: "Fictional ACH bank", kind: "asset", bankAccount: true }, status: 201 });
+async function achInvoice(reference, amount, counterparty = achCustomer) {
+  const id = randomUUID();
+  await create("open-item", { id, kind: "receivable", counterparty, reference, account: "4000",
+    date: "2027-07-01", due: "2027-07-31", amount });
+  await post(id);
+  return { item: id, amount };
+}
+const firstAch = await achInvoice("ACH-100", "100.00");
+const longReference = "ACH-150-" + "REFERENCE".repeat(7);
+const secondAch = await achInvoice(longReference, "150.00");
+const otherAch = await achInvoice("ACH-OTHER", "300.00", "Different fictional customer");
+const achInput = { id: randomUUID(), account: achBank, date: achDate, allocations: [firstAch, secondAch] };
+await create("batch-ach", { ...achInput, allocations: [firstAch, otherAch] }, 400);
+await create("batch-ach", { ...achInput, allocations: [firstAch, firstAch] }, 400);
+await create("batch-ach", { ...achInput, allocations: [{ ...firstAch, amount: "101" }, secondAch] }, 409);
+
+await create("batch-ach", achInput);
+await create("batch-ach", { ...achInput, allocations: [secondAch, firstAch] });
+await create("batch-ach", { ...achInput, allocations: [firstAch, { ...secondAch, amount: "149" }] }, 409);
+await create("batch-ach", { ...achInput, id: randomUUID() }, 409);
+await call("post", { actor: preparer, data: { id: achInput.id }, status: 403 });
+await call("reject", { actor: reviewer, data: { id: achInput.id } });
+await call("post", { actor: reviewer, data: { id: achInput.id }, status: 409 });
+
+const achBrowser = await (manualPhone ? webkit : chromium).launch();
+try {
+  const context = await achBrowser.newContext({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  const cookieName = "ledgerwell_session";
+  await context.addCookies([{ name: cookieName, value: preparer.cookie.slice(cookieName.length + 1), url: origin }]);
+  const page = await context.newPage();
+  await page.goto("/");
+  const nav = page.getByRole("button", { name: "Open navigation", exact: true });
+  const receivables = page.getByRole("button", { name: "Receivables", exact: true });
+  await nav.or(receivables).first().waitFor();
+  if (await nav.isVisible()) await nav.click();
+  await receivables.click();
+  await page.getByLabel("As of", { exact: true }).fill(achAsOf);
+  await page.getByRole("button", { name: "Show aging", exact: true }).click();
+  await page.getByText("Record batch ACH", { exact: true }).click();
+  await page.getByRole("combobox", { name: "Customer", exact: true }).click();
+  const customerOption = page.getByRole("option", { name: achCustomer, exact: true });
+  await expect.poll(async () => (await customerOption.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+  await customerOption.click();
+  await page.getByLabel("ACH date", { exact: true }).fill(achDate);
+  await page.getByRole("combobox", { name: "Account", exact: true }).click();
+  const bankOption = page.getByRole("option", { name: /Fictional ACH bank/ });
+  await expect.poll(async () => (await bankOption.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+  await bankOption.click();
+  await page.getByLabel(/ACH-100/).fill(firstAch.amount);
+  await expect(page.getByRole("button", { name: "Save ACH draft", exact: true })).toBeDisabled();
+  await expect(page.getByText("Enter amounts for 2–20 invoices.")).toBeVisible();
+  await page.getByLabel(/ACH-150/).fill(secondAch.amount);
+  await expect(page.getByText("Enter amounts for 2–20 invoices.")).toHaveCount(0);
+  await expect(page.getByText("ACH total $250.00", { exact: true })).toBeVisible();
+  assert(await page.getByLabel(/ACH-150/).evaluate(input => {
+    const { left, right, height } = input.getBoundingClientRect();
+    return left >= 0 && right <= innerWidth && height >= 44;
+  }), "Long references leave the allocation field within the viewport and tappable");
+  let saves = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/batch-ach")) saves++;
+  });
+  await page.route("**/api/ledger/journals", route => route.fulfill({ status: 503, json: { message: "Simulated refresh failure" } }), { times: 1 });
+  await page.getByRole("button", { name: "Save ACH draft", exact: true }).click();
+  const draftLink = page.getByRole("link", { name: "Open ACH draft", exact: true });
+  await expect(page.getByText("ACH draft saved. A reviewer must post it.")).toBeVisible();
+  await expect(page.getByText("The journal list could not refresh.")).toBeVisible();
+  await expect(draftLink).toBeVisible();
+  await expect(page.getByRole("button", { name: "Save ACH draft", exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "Retry journal refresh" }).click();
+  await expect(page.getByText("The journal list could not refresh.")).toHaveCount(0);
+  assert.equal(saves, 1, "Refreshing a saved draft must not submit another payment");
+  const id = (await draftLink.getAttribute("href")).split("/").at(-1);
+  const july = () => call("open-items?date=" + achAsOf, { actor: reviewer });
+  assert.equal((await july()).find(item => item.id === firstAch.item).outstanding_cents, "10000");
+  await post(id);
+  const earlier = await call("open-items?date=2027-07-11", { actor: reviewer });
+  assert.equal(earlier.find(item => item.id === firstAch.item).outstanding_cents, "10000");
+  const outstanding = await july();
+  assert.deepEqual([firstAch, secondAch, otherAch].map(({ item }) => outstanding.find(row => row.id === item).outstanding_cents), ["0", "0", "30000"]);
+  const journal = (await call("journals", { actor: reviewer })).find(row => row.id === id);
+  assert.deepEqual(journal.lines.filter(line => line.account === achBank).map(line => line.cents), ["25000"]);
+  const statementId = randomUUID();
+  await create("bank-import", { id: statementId, account: achBank, start: "2027-07-01", end: achAsOf,
+    opening: "0.00", closing: "250.00", csv: "reference,date,description,amount\nach-1,2027-07-12,Fictional ACH receipt,250.00" });
+  const candidates = await call("bank-candidates?id=" + statementId + "&reference=ach-1", { actor: preparer });
+  const bankLine = candidates.find(candidate => candidate.id === id);
+  assert.ok(bankLine, "The ACH receipt offers exactly one cash line for the imported amount");
+  await create("bank-match", { id: statementId, reference: "ach-1", journal: id, line: bankLine.line_no }, 200);
+  const matched = await readBank(statementId);
+  assert.equal(matched.lines[0].journal_id, id);
+  await approveBank(statementId, matched.matchRevision);
+  assert.equal((await call("reconciliation-report?id=" + statementId, { actor: reviewer })).unexplained, "0");
+
+  const newerRows = ["reference,date,memo,account,amount"];
+  for (let i = 0; i < 200; i++) {
+    const ref = `newer-than-ach-${i}`;
+    newerRows.push(`${ref},2027-08-01,Fictional newer journal,5000,1.00`, `${ref},2027-08-01,Fictional newer journal,1000,-1.00`);
+  }
+  await create("batch-import", { id: randomUUID(), source: "Fictional journal link fixture", csv: newerRows.join("\n") });
+  assert(!(await call("journals", { actor: reviewer })).some(row => row.id === id), "ACH is outside the latest journal list");
+  await call("journal?id=" + id, { status: 401 });
+  await call("journal?id=" + id, { actor: departmentReader, status: 403 });
+  await call("journal?id=" + randomUUID(), { actor: reviewer, status: 404 });
+  await page.goto("/#journals/" + id);
+  await page.reload();
+  for (const [invoice, reference] of [[firstAch, "ACH-100"], [secondAch, longReference]]) {
+    await expect(page.getByRole("link", { name: reference, exact: true })).toHaveAttribute("href", "#journals/" + invoice.item);
+  }
+  await page.getByRole("link", { name: longReference, exact: true }).click();
+  await expect(page.getByRole("region", { name: "Record details" }).getByTitle(new RegExp(longReference))).toBeVisible();
+  console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
+} finally {
+  await achBrowser.close();
+}

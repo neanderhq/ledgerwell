@@ -2,13 +2,13 @@ import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, 
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
-import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
+import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
 import { listAttachments } from "@/server/attachments";
 import { db } from "@/server/db";
-import { Problem } from "@/server/http";
+import { Problem, uuid } from "@/server/http";
 import { addAccount, addDepartment, draft, entries, lockPeriod, post, reject, reverse, trialBalance } from "@/server/ledger";
 
 type Context = { params: Promise<{ action: string }> };
@@ -50,6 +50,11 @@ export function GET(request: Request, context: Context) {
       return response(await financialStatements(member,params.get("from"),params.get("through"),member.department_code));
     }
     if (action === "journals") return response(await entries(member));
+    if (action === "journal") {
+      const [journal] = await entries(member, uuid(new URL(request.url).searchParams.get("id")));
+      if (!journal) throw new Problem(404, "This journal is unavailable.");
+      return response(journal);
+    }
     if (action === "departments") {
       const { rows } = await db().query("select code,name from departments where workspace_id=$1 order by code", [member.workspace_id]);
       return response(rows);
@@ -141,6 +146,7 @@ export function POST(request: Request, context: Context) {
     const member = await signedIn();
     if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     if (action === "open-item") return response(await createOpenItem(member, body), 201);
+    if (action === "batch-ach") return response(await recordAchBatch(member, body), 201);
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
     if (action === "batch-post") return response(await postBatch(member, body.id));

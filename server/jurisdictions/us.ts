@@ -55,7 +55,7 @@ export async function vendorReport(member: Member, rawYear: unknown) {
   const year = field(rawYear, "reporting year", 4);
   if (!/^20\d{2}$/.test(year)) throw new Problem(400, "Enter a four-digit calendar year.");
   const { rows } = await db().query(
-    `select i.counterparty,s.payment_method,sum(s.amount_cents)::text as paid_cents, count(*)::int as payments
+    `select i.counterparty,s.payment_method,sum(s.amount_cents)::text as paid_cents, count(distinct s.id)::int as payments
      from item_settlements s join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
      join journals j on j.workspace_id=s.workspace_id and j.id=s.id and j.posted_at is not null
      where i.workspace_id=$1 and i.reporting_vendor and s.kind='payment' and j.book_date between $2 and $3
