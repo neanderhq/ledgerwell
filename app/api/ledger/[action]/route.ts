@@ -1,3 +1,4 @@
+import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
 import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, signInWithLink, signOut } from "@/server/auth";
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
@@ -79,6 +80,8 @@ export function GET(request: Request, context: Context) {
     if (action === "batch-detail") return response(await batchDetail(member, new URL(request.url).searchParams.get("id")));
     if (action === "attachments") return response(await listAttachments(member,new URL(request.url).searchParams.get("journal")));
     if (action === "journal-batches") return response(await listBatches(member));
+    if (action === "bank-rules") return response(await bankRules(member));
+    if (action === "bank-rule-preview") return response(await bankRulePreview(member, new URL(request.url).searchParams.get("id")));
     if (action === "statements") return response(await listStatements(member));
     if (action === "reconciliation-report" || action === "reconciliation-export") {
       const report = await reconciliationReport(member, new URL(request.url).searchParams.get("id"));
@@ -150,8 +153,10 @@ export function POST(request: Request, context: Context) {
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
     if (action === "batch-post") return response(await postBatch(member, body.id));
+    if (action === "bank-rule") return response(await saveBankRule(member, body));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
+    if (action === "bank-rule-match") return response(await updateMatch(member, body, true));
     if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);

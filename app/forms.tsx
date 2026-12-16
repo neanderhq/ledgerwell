@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,8 +18,9 @@ export function Field({ id, label, type = "text", initial, autoComplete, hint }:
   </div>;
 }
 
-export function WorkspaceForm({ children, label, onSubmit, onSuccess, disabled = false, variant = "default" }: {
+export function WorkspaceForm({ children, label, onSubmit, onSuccess, disabled = false, variant = "default", buttonRef }: {
   children?: ReactNode; label: string; onSubmit: Submit; onSuccess?: string; disabled?: boolean; variant?: "default" | "outline";
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string }>();
@@ -41,7 +42,7 @@ export function WorkspaceForm({ children, label, onSubmit, onSuccess, disabled =
   return <form className="grid w-full max-w-2xl gap-5" onSubmit={submit}>
     {children}
     {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-sm text-destructive" : "text-sm"}>{notice.text}</p>}
-    <Button className="w-fit min-h-11" variant={variant} type="submit" disabled={busy || disabled}>{busy ? "Working…" : label}</Button>
+    <Button ref={buttonRef} className="w-fit min-h-11" variant={variant} type="submit" disabled={busy || disabled}>{busy ? "Working…" : label}</Button>
   </form>;
 }
 
