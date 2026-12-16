@@ -53,7 +53,11 @@ async function asActor(page, cookie, path) {
 
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
   await asActor(page, preparerCookie, "/");
-  await page.getByRole("button", { name: "Import bank CSV", exact: true }).click();
+  const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
+  const importStatement = page.getByRole("button", { name: "Import bank CSV", exact: true });
+  await openNavigation.or(importStatement).first().waitFor();
+  if (await openNavigation.isVisible()) await openNavigation.click();
+  await importStatement.click();
   await page.getByRole("combobox", { name: "Bank or card account" }).click();
   await page.getByRole("option", { name: fixture.name, exact: true }).click();
   for (const [label, value] of [
@@ -96,6 +100,8 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
   await page.reload();
+  const difference = page.getByText("Unexplained difference", { exact: true }).locator("..");
+  await difference.getByText("$0.00", { exact: true }).waitFor();
   const feeLink = page.getByRole("link", { name: fixture.feeMemo, exact: true });
   await feeLink.waitFor();
   assert.equal(await feeLink.getAttribute("href"), "#journals/" + fee);
