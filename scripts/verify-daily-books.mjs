@@ -388,6 +388,14 @@ try {
   const name = "ledgerwell_session";
   await context.addCookies([{ name, value: reviewer.cookie.slice(name.length + 1), url: origin }]);
   const page = await context.newPage();
+  await page.goto("/");
+  await page.getByRole("button", { name: "Receivables", exact: true }).click();
+  await page.getByLabel("As of", { exact: true }).fill("2027-04-30");
+  await page.getByRole("button", { name: "Show aging", exact: true }).click();
+  const receivable = page.getByRole("region", { name: "Aging results" }).getByRole("listitem").filter({
+    has: page.getByText("Fictional Orchid Workshop · ORCHID-300", { exact: true }),
+  });
+  await expect(receivable.getByText(/\$75\.00 outstanding/)).toBeVisible();
   await page.goto("/#statements/" + close.first);
   const report = page.getByRole("heading", { name: "Saved reconciliation report" });
   await expect(report).toBeVisible();
