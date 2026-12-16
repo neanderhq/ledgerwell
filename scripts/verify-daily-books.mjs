@@ -104,7 +104,8 @@ const browser = await chromium.launch();
 try {
   await rejectionDb.connect();
   await rejectionDb.query(insertPending, pendingAttachment);
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   await page.goto(origin);
   await page.getByLabel("Email").fill(reviewer.email);
   await page.getByLabel("Password").fill(reviewer.password);
