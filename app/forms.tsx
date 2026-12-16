@@ -18,14 +18,14 @@ export function Field({ id, label, type = "text", initial, autoComplete, hint }:
   </div>;
 }
 
-export function WorkspaceForm({ children, label, onSubmit, onSuccess, variant = "default" }: {
-  children?: ReactNode; label: string; onSubmit: Submit; onSuccess?: string; variant?: "default" | "outline";
+export function WorkspaceForm({ children, label, onSubmit, onSuccess, disabled = false, variant = "default" }: {
+  children?: ReactNode; label: string; onSubmit: Submit; onSuccess?: string; disabled?: boolean; variant?: "default" | "outline";
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string }>();
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || disabled) return;
     const data = new FormData(event.currentTarget);
     setBusy(true);
     setNotice(undefined);
@@ -41,7 +41,7 @@ export function WorkspaceForm({ children, label, onSubmit, onSuccess, variant = 
   return <form className="grid w-full max-w-2xl gap-5" onSubmit={submit}>
     {children}
     {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-sm text-destructive" : "text-sm"}>{notice.text}</p>}
-    <Button className="w-fit min-h-11" variant={variant} type="submit" disabled={busy}>{busy ? "Working…" : label}</Button>
+    <Button className="w-fit min-h-11" variant={variant} type="submit" disabled={busy || disabled}>{busy ? "Working…" : label}</Button>
   </form>;
 }
 

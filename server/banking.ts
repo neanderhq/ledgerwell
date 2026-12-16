@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { csvRows } from "./csv";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
+import { saveReconciliationReport } from "./reconciliation-report";
+import { addPayoutSources, parsePayoutSources } from "./payouts";
 import { audit, requireOpen, type Member } from "./ledger";
 
 function cents(value: unknown) {
@@ -94,7 +96,15 @@ export async function statementDetails(member: Member, input: unknown) {
   const { rows } = await db().query(
     `select s.match_revision as "matchRevision", coalesce((
        select json_agg(l order by l.bank_date,l.reference) from (
-         select sl.reference,sl.bank_date::text,sl.description,sl.amount_cents::text,sl.journal_id,sl.journal_line_no,j.memo
+         select sl.reference,sl.bank_date::text,sl.description,sl.amount_cents::text,sl.journal_id,sl.journal_line_no,j.memo,
+           coalesce((select json_agg(json_build_object('id',source.journal_id,'line_no',source.line_no,
+             'memo',entry.memo,'book_date',entry.book_date,'amount_cents',line.amount_cents::text,
+             'account',line.account_code) order by line.amount_cents<0,entry.book_date,source.journal_id)
+             from statement_payout_sources source
+             join journal_lines line using(workspace_id,journal_id,line_no)
+             join journals entry on entry.workspace_id=source.workspace_id and entry.id=source.journal_id
+             where source.workspace_id=sl.workspace_id and source.account_code=sl.account_code and source.reference=sl.reference
+           ), '[]'::json) as payout_sources
          from statement_lines sl left join journals j on j.workspace_id=sl.workspace_id and j.id=sl.journal_id
          where sl.workspace_id=s.workspace_id and sl.statement_id=s.id
        ) l
@@ -126,14 +136,37 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
   if (match && (!Number.isInteger(line) || Number(line) < 1 || Number(line) > 100)) {
     throw new Problem(400, "Select a journal line.");
   }
+  const payout = input.payoutSources === undefined ? null : parsePayoutSources(input.payoutSources);
+  if (payout && (!match || !Number.isSafeInteger(input.matchRevision))) {
+    throw new Problem(400, "Choose a posted deposit and reload the statement before matching.");
+  }
   return transaction(async client => {
     const lock = await requireOpen(client, member);
     const { rows: statements } = await client.query(
-      "select account_code, ends_on::text, reconciled_at from bank_statements where workspace_id=$1 and id=$2",
+      "select account_code, ends_on::text, reconciled_at, match_revision from bank_statements where workspace_id=$1 and id=$2",
       [member.workspace_id, id]);
     const statement = statements[0];
     if (!statement) throw new Problem(404, "Statement unavailable.");
     if (statement.reconciled_at || (lock && statement.ends_on <= lock)) throw new Problem(409, "This statement is closed.");
+    const current = await client.query<{ id: string; line_no: number }>(`
+      select source.journal_id as id,source.line_no
+      from statement_payout_sources source
+      join statement_lines sl using(workspace_id,account_code,reference)
+      where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3
+    `, [member.workspace_id, id, reference]);
+    if (match && current.rowCount) {
+      if (payout && current.rowCount === payout.length &&
+          payout.every(source => current.rows.some(row => row.id === source.id && row.line_no === source.line_no))) {
+        const saved = await client.query(
+          "select 1 from statement_lines where workspace_id=$1 and statement_id=$2 and reference=$3 and journal_id=$4 and journal_line_no=$5",
+          [member.workspace_id, id, reference, match, line]);
+        if (saved.rowCount) return { matched: true };
+      }
+      throw new Problem(409, "Clear the existing grouped payout before changing its sources.");
+    }
+    if ((current.rows.length || input.matchRevision !== undefined) && input.matchRevision !== statement.match_revision) {
+      throw new Problem(409, "Matches changed. Reload the statement and review them again.");
+    }
     if (match) {
       const valid = await client.query(
         `select 1 from statement_lines sl
@@ -146,13 +179,24 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
         [member.workspace_id, id, reference, match, line, statement.ends_on]);
       if (!valid.rowCount) throw new Problem(409, "Choose an available posted line with the same amount.");
     }
+    if (payout && match) {
+      const unmatched = await client.query(
+        "select 1 from statement_lines where workspace_id=$1 and statement_id=$2 and reference=$3 and journal_id is null",
+        [member.workspace_id, id, reference]);
+      if (!unmatched.rowCount) throw new Problem(409, "Clear the existing bank match before grouping this payout.");
+      await addPayoutSources(client, member, { id, reference, cash: { id: match, line_no: Number(line) } }, payout);
+    }
+    if (!match && current.rowCount) {
+      await client.query("delete from statement_payout_sources where workspace_id=$1 and account_code=$2 and reference=$3",
+        [member.workspace_id, statement.account_code, reference]);
+    }
     const result = await client.query(
       "update statement_lines set journal_id=$4,journal_line_no=$5 where workspace_id=$1 and statement_id=$2 and reference=$3",
       [member.workspace_id, id, reference, match, match ? line : null]);
     if (!result.rowCount) throw new Problem(404, "Bank transaction unavailable.");
     await client.query("update bank_statements set match_revision=match_revision+1 where workspace_id=$1 and id=$2",
       [member.workspace_id, id]);
-    await audit(client, member, match ? "statement.matched" : "statement.unmatched", id + "/" + reference);
+    await audit(client, member, payout ? "statement.payout-matched" : match ? "statement.matched" : "statement.unmatched", id + "/" + reference);
     return { matched: Boolean(match) };
   });
 }
@@ -186,6 +230,7 @@ export async function reconcile(member: Member, input: unknown, matchRevision: u
     if (result.rows[0].unmatched || BigInt(statement.opening_cents) + BigInt(result.rows[0].matched_cents) !== BigInt(statement.closing_cents)) {
       throw new Problem(409, "Match every bank transaction and resolve the statement difference.");
     }
+    await saveReconciliationReport(client, member, id, statement);
     await client.query("update bank_statements set reconciled_by=$3,reconciled_at=now() where workspace_id=$1 and id=$2",
       [member.workspace_id, id, member.uid]);
     await audit(client, member, "statement.reconciled", id);

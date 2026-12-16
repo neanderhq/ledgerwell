@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { chromium, expect } from "@playwright/test";
 import pg from "pg";
+import { checkPayoutAndReceivables, checkSavedReconciliation } from "../.neander/certify.mjs";
+import { payoutBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -350,3 +352,58 @@ await call("workspace",{ actor:departmentReader,status:403 });
 await call("member-access",{ actor:controller,data:{ email:departmentReader.email,active:true } });
 assert.equal((await call("workspace",{ actor:departmentReader })).role,"department-reader");
 console.log("Department readers are confined to their own profit and loss, and disabling access takes effect immediately.");
+
+await checkPayoutAndReceivables(call, { controller, preparer, reviewer }, async fixture => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 } });
+    const name = "ledgerwell_session";
+    await context.addCookies([{ name, value: preparer.cookie.slice(name.length + 1), url: origin }]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    await payoutBrowserJourney(page, (name, passed) => assert(passed, name), fixture);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto("/#statements/" + fixture.statement);
+    const components = page.getByRole("list", { name: "Matched payout components" });
+    await components.getByRole("link", { name: "Card processing fee" }).waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Grouped payout fits the mobile viewport");
+  } finally {
+    await browser.close();
+  }
+});
+console.log("Grouped card payout, source links, replay, undo, one-to-one matching, and $75 allocated receivables trace passed.");
+
+const close = await checkSavedReconciliation(call, { controller, preparer, reviewer });
+const exportResponse = await fetch(origin + "/api/ledger/reconciliation-export?id=" + close.first, {
+  headers: { cookie: reviewer.cookie }, signal: AbortSignal.timeout(5000),
+});
+assert.equal(exportResponse.status, 200);
+assert.match(exportResponse.headers.get("content-type"), /^text\/csv/);
+const csvReport = await exportResponse.text();
+assert(csvReport.includes('"16000","14000","-2000","0"'));
+assert(csvReport.includes(close.check));
+const closeBrowser = await chromium.launch();
+try {
+  const context = await closeBrowser.newContext({ baseURL: origin });
+  const name = "ledgerwell_session";
+  await context.addCookies([{ name, value: reviewer.cookie.slice(name.length + 1), url: origin }]);
+  const page = await context.newPage();
+  await page.goto("/");
+  await page.getByRole("button", { name: "Receivables", exact: true }).click();
+  await page.getByLabel("As of", { exact: true }).fill("2027-04-30");
+  await page.getByRole("button", { name: "Show aging", exact: true }).click();
+  const receivable = page.getByRole("region", { name: "Aging results" }).getByRole("listitem").filter({
+    has: page.getByText("Fictional Orchid Workshop · ORCHID-300", { exact: true }),
+  });
+  await expect(receivable.getByText(/\$75\.00 outstanding/)).toBeVisible();
+  await page.goto("/#statements/" + close.first);
+  const report = page.getByRole("heading", { name: "Saved reconciliation report" });
+  await expect(report).toBeVisible();
+  await expect(page.getByRole("link", { name: "Fictional check in transit" })).toHaveAttribute("href", "#journals/" + close.check);
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download CSV" }).click();
+  assert.equal((await downloaded).suggestedFilename(), "reconciliation.csv");
+} finally {
+  await closeBrowser.close();
+}
+console.log("Saved close, next-period clearing, private export and as-of journal drill-down passed.");
