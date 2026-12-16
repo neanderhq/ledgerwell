@@ -91,7 +91,7 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   const { detail } = await fixture.state();
   assert.equal(detail.lines.find(line => line.reference === "match").journal_id, fixture.matchedJournal);
   assert.equal(detail.lines.find(line => line.reference === "fee").journal_id, null);
-  check(fixture.kind + "-csv-manual-match-and-unresolved-exception", true);
+  check(fixture.kind + "-csv-manual-match-and-open-exception", true);
 
   const fee = await fixture.postFee();
   await asActor(page, preparerCookie, route);
@@ -201,7 +201,7 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   }
   await page.getByRole("link", { name: invoices[1].reference, exact: true }).click();
   await page.getByRole("region", { name: "Record details" }).getByText(new RegExp("Invoice " + invoices[1].reference)).waitFor();
-  check("ach-two-invoices-one-cash-entry-and-zero-discrepancy", true);
+  check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
 export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch }) {
