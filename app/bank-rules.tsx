@@ -1,17 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Field, WorkspaceForm } from "./forms";
+import { JournalLink } from "./open-items";
 
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 type Account = { code: string; name: string };
 type BankRule = { id: string; name: string; account_code: string; statement_text: string; journal_text: string;
   date_window: number; enabled: boolean; version: number };
-type Suggestion = { reference: string; description: string; amount: string; rule: string; journal: string; line: number; memo: string };
-type Exception = { reference: string; description: string; amount: string; rule: string; reason: string };
+type Candidate = { reference: string; description: string; amount: string; rule: string; bankDate: string };
+type Suggestion = Candidate & { journal: string; line: number; memo: string; journalDate: string };
+type Exception = Candidate & { reason: string };
 type Preview = { suggestions: Suggestion[]; exceptions: Exception[]; matchRevision: number; truncated: boolean };
 
 function BankRuleEditor({ rule, accounts, load, onSaved }: {
@@ -55,6 +57,7 @@ export function BankRules({ accounts, load }: { accounts: Account[]; load: Load 
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
+  const rulePicker = useRef<HTMLButtonElement>(null);
   const read = useCallback(async () => {
     const saved = await load<BankRule[]>("bank-rules");
     setRules(saved);
@@ -69,32 +72,46 @@ export function BankRules({ accounts, load }: { accounts: Account[]; load: Load 
     <Button type="button" variant="outline" className="min-h-11 w-fit"
       onClick={() => void read().then(() => setMessage("")).catch(cause => setError(cause.message))}>Reload saved rules</Button>
     {error && <p role="alert">{error}</p>}{message && <p role="status">{message}</p>}
-    {rules && <><div className="grid gap-2">
-      <Label htmlFor="edit-rule">Bank rule</Label>
-      <Select value={selected ?? "new"} onValueChange={value => setSelected(value === "new" ? undefined : value)}>
-        <SelectTrigger id="edit-rule" className="min-h-11 w-full"><SelectValue /></SelectTrigger>
-        <SelectContent>
-          <SelectItem value="new" className="min-h-11">New rule</SelectItem>
-          {rules.map(rule => <SelectItem key={rule.id} value={rule.id} className="min-h-11">{rule.name}{rule.enabled ? "" : " · Disabled"}</SelectItem>)}
-        </SelectContent>
-      </Select>
-    </div>
-    <BankRuleEditor key={`${selected ?? "new"}-${version}`} rule={rules.find(rule => rule.id === selected)}
-      accounts={accounts} load={load} onSaved={async () => { await read(); setMessage("Bank rule saved."); }} />
+    {rules && <>
+      <div className="grid min-w-0 gap-2">
+        <Label htmlFor="edit-rule">Bank rule</Label>
+        <Select value={selected ?? "new"} onValueChange={value => setSelected(value === "new" ? undefined : value)}>
+          <SelectTrigger id="edit-rule" ref={rulePicker} className="min-h-11 w-full"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="new" className="min-h-11">New rule</SelectItem>
+            {rules.map(rule => <SelectItem key={rule.id} value={rule.id} className="min-h-11 whitespace-normal wrap-anywhere">
+              {rule.name} · {rule.account_code} · {rule.statement_text}{rule.enabled ? "" : " · Disabled"}
+            </SelectItem>)}
+          </SelectContent>
+        </Select>
+      </div>
+      <BankRuleEditor key={`${selected ?? "new"}-${version}`} rule={rules.find(rule => rule.id === selected)}
+        accounts={accounts} load={load} onSaved={async () => {
+          await read();
+          setMessage("Bank rule saved.");
+          rulePicker.current?.focus();
+        }} />
     </>}
   </div>;
 }
 
-export function BankRuleReview({ statement, matchRevision, load, money, refresh }: {
-  statement: string; matchRevision: number; load: Load; money: (amount: string) => string; refresh: () => Promise<void>;
+export function BankRuleReview({ statement, matchRevision, load, money, readStatement, refresh }: {
+  statement: string; matchRevision: number; load: Load; money: (amount: string) => string;
+  readStatement: () => Promise<void>; refresh: () => Promise<void>;
 }) {
   const [preview, setPreview] = useState<Preview>();
   const [message, setMessage] = useState("");
+  const previewButton = useRef<HTMLButtonElement>(null);
   const stale = preview !== undefined && preview.matchRevision !== matchRevision;
   return <section className="grid gap-3" aria-label="Bank rule review">
-    <WorkspaceForm label="Review bank rule suggestions" onSubmit={async () => {
-      setPreview(await load<Preview>("bank-rule-preview?id=" + statement));
+    <WorkspaceForm label="Review bank rule suggestions" buttonRef={previewButton} onSubmit={async () => {
       setMessage("");
+      try {
+        await readStatement();
+        setPreview(await load<Preview>("bank-rule-preview?id=" + statement));
+      } finally {
+        requestAnimationFrame(() => previewButton.current?.focus());
+      }
     }} />
     {message && <p role="status">{message}</p>}
     {preview && (stale ? <p role="status">Statement matches changed. Review suggestions again.</p>
@@ -103,19 +120,22 @@ export function BankRuleReview({ statement, matchRevision, load, money, refresh 
         {!preview.suggestions.length && !preview.exceptions.length && <p role="status">No unmatched transactions fit the saved rules.</p>}
         <ul className="grid divide-y">
           {preview.suggestions.map(row => <li key={row.reference} className="grid gap-2 py-3">
-            <p className="font-medium">{row.description} · {money(row.amount)}</p>
-            <p className="text-sm text-muted-foreground">{row.rule} · {row.memo}</p>
+            <p className="font-medium wrap-anywhere">{row.description} · {money(row.amount)}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">Bank transaction {row.reference} · {row.bankDate} · {row.rule}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">Journal {row.journalDate} · <JournalLink id={row.journal}>{row.memo}</JournalLink></p>
             <WorkspaceForm label="Confirm rule match" onSubmit={async () => {
-              await load("bank-match", { id: statement, reference: row.reference, journal: row.journal,
+              await load("bank-rule-match", { id: statement, reference: row.reference, journal: row.journal,
                 line: row.line, matchRevision: preview.matchRevision });
-              await refresh();
               setPreview(undefined);
               setMessage("Rule match saved. Review suggestions again for remaining rows.");
+              previewButton.current?.focus();
+              await refresh();
             }} />
           </li>)}
           {preview.exceptions.map(row => <li key={row.reference} className="py-3">
-            <p className="font-medium">{row.description} · {money(row.amount)}</p>
-            <p className="text-sm text-muted-foreground">{row.rule} · {row.reason}. Review this transaction manually.</p>
+            <p className="font-medium wrap-anywhere">{row.description} · {money(row.amount)}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">Bank transaction {row.reference} · {row.bankDate}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">{row.rule} · {row.reason}. Review this transaction manually.</p>
           </li>)}
         </ul>
       </>)}

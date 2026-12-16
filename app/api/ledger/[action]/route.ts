@@ -156,6 +156,7 @@ export function POST(request: Request, context: Context) {
     if (action === "bank-rule") return response(await saveBankRule(member, body));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
+    if (action === "bank-rule-match") return response(await updateMatch(member, body, true));
     if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);

@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
 import { Problem, field, uuid } from "./http";
 import { audit, requireOpen, type Member } from "./ledger";
@@ -58,10 +59,10 @@ export async function saveBankRule(member: Member, body: Record<string, unknown>
   });
 }
 
-export async function bankRulePreview(member: Member, value: unknown) {
+export async function bankRulePreview(member: Member, value: unknown, client?: PoolClient) {
   const id = uuid(value);
   // Limit the preview before candidate lookup. Rows outside it remain available for manual review.
-  const { rows: [result] } = await db().query(
+  const { rows: [result] } = await (client ?? db()).query(
     `with statement as (
         select workspace_id,id,ends_on,match_revision from bank_statements
         where workspace_id=$1 and id=$2 and reconciled_at is null
@@ -74,8 +75,8 @@ export async function bankRulePreview(member: Member, value: unknown) {
           and r.statement_text=lower(regexp_replace(btrim(sl.description),'[[:space:]]+',' ','g'))
         order by sl.bank_date,sl.reference limit 101
       ), possible as (
-        select e.reference,e.description,e.amount_cents::text,e.rule,
-          j.journal_id,j.line_no,j.memo,
+        select e.reference,e.bank_date::text,e.description,e.amount_cents::text,e.rule,
+          j.journal_id,j.line_no,j.memo,j.book_date::text,
           not exists (select 1 from eligible other where other.reference<>e.reference
             and other.account_code=e.account_code and other.amount_cents=e.amount_cents and other.journal_text=e.journal_text
             and abs(j.book_date-other.bank_date)<=other.date_window) as exclusive
@@ -100,10 +101,10 @@ export async function bankRulePreview(member: Member, value: unknown) {
       select s.match_revision as "matchRevision",
         (select count(*)>100 from eligible) as truncated,
         coalesce((select json_agg(json_build_object('reference',c.reference,'description',c.description,'amount',c.amount_cents,
-            'rule',c.rule,'journal',c.journal_id,'line',c.line_no,'memo',c.memo) order by c.reference)
+            'rule',c.rule,'journal',c.journal_id,'line',c.line_no,'memo',c.memo,'bankDate',c.bank_date,'journalDate',c.book_date) order by c.reference)
           from choices c where c.journal_id is not null and c.candidates=1 and c.exclusive), '[]'::json) as suggestions,
         coalesce((select json_agg(json_build_object('reference',e.reference,'description',e.description,'amount',e.amount_cents,
-            'rule',e.rule,'reason',case when exists(select 1 from choices c where c.reference=e.reference and c.journal_id is not null)
+            'bankDate',e.bank_date,'rule',e.rule,'reason',case when exists(select 1 from choices c where c.reference=e.reference and c.journal_id is not null)
               then 'More than one possible match' else 'No eligible posted match' end) order by e.reference)
           from eligible e where not exists(select 1 from choices c where c.reference=e.reference and c.journal_id is not null
             and c.candidates=1 and c.exclusive)), '[]'::json) as exceptions

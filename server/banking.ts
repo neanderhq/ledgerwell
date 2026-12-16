@@ -5,6 +5,7 @@ import { bookDate, field, Problem, uuid } from "./http";
 import { saveReconciliationReport } from "./reconciliation-report";
 import { addPayoutSources, parsePayoutSources } from "./payouts";
 import { audit, requireOpen, type Member } from "./ledger";
+import { bankRulePreview } from "./bank-rules";
 
 function cents(value: unknown) {
   const amount = field(value, "amount", 16);
@@ -128,7 +129,7 @@ export async function candidates(member: Member, input: unknown, ref: unknown) {
   return rows;
 }
 
-export async function updateMatch(member: Member, input: Record<string, unknown>) {
+export async function updateMatch(member: Member, input: Record<string, unknown>, fromRule = false) {
   const id = uuid(input.id);
   const reference = field(input.reference, "bank reference", 100);
   const match = input.journal === null ? null : uuid(input.journal);
@@ -137,6 +138,9 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
     throw new Problem(400, "Select a journal line.");
   }
   const payout = input.payoutSources === undefined ? null : parsePayoutSources(input.payoutSources);
+  if (fromRule && (!match || payout || !Number.isSafeInteger(input.matchRevision))) {
+    throw new Problem(400, "Review the saved rule suggestion before confirming its match.");
+  }
   if (payout && (!match || !Number.isSafeInteger(input.matchRevision))) {
     throw new Problem(400, "Choose a posted deposit and reload the statement before matching.");
   }
@@ -166,6 +170,13 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
     }
     if ((current.rows.length || input.matchRevision !== undefined) && input.matchRevision !== statement.match_revision) {
       throw new Problem(409, "Matches changed. Reload the statement and review them again.");
+    }
+    if (fromRule) {
+      const preview = await bankRulePreview(member, id, client);
+      if (!preview.suggestions.some((pair: { reference: string; journal: string; line: number }) =>
+        pair.reference === reference && pair.journal === match && pair.line === line)) {
+        throw new Problem(409, "The bank rule suggestion changed. Review suggestions again.");
+      }
     }
     if (match) {
       const valid = await client.query(

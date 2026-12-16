@@ -130,22 +130,38 @@ export async function bankRuleJourney(page, check, fixture, controllerCookie, pr
   const result = await saved;
   assert.equal(result.status(), 200, "Save bank rule: " + ((await result.json()).message ?? ""));
   await page.getByText("Bank rule saved.", { exact: true }).waitFor();
+  await page.getByRole("combobox", { name: "Bank rule", exact: true }).and(page.locator(":focus")).waitFor();
   check("save-bank-rule", true);
 
   for (const [index, period] of fixture.periods.entries()) {
     const id = await fixture.importPeriod(period);
     await asActor(page, preparerCookie, "/#statements/" + id);
-    await page.getByRole("button", { name: "Review bank rule suggestions" }).click();
-    const confirm = page.getByRole("button", { name: "Confirm rule match" });
-    await confirm.waitFor();
-    assert.equal(await confirm.count(), 1);
-    if (index === 1) await page.getByText(/More than one possible match/).waitFor();
+    const preview = page.getByRole("button", { name: "Review bank rule suggestions" });
+    const review = page.getByRole("region", { name: "Bank rule review" });
+    const row = reference => review.getByRole("listitem").filter({ hasText: "Bank transaction " + reference });
+    const match = reference => row(reference).getByRole("button", { name: "Confirm rule match" });
+    await preview.click();
+    await match(period.reference).waitFor();
+    await preview.and(page.locator(":focus")).waitFor();
+    assert.equal(await row(period.reference).getByRole("link", { name: fixture.memo }).getAttribute("href"), "#journals/" + period.journal);
     assert.equal((await fixture.detail(id)).matchRevision, 0);
-    await confirm.click();
+    if (index === 1) {
+      await row("ambiguous").getByText(/More than one possible match/).waitFor();
+      await fixture.addCompetingJournal();
+      await match("stale-oct").click();
+      await page.getByText("The bank rule suggestion changed. Review suggestions again.", { exact: true }).waitFor();
+      assert.equal((await fixture.detail(id)).matchRevision, 0);
+      await fixture.matchOther(id);
+      await preview.click();
+      await row("stale-oct").getByText(/More than one possible match/).waitFor();
+      assert.equal(await match("stale-oct").count(), 0);
+    }
+    await match(period.reference).click();
     await page.getByText("Unmatched transaction total " + period.difference, { exact: true }).waitFor();
+    await preview.and(page.locator(":focus")).waitFor();
     const detail = await fixture.detail(id);
     assert.equal(detail.lines.find(row => row.reference === period.reference).journal_id, period.journal);
-    assert.equal(detail.lines.find(row => row.reference !== period.reference).journal_id, null);
+    assert.equal(detail.lines.find(row => row.reference === (index === 0 ? "exception" : "ambiguous")).journal_id, null);
     if (index === 0) await fixture.closeFirst(id);
     check(index === 0 ? "bank-rule-first-period-and-separate-approval" : "bank-rule-reused-with-visible-ambiguity", true);
   }

@@ -96,7 +96,7 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
     {lines && !statement.reconciled_at && <>
       <p className="text-sm">Unmatched transaction total {money(String(lines.filter(line => !line.journal_id)
         .reduce((sum, line) => sum + BigInt(line.amount_cents), 0n)))}</p>
-      <BankRuleReview statement={statement.id} matchRevision={details.matchRevision} load={load} money={money}
+      <BankRuleReview statement={statement.id} matchRevision={details.matchRevision} load={load} money={money} readStatement={read}
         refresh={async () => { await Promise.all([read(), refresh()]); }} />
     </>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

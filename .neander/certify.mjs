@@ -199,11 +199,14 @@ export async function bankRuleFixtures(request, { controller, preparer, reviewer
   const second = await posted("2027-10-08", memo, "50.00");
   await posted("2027-10-14", memo, "15.00");
   await posted("2027-10-15", memo, "15.00");
+  await posted("2027-10-19", memo, "7.00");
+  const adjustment = await posted("2027-10-23", "Fictional adjustment", "3.00");
   const periods = [
     { start: "2027-09-01", end: "2027-09-30", opening: "0", closing: "50", journal: first, reference: "repeat-sep",
       rows: "repeat-sep,2027-09-09,Recurring deposit,40\nexception,2027-09-15,Extra deposit,10", difference: "$10.00" },
-    { start: "2027-10-01", end: "2027-10-31", opening: "50", closing: "115", journal: second, reference: "repeat-oct",
-      rows: "repeat-oct,2027-10-09,RECURRING   DEPOSIT,50\nambiguous,2027-10-15,Recurring deposit,15", difference: "$15.00" },
+    { start: "2027-10-01", end: "2027-10-31", opening: "50", closing: "125", journal: second, reference: "repeat-oct",
+      rows: "repeat-oct,2027-10-09,RECURRING   DEPOSIT,50\nambiguous,2027-10-15,Recurring deposit,15\nstale-oct,2027-10-20,Recurring deposit,7\nother-oct,2027-10-23,Other deposit,3",
+      difference: "$22.00" },
   ];
   const importPeriod = async period => {
     const id = randomUUID();
@@ -212,6 +215,10 @@ export async function bankRuleFixtures(request, { controller, preparer, reviewer
     return id;
   };
   const detail = id => request("statement?id=" + id, { actor: reviewer });
+  const addCompetingJournal = () => posted("2027-10-20", memo, "7.00");
+  const matchOther = id => request("bank-match", { actor: reviewer, data: {
+    id, reference: "other-oct", journal: adjustment, line: 1, matchRevision: 0,
+  } });
   async function closeFirst(id) {
     const revision = (await detail(id)).matchRevision;
     await request("bank-reconcile", { actor: preparer, status: 403, data: { id, matchRevision: revision } });
@@ -221,7 +228,7 @@ export async function bankRuleFixtures(request, { controller, preparer, reviewer
     await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: (await detail(id)).matchRevision } });
     assert.equal((await request("reconciliation-report?id=" + id, { actor: reviewer })).unexplained, "0");
   }
-  return { accountName, memo, periods, importPeriod, detail, closeFirst };
+  return { accountName, memo, periods, importPeriod, detail, closeFirst, addCompetingJournal, matchOther };
 }
 
 export async function checkHostedAch(request, { controller, preparer, reviewer }, saveInBrowser) {
