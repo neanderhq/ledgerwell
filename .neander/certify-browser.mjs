@@ -43,9 +43,73 @@ export async function payoutBrowserJourney(page, check, { statement, first, seco
   ok("fee-journal-drilldown", new URL(page.url()).hash === "#journals/" + fee);
 }
 
-export async function checkHostedPayout({ origin, cookie, fixture }) {
+async function asActor(page, cookie, path) {
+  const origin = new URL(page.url()).origin;
+  const [name, ...value] = cookie.split("=");
+  await page.context().addCookies([{ name, value: value.join("="), url: origin }]);
+  await page.goto(path);
+  await page.reload();
+}
+
+export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+  await asActor(page, preparerCookie, "/");
+  await page.getByRole("button", { name: "Import bank CSV", exact: true }).click();
+  await page.getByRole("combobox", { name: "Bank or card account" }).click();
+  await page.getByRole("option", { name: fixture.name, exact: true }).click();
+  for (const [label, value] of [
+    ["Opening date", "2027-06-01"], ["Closing date", "2027-06-30"],
+    ["Opening balance", "0"], ["Closing balance", fixture.closing],
+  ]) await page.getByLabel(label).fill(value);
+  await page.getByLabel("Bank CSV").setInputFiles({
+    name: "fictional-statement.csv", mimeType: "text/csv", buffer: Buffer.from(fixture.csv),
+  });
+  await page.getByRole("button", { name: "Import statement", exact: true }).click();
+  await page.getByText(/Statement imported/).waitFor();
+  const { statement } = await fixture.state();
+  const route = "/#statements/" + statement.id;
+  await page.goto(route);
+  const row = text => page.getByRole("listitem").filter({ hasText: text });
+  async function match(line, memo, alternate) {
+    await line.getByRole("button", { name: "Find match", exact: true }).click();
+    await line.getByRole("combobox", { name: "Posted journal line" }).click();
+    if (alternate) await page.getByRole("option", { name: alternate }).waitFor();
+    await page.getByRole("option", { name: memo }).click();
+    await line.getByRole("button", { name: "Match transaction", exact: true }).click();
+    await line.getByText(/Matched/).waitFor();
+  }
+  await match(row("Supported CSV match"), fixture.candidate, fixture.alternate);
+  const exception = row("Unposted fee exception");
+  await exception.getByRole("button", { name: "Find match" }).click();
+  await exception.getByText("No available posted lines have this amount.").waitFor();
+  await asActor(page, reviewerCookie, route);
+  await page.getByRole("button", { name: "Reconcile statement" }).click();
+  await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
+  const { detail } = await fixture.state();
+  assert.equal(detail.lines.find(line => line.reference === "match").journal_id, fixture.matchedJournal);
+  assert.equal(detail.lines.find(line => line.reference === "fee").journal_id, null);
+  check(fixture.kind + "-csv-manual-match-and-unresolved-exception", true);
+
+  const fee = await fixture.postFee();
+  await asActor(page, preparerCookie, route);
+  await match(exception, fixture.feeMemo);
+  await asActor(page, reviewerCookie, route);
+  await page.getByRole("button", { name: "Reconcile statement" }).click();
+  await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
+  await page.reload();
+  const feeLink = page.getByRole("link", { name: fixture.feeMemo, exact: true });
+  await feeLink.waitFor();
+  assert.equal(await feeLink.getAttribute("href"), "#journals/" + fee);
+  await feeLink.click();
+  await page.getByRole("region", { name: "Record details" }).getByText(fixture.feeMemo, { exact: true }).waitFor();
+  assert.equal((await fixture.report(statement.id)).unexplained, "0");
+  check(fixture.kind + "-saved-close-and-journal-drilldown", true);
+}
+
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, fixture, statements }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
-  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-grouped-card-payout" },
-    (page, check) => payoutBrowserJourney(page, check, fixture));
+  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
+    await payoutBrowserJourney(page, check, fixture);
+    for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+  });
 }
