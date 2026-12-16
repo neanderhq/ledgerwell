@@ -273,10 +273,21 @@ async function certify() {
   assert.equal(balances.find(account => account.code === "1000").cents, "217553");
   assert.equal(balances.find(account => account.code === "3000").cents, "-217553");
 
-  await request("lock", { actor: controller, data: { date: "2026-09-30" } });
+  const rejectedDraft = { ...journal, id: randomUUID(), memo: "Duplicate opening balance" };
+  await request("draft", { actor: preparer, data: rejectedDraft, status: 201 });
+  const periodClose = { actor: controller, data: { date: "2026-09-30" } };
+  assert.match((await request("lock", { ...periodClose, status: 409 })).message, /outstanding journals/);
+  const rejection = { id: rejectedDraft.id };
+  await request("reject", { actor: reviewer, data: rejection });
+  assert.match((await request("post", { actor: reviewer, data: rejection, status: 409 })).message, /has been rejected/);
+  const rejected = (await request("journals", { actor: reviewer })).find(entry => entry.id === rejectedDraft.id);
+  assert.ok(rejected?.rejected_at);
+  assert.equal(rejected.posted_at, null);
+  assert.deepEqual(await request("lock", periodClose), { lockedThrough: periodClose.data.date });
   await request("draft", { actor: preparer, data: { ...journal, id: randomUUID() }, status: 409 });
   const reversal = { id: randomUUID(), source: journal.id, date: "2026-10-01" };
   await request("reverse", { actor: preparer, data: reversal, status: 201 });
+  assert.match((await request("reject", { actor: reviewer, data: { id: reversal.id }, status: 409 })).message, /standalone drafts/);
   await request("post", { actor: reviewer, data: { id: reversal.id } });
   const subsequent = await request("trial-balance?date=2026-10-01", { actor: reviewer });
   assert.equal(subsequent.find(account => account.code === "1000").cents, "0");
@@ -293,7 +304,7 @@ async function certify() {
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Separate managed controller, preparer and reviewer sign-ins and access checks" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20" },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20" },
   }));
 }
 

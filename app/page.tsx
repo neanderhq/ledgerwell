@@ -12,6 +12,10 @@ import { TaxHandoff } from "./tax-handoff";
 import { AccountForm } from "./account-form";
 import { ImportStatementForm, StatementPanel, type Statement } from "./banking";
 import { Button } from "@/components/ui/button";
+import {
+  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { spreadsheetText } from "./forms";
 import { Label } from "@/components/ui/label";
 import {
@@ -22,7 +26,7 @@ import type { Line } from "@/server/ledger";
 import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "@/src/neander-design-pack/attio/2.0.0/AttioFramework";
 
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; batch_id: string | null; lines: Line[] };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -183,6 +187,54 @@ function Reversal({ original, refresh }: { original: Journal; refresh: () => Pro
   </WorkspaceForm>;
 }
 
+function RejectJournal({ journal, refresh }: { journal: Journal; refresh: () => Promise<void> }) {
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<HTMLButtonElement | null>(null);
+
+  return <AlertDialog open={open} onOpenChange={next => {
+    if (pending) return;
+    setError("");
+    setOpen(next);
+  }}>
+    <AlertDialogTrigger asChild><Button ref={trigger} variant="outline" className="min-h-11">Reject journal</Button></AlertDialogTrigger>
+    <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto motion-reduce:animate-none"
+      onEscapeKeyDown={event => { if (pending) event.preventDefault(); }} onCloseAutoFocus={event => {
+      if (returnFocus.current && !trigger.current?.isConnected) {
+        event.preventDefault();
+        returnFocus.current.focus();
+      }
+    }}>
+      <AlertDialogHeader>
+        <AlertDialogTitle>Reject this journal?</AlertDialogTitle>
+        <AlertDialogDescription className="wrap-anywhere">
+          “{journal.memo}” will stay in the journal history. It can no longer be posted.
+        </AlertDialogDescription>
+      </AlertDialogHeader>
+      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      <AlertDialogFooter>
+        <AlertDialogCancel disabled={pending} className="min-h-11">Cancel</AlertDialogCancel>
+        <Button type="button" variant="destructive" className="min-h-11" disabled={pending} onClick={async () => {
+          setPending(true);
+          setError("");
+          try {
+            await load("reject", { id: journal.id });
+            returnFocus.current = trigger.current?.closest(".at-framework")?.querySelector('button[aria-label="Close record"]') ?? null;
+            await refresh();
+            setOpen(false);
+          } catch (cause) {
+            setError(cause instanceof Error ? cause.message : "The journal could not be rejected. Try again.");
+          } finally {
+            setPending(false);
+          }
+        }}>{pending ? "Rejecting…" : "Confirm rejection"}</Button>
+      </AlertDialogFooter>
+    </AlertDialogContent>
+  </AlertDialog>;
+}
+
 export default function Page() {
   const focusWorkspace = useRef(false);
   const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[] }>();
@@ -244,16 +296,21 @@ export default function Page() {
   }
   const canClose = member.role === "controller";
   const records: FrameworkRecord[] = journals.map(entry => {
-    const status = entry.posted_at ? "Posted" : "Draft";
+    const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
+    const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
+    const canReject = canReview && entry.standalone && (!member.locked_through || entry.book_date > member.locked_through);
     const debit = amount(String(entry.lines.reduce((total, line) => total + (BigInt(line.cents) > 0n ? BigInt(line.cents) : 0n), 0n)));
     return {
       id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit },
       recordPage: {
         properties: [{ label: "Journal date", icon: "clock", value: entry.book_date }, { label: "Status", icon: "check", value: status }],
+        highlights: [{ label: "Status", icon: "check", value: status }],
         tabs: [{ id: "overview", label: "Journal", icon: "note" }],
-        primaryAction: !entry.posted_at && !entry.batch_id && member.role !== "preparer" && member.uid !== entry.created_by ?
+        primaryAction: canReview && !entry.batch_id ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
-        sections: [{ id: "lines", title: "Journal lines", content: <Table>
+        sections: [
+          ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
+          { id: "lines", title: "Journal lines", content: <Table>
           <TableHeader><TableRow><TableHead>Account</TableHead><TableHead>Department</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
           <TableBody>{entry.lines.map((line, index) => <TableRow key={index}>
             <TableCell>{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>
@@ -261,7 +318,7 @@ export default function Page() {
             <TableCell className="text-right tabular-nums">{amount(line.cents)}</TableCell>
           </TableRow>)}</TableBody>
         </Table> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
-          allowUpload={!entry.posted_at && (member.uid === entry.created_by || member.role === "controller")} /> },
+          allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
         ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
     };

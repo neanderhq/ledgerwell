@@ -76,6 +76,9 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
   const digest = createHash("sha256").update(buffer).digest("hex");
   const reserved = await transaction(async client => {
     await requireOpen(client,member);
+    const { rows: [entry] } = await client.query(
+      "select created_by,posted_at,rejected_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal]);
+    if (entry?.rejected_at) throw new Problem(409, "This journal has been rejected.");
     const { rows } = await client.query(
       "select name,size,sha256,actor,stored_at from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3",
       [member.workspace_id,journal,id]);
@@ -86,9 +89,7 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
       }
       return Boolean(existing.stored_at);
     }
-    const { rows: entries } = await client.query(
-      "select created_by,posted_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal]);
-    if (entries[0]?.posted_at || (entries[0]?.created_by !== member.uid && member.role !== "controller")) {
+    if (entry?.posted_at || (entry?.created_by !== member.uid && member.role !== "controller")) {
       throw new Problem(403, "Only the draft creator or a controller can attach supporting files.");
     }
     const usage = await client.query(
@@ -120,6 +121,11 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
         "update journal_attachments set stored_at=now() where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
         [member.workspace_id,journal,id]);
       if (updated.rowCount) await audit(client,member,"journal.attachment_added",id);
+    }).catch((error: unknown) => {
+      if (error instanceof Error && "constraint" in error && error.constraint === "journal_attachment_open_for_upload") {
+        throw new Problem(409, "This journal has been rejected.");
+      }
+      throw error;
     });
   }
   return { id,name,size:buffer.length };
