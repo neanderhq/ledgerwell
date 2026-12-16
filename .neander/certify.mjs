@@ -143,6 +143,44 @@ export async function checkSavedReconciliation(request, { controller, preparer, 
   return { first, second, check };
 }
 
+export async function manualStatementFixtures(request, { controller, preparer, reviewer }) {
+  const fixtures = [];
+  for (const [account, kind, amount, fee, closing] of [
+    ["1024", "asset", "60", "-8", "52"], ["2016", "liability", "-34", "-5", "-39"],
+  ]) {
+    const name = "Fictional June " + kind;
+    await request("account", { actor: controller, data: { code: account, name, kind, bankAccount: true }, status: 201 });
+    const posted = async (day, memo, cash, offset) => {
+      const id = randomUUID();
+      const inverse = cash.startsWith("-") ? cash.slice(1) : "-" + cash;
+      await request("draft", { actor: preparer, data: {
+        id, memo, date: day, lines: [{ account, amount: cash }, { account: offset, amount: inverse }],
+      }, status: 201 });
+      await request("post", { actor: reviewer, data: { id } });
+      return id;
+    };
+    const candidate = name + " supported match", alternate = name + " same amount";
+    const matchedJournal = await posted("2027-06-10", candidate, amount, "3000");
+    await posted("2027-06-11", alternate, amount, "3000");
+    const feeMemo = name + " correcting fee";
+    fixtures.push({
+      name, kind, candidate, alternate, feeMemo, closing,
+      csv: "reference,date,description,amount\nmatch,2027-06-10,Supported CSV match," + amount
+        + "\nfee,2027-06-16,Unposted fee exception," + fee,
+      async state() {
+        const rows = await request("statements", { actor: reviewer });
+        const statement = rows.find(row => row.name === name);
+        assert.ok(statement, "The browser imported this statement");
+        return request("statement?id=" + statement.id, { actor: reviewer }).then(detail => ({ statement, detail }));
+      },
+      matchedJournal,
+      postFee: () => posted("2027-06-16", feeMemo, fee, "6107"),
+      report: id => request("reconciliation-report?id=" + id, { actor: reviewer }),
+    });
+  }
+  return fixtures;
+}
+
 async function certify() {
   const configured = new URL(process.env.NEANDER_CERTIFICATION_ORIGIN ?? "");
   const origin = configured.origin;
@@ -299,8 +337,11 @@ async function certify() {
   const browserPath = "/clone-browser.mjs";
   const runBrowser = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE
     ? (await import(browserPath)).checkHostedPayout : undefined;
-  const payout = await checkPayoutAndReceivables(request, { controller, preparer, reviewer },
-    runBrowser && (fixture => runBrowser({ origin, cookie: preparer.cookie, fixture })));
+  const actors = { controller, preparer, reviewer };
+  const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
+    const statements = await manualStatementFixtures(request, actors);
+    await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, fixture, statements });
+  }));
 
   const close = await checkSavedReconciliation(request, { controller, preparer, reviewer });
 

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
-import { chromium, expect } from "@playwright/test";
+import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation } from "../.neander/certify.mjs";
-import { payoutBrowserJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -515,3 +515,17 @@ try {
   await closeBrowser.close();
 }
 console.log("Saved close, next-period clearing, private export and as-of journal drill-down passed.");
+
+const manualFixtures = await manualStatementFixtures(call, { controller, preparer, reviewer });
+const manualPhone = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE === "iphone-webkit";
+const manualBrowser = await (manualPhone ? webkit : chromium).launch();
+try {
+  const page = await manualBrowser.newPage({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  await page.goto("/");
+  for (const fixture of manualFixtures) {
+    await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
+    console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
+  }
+} finally {
+  await manualBrowser.close();
+}
