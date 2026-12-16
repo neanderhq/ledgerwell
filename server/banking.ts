@@ -91,15 +91,17 @@ export async function listStatements(member: Member) {
 
 export async function statementDetails(member: Member, input: unknown) {
   const id = uuid(input);
-  const { rows: statements } = await db().query(
-    "select account_code,ends_on from bank_statements where workspace_id=$1 and id=$2",
-    [member.workspace_id, id]);
-  if (!statements.length) throw new Problem(404, "Statement unavailable.");
   const { rows } = await db().query(
-    `select sl.reference,sl.bank_date::text,sl.description,sl.amount_cents::text,sl.journal_id,sl.journal_line_no,j.memo
-     from statement_lines sl left join journals j on j.workspace_id=sl.workspace_id and j.id=sl.journal_id
-     where sl.workspace_id=$1 and sl.statement_id=$2 order by sl.bank_date,sl.reference`, [member.workspace_id, id]);
-  return rows;
+    `select s.match_revision as "matchRevision", coalesce((
+       select json_agg(l order by l.bank_date,l.reference) from (
+         select sl.reference,sl.bank_date::text,sl.description,sl.amount_cents::text,sl.journal_id,sl.journal_line_no,j.memo
+         from statement_lines sl left join journals j on j.workspace_id=sl.workspace_id and j.id=sl.journal_id
+         where sl.workspace_id=s.workspace_id and sl.statement_id=s.id
+       ) l
+     ), '[]'::json) as lines
+     from bank_statements s where s.workspace_id=$1 and s.id=$2`, [member.workspace_id, id]);
+  if (!rows.length) throw new Problem(404, "Statement unavailable.");
+  return rows[0];
 }
 
 export async function candidates(member: Member, input: unknown, ref: unknown) {
@@ -148,24 +150,27 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
       "update statement_lines set journal_id=$4,journal_line_no=$5 where workspace_id=$1 and statement_id=$2 and reference=$3",
       [member.workspace_id, id, reference, match, match ? line : null]);
     if (!result.rowCount) throw new Problem(404, "Bank transaction unavailable.");
+    await client.query("update bank_statements set match_revision=match_revision+1 where workspace_id=$1 and id=$2",
+      [member.workspace_id, id]);
     await audit(client, member, match ? "statement.matched" : "statement.unmatched", id + "/" + reference);
     return { matched: Boolean(match) };
   });
 }
 
-export async function reconcile(member: Member, input: unknown) {
+export async function reconcile(member: Member, input: unknown, matchRevision: unknown) {
   const id = uuid(input);
   if (member.role === "preparer") throw new Problem(403, "A reviewer must reconcile the statement.");
   return transaction(async client => {
     const lock = await requireOpen(client, member);
     const { rows } = await client.query(
       `select account_code,starts_on::text,ends_on::text,opening_cents::text,closing_cents::text,
-       imported_by,reconciled_by from bank_statements where workspace_id=$1 and id=$2`, [member.workspace_id, id]);
+       imported_by,reconciled_by,match_revision from bank_statements where workspace_id=$1 and id=$2`, [member.workspace_id, id]);
     const statement = rows[0];
     if (!statement) throw new Problem(404, "Statement unavailable.");
     if (statement.reconciled_by === member.uid) return { id };
     if (statement.reconciled_by || (lock && statement.ends_on <= lock)) throw new Problem(409, "This statement is closed.");
     if (statement.imported_by === member.uid) throw new Problem(403, "Ask another reviewer to reconcile your statement.");
+    if (statement.match_revision !== matchRevision) throw new Problem(409, "Matches changed. Reload the statement and review them again.");
     const prior = await client.query(
       `select closing_cents::text,reconciled_at from bank_statements
        where workspace_id=$1 and account_code=$2 and ends_on < $3 order by ends_on desc limit 1`,
