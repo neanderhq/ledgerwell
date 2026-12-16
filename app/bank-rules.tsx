@@ -124,12 +124,15 @@ export function BankRuleReview({ statement, matchRevision, load, money, readStat
             <p className="text-sm text-muted-foreground wrap-anywhere">Bank transaction {row.reference} · {row.bankDate} · {row.rule}</p>
             <p className="text-sm text-muted-foreground wrap-anywhere">Journal {row.journalDate} · <JournalLink id={row.journal}>{row.memo}</JournalLink></p>
             <WorkspaceForm label="Confirm rule match" onSubmit={async () => {
-              await load("bank-rule-match", { id: statement, reference: row.reference, journal: row.journal,
-                line: row.line, matchRevision: preview.matchRevision });
-              setPreview(undefined);
-              setMessage("Rule match saved. Review suggestions again for remaining rows.");
-              previewButton.current?.focus();
-              await refresh();
+              try {
+                await load("bank-rule-match", { id: statement, reference: row.reference, journal: row.journal,
+                  line: row.line, matchRevision: preview.matchRevision });
+                setPreview(undefined);
+                setMessage("Rule match saved. Review suggestions again for remaining rows.");
+                await refresh();
+              } finally {
+                requestAnimationFrame(() => previewButton.current?.focus());
+              }
             }} />
           </li>)}
           {preview.exceptions.map(row => <li key={row.reference} className="py-3">
