@@ -148,7 +148,8 @@ try {
   }
 
   await page.getByRole("button", { name: "Close record" }).click();
-  await page.getByRole("button", { name: "Journals", exact: true }).click();
+  await page.getByRole("navigation", { name: "Workspace", exact: true })
+    .getByRole("button", { name: "Journals", exact: true }).click();
   await page.getByRole("button", { name: rejectedDraft.memo, exact: true }).click();
   const draftReview = page.getByRole("region", { name: `${rejectedDraft.memo} record panel` });
   const rejectButton = draftReview.getByRole("button", { name: "Reject journal" });
