@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { chromium, expect } from "@playwright/test";
+import pg from "pg";
+import { checkPayoutAndReceivables, checkSavedReconciliation } from "../.neander/certify.mjs";
+import { payoutBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -7,6 +11,8 @@ const project = process.env.NEANDER_AUTH_PROJECT_ID;
 const tenant = process.env.NEANDER_AUTH_TENANT_ID;
 assert.ok(origin && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin)
   && /^127\.0\.0\.1:\d+$/.test(emulator ?? "") && project && tenant, "Use a fresh local workspace and identity emulator.");
+const connectionString = process.env.DATABASE_URL;
+assert.ok(connectionString, "Set DATABASE_URL to the app's isolated test database.");
 
 const suffix = randomUUID();
 const roles = ["controller","preparer","reviewer"].map(role => ({
@@ -48,6 +54,95 @@ for (const actor of [preparer, reviewer]) {
 }
 const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
 const post = id => call("post", { actor: reviewer, data: { id } });
+const readBank = id => call("statement?id=" + id, { actor: reviewer });
+const approveBank = (id, matchRevision, status = 200, actor = reviewer) =>
+  call("bank-reconcile", { actor, data: { id, matchRevision }, status });
+
+const journal = {
+  id: randomUUID(), date: "2027-01-15", memo: "Allocated operating expenses",
+  lines: [
+    { account: "6100", amount: "11.00", department: "FIN" },
+    { account: "6100", amount: "22.00", department: "OPS" },
+    { account: "6100", amount: "4.00", department: null },
+    { account: "1000", amount: "-37.00", department: null },
+  ],
+};
+const batch = {
+  id: randomUUID(), source: "allocated payroll",
+  csv: [
+    "reference,date,memo,account,amount,department",
+    "payroll,2027-01-15,January payroll,5000,31.00,FIN",
+    "payroll,2027-01-15,January payroll,5000,42.00,OPS",
+    "payroll,2027-01-15,January payroll,5000,5.00,",
+    "payroll,2027-01-15,January payroll,1000,-78.00,",
+  ].join("\n"),
+};
+await create("draft", journal);
+await create("batch-import", batch);
+
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage();
+  await page.goto(origin);
+  await page.getByLabel("Email").fill(reviewer.email);
+  await page.getByLabel("Password").fill(reviewer.password);
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+  await page.getByRole("button", { name: journal.memo, exact: true }).click();
+  const journalReview = page.getByRole("region", { name: `${journal.memo} record panel` });
+  await expect(journalReview.getByRole("button", { name: "Post journal" })).toBeVisible();
+  const journalRows = journalReview.locator("tbody tr");
+  await expect(journalRows).toHaveCount(4);
+  for (const [index, [account, allocation, amount]] of [
+    ["Operating expense", "Finance (FIN)", "$11.00"],
+    ["Operating expense", "Operations (OPS)", "$22.00"],
+    ["Operating expense", "Unassigned", "$4.00"],
+    ["Operating cash", "Unassigned", "−$37.00"],
+  ].entries()) {
+    const row = journalRows.nth(index);
+    await expect(row.getByRole("cell", { name: allocation, exact: true })).toBeVisible();
+    await expect(row.getByRole("cell")).toHaveText([account, allocation, amount]);
+  }
+  await page.getByRole("button", { name: "Close record" }).click();
+
+  await page.getByRole("button", { name: "Journal batches", exact: true }).click();
+  await page.getByRole("button", { name: batch.source, exact: true }).click();
+  const batchReview = page.getByRole("region", { name: `${batch.source} record panel` });
+  await expect(batchReview.getByRole("button", { name: "Post batch" })).toBeVisible();
+  const batchRows = batchReview.locator("ol ul > li");
+  await expect(batchRows).toHaveCount(4);
+  for (const [index, [account, allocation, amount]] of [
+    ["5000 · Payroll expense", "Finance (FIN)", "$31.00"],
+    ["5000 · Payroll expense", "Operations (OPS)", "$42.00"],
+    ["5000 · Payroll expense", "Unassigned", "$5.00"],
+    ["1000 · Operating cash", "Unassigned", "−$78.00"],
+  ].entries()) {
+    const row = batchRows.nth(index);
+    const department = `Department: ${allocation}`;
+    await expect(row).toBeVisible();
+    await expect(row).toHaveText(`${account} ${department} ${amount}`, { useInnerText: true });
+    await expect(row.getByText(department, { exact: true })).toBeVisible();
+    await expect(row.getByText(amount, { exact: true })).toBeVisible();
+  }
+} finally {
+  await browser.close();
+}
+
+await post(journal.id);
+await call("batch-post", { actor: reviewer, data: { id: batch.id } });
+for (const [code, operating, payroll] of [
+  ["FIN", "1100", "3100"],
+  ["OPS", "2200", "4200"],
+  [null, "3700", "7800"],
+]) {
+  const params = new URLSearchParams({ from: journal.date, through: journal.date });
+  if (code) params.set("department", code);
+  const report = await call("financial-statements?" + params, { actor: reviewer });
+  assert.equal(report.department, code);
+  assert.equal(report.profitLoss.find(row => row.code === "6100").cents, operating);
+  assert.equal(report.profitLoss.find(row => row.code === "5000").cents, payroll);
+}
+
 const sep = "2026-09-30";
 const oct = "2026-10-31";
 
@@ -76,7 +171,9 @@ const bank = {
 await create("bank-import", { ...bank, closing: "81.00" }, 409);
 assert.equal((await create("bank-import", bank)).id, bank.id);
 assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
-await call("bank-reconcile", { actor: reviewer, data: { id: bank.id }, status: 409 });
+const unmatchedBank = await readBank(bank.id);
+const unmatchedApproval = await approveBank(bank.id, unmatchedBank.matchRevision, 409);
+assert.equal(unmatchedApproval.message, "Match every bank transaction and resolve the statement difference.");
 await call("lock", { actor: controller, data: { date: sep }, status: 409 });
 for (const [reference, transaction] of [["rcpt-901", payment], ["pmt-410", transfer]]) {
   const candidates = await call(`bank-candidates?id=${bank.id}&reference=${reference}`, { actor: preparer });
@@ -84,8 +181,49 @@ for (const [reference, transaction] of [["rcpt-901", payment], ["pmt-410", trans
   assert.equal(candidates[0].id, transaction.id);
   await create("bank-match", { id: bank.id, reference, journal: transaction.id, line: candidates[0].line_no }, 200);
 }
-await call("bank-reconcile", { actor: preparer, data: { id: bank.id }, status: 403 });
-await call("bank-reconcile", { actor: reviewer, data: { id: bank.id } });
+const reviewedBank = await readBank(bank.id);
+assert.equal(reviewedBank.matchRevision, unmatchedBank.matchRevision + 2);
+assert.deepEqual(reviewedBank.lines.map(line => line.journal_id), [payment.id, transfer.id]);
+await approveBank(bank.id, reviewedBank.matchRevision, 403, preparer);
+
+// Clearing and restoring a match keeps the statement fully matched but invalidates the earlier review.
+const [receipt] = reviewedBank.lines;
+await create("bank-match", { id: bank.id, reference: receipt.reference, journal: null }, 200);
+await create("bank-match", {
+  id: bank.id, reference: receipt.reference, journal: receipt.journal_id, line: receipt.journal_line_no,
+}, 200);
+
+const staleApproval = await approveBank(bank.id, reviewedBank.matchRevision, 409);
+assert.equal(staleApproval.message, "Matches changed. Reload the statement and review them again.");
+
+const { workspace_id: workspaceId, uid: reviewerId } = await call("workspace", { actor: reviewer });
+const db = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+await db.connect();
+try {
+  const readReconciliation = async () => {
+    const { rows } = await db.query(
+      `select s.reconciled_at, s.reconciled_by, (select count(*)::int from audit_events a
+       where a.workspace_id=s.workspace_id and a.target=s.id::text and a.action='statement.reconciled') as audit_count
+       from bank_statements s where s.workspace_id=$1 and s.id=$2`,
+      [workspaceId, bank.id],
+    );
+    assert.equal(rows.length, 1, "Expected the imported statement in the isolated database");
+    return rows[0];
+  };
+  assert.deepEqual(await readReconciliation(), { reconciled_at: null, reconciled_by: null, audit_count: 0 });
+
+  const reloadedBank = await readBank(bank.id);
+  assert.equal(reloadedBank.matchRevision, reviewedBank.matchRevision + 2);
+  assert.deepEqual(reloadedBank.lines, reviewedBank.lines);
+  await approveBank(bank.id, reloadedBank.matchRevision);
+  const reconciledBank = await readReconciliation();
+  assert.ok(reconciledBank.reconciled_at);
+  assert.equal(reconciledBank.reconciled_by, reviewerId);
+  assert.equal(reconciledBank.audit_count, 1);
+} finally {
+  await db.end();
+}
+console.log("Stale bank approval returned 409 without closing or auditing the statement. Reloaded approval succeeded.");
 await call("lock", { actor: controller, data: { date: sep } });
 assert.equal((await create("bank-import", bank)).id, bank.id);
 await create("bank-match", { id: bank.id, reference: "rcpt-901", journal: null }, 409);
@@ -113,6 +251,7 @@ assert.equal((await create("batch-import", payroll)).id, payroll.id);
 assert.equal((await create("batch-import", { ...payroll, id: randomUUID() })).id, payroll.id);
 const payrollJournals = await call("batch-detail?id=" + payroll.id, { actor: reviewer });
 assert.equal(payrollJournals.length, 1);
+assert.deepEqual(payrollJournals[0].lines.map(line => line.department), [null, null]);
 await call("post", { actor: reviewer, data: { id: payrollJournals[0].id }, status: 409 });
 await call("batch-post", { actor: preparer, data: { id: payroll.id }, status: 403 });
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
@@ -125,7 +264,7 @@ const octoberMatches = await call(`bank-candidates?id=${octoberBank.id}&referenc
 assert.equal(octoberMatches.length,1);
 assert.equal(octoberMatches[0].id,payrollJournals[0].id);
 await create("bank-match", { id: octoberBank.id, reference: "pp-oct-4", journal: octoberMatches[0].id, line: octoberMatches[0].line_no }, 200);
-await call("bank-reconcile", { actor: reviewer, data: { id: octoberBank.id } });
+await approveBank(octoberBank.id, (await readBank(octoberBank.id)).matchRevision);
 await call("lock", { actor: controller, data: { date: oct } });
 
 const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });
@@ -206,9 +345,65 @@ assert.equal(scoped.netIncome,"10000");
 assert.equal(scoped.balanceSheet,null);
 await call("financial-statements?from=2026-11-01&through=2026-11-30&department=FIN",{ actor:departmentReader,status:403 });
 await call("journals",{ actor:departmentReader,status:403 });
+await call(`batch-detail?id=${batch.id}`, { actor: departmentReader, status: 403 });
 await call("draft",{ actor:departmentReader,data:{},status:403 });
 await call("member-access",{ actor:controller,data:{ email:departmentReader.email,active:false } });
 await call("workspace",{ actor:departmentReader,status:403 });
 await call("member-access",{ actor:controller,data:{ email:departmentReader.email,active:true } });
 assert.equal((await call("workspace",{ actor:departmentReader })).role,"department-reader");
 console.log("Department readers are confined to their own profit and loss, and disabling access takes effect immediately.");
+
+await checkPayoutAndReceivables(call, { controller, preparer, reviewer }, async fixture => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 } });
+    const name = "ledgerwell_session";
+    await context.addCookies([{ name, value: preparer.cookie.slice(name.length + 1), url: origin }]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    await payoutBrowserJourney(page, (name, passed) => assert(passed, name), fixture);
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto("/#statements/" + fixture.statement);
+    const components = page.getByRole("list", { name: "Matched payout components" });
+    await components.getByRole("link", { name: "Card processing fee" }).waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Grouped payout fits the mobile viewport");
+  } finally {
+    await browser.close();
+  }
+});
+console.log("Grouped card payout, source links, replay, undo, one-to-one matching, and $75 allocated receivables trace passed.");
+
+const close = await checkSavedReconciliation(call, { controller, preparer, reviewer });
+const exportResponse = await fetch(origin + "/api/ledger/reconciliation-export?id=" + close.first, {
+  headers: { cookie: reviewer.cookie }, signal: AbortSignal.timeout(5000),
+});
+assert.equal(exportResponse.status, 200);
+assert.match(exportResponse.headers.get("content-type"), /^text\/csv/);
+const csvReport = await exportResponse.text();
+assert(csvReport.includes('"16000","14000","-2000","0"'));
+assert(csvReport.includes(close.check));
+const closeBrowser = await chromium.launch();
+try {
+  const context = await closeBrowser.newContext({ baseURL: origin });
+  const name = "ledgerwell_session";
+  await context.addCookies([{ name, value: reviewer.cookie.slice(name.length + 1), url: origin }]);
+  const page = await context.newPage();
+  await page.goto("/");
+  await page.getByRole("button", { name: "Receivables", exact: true }).click();
+  await page.getByLabel("As of", { exact: true }).fill("2027-04-30");
+  await page.getByRole("button", { name: "Show aging", exact: true }).click();
+  const receivable = page.getByRole("region", { name: "Aging results" }).getByRole("listitem").filter({
+    has: page.getByText("Fictional Orchid Workshop · ORCHID-300", { exact: true }),
+  });
+  await expect(receivable.getByText(/\$75\.00 outstanding/)).toBeVisible();
+  await page.goto("/#statements/" + close.first);
+  const report = page.getByRole("heading", { name: "Saved reconciliation report" });
+  await expect(report).toBeVisible();
+  await expect(page.getByRole("link", { name: "Fictional check in transit" })).toHaveAttribute("href", "#journals/" + close.check);
+  const downloaded = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download CSV" }).click();
+  assert.equal((await downloaded).suggestedFilename(), "reconciliation.csv");
+} finally {
+  await closeBrowser.close();
+}
+console.log("Saved close, next-period clearing, private export and as-of journal drill-down passed.");

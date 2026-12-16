@@ -1,148 +1,302 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 
-const configured = new URL(process.env.NEANDER_CERTIFICATION_ORIGIN ?? "");
-const origin = configured.origin;
-const local = configured.protocol === "http:" && ["localhost", "127.0.0.1"].includes(configured.hostname);
-assert.ok(configured.protocol === "https:" || local, "Use a staging or loopback origin");
-const publisher = local ? process.env.LEDGERWELL_TEST_EMAIL ?? "publisher@ledgerwell.example"
-  : process.env.NEANDER_CERTIFICATION_INBOX;
-assert.ok(publisher, "Use the inbox of the account publishing this disposable Ledgerwell instance");
-const suffix = randomUUID();
-const accounts = ["controller", "preparer", "reviewer"].map(role => ({
-  role,
-  email: `${role}-${suffix}@ledgerwell.example`,
-  password: randomUUID() + "aD9#",
-  cookie: undefined,
-}));
-const [controller, preparer, reviewer] = accounts;
-controller.email = publisher;
-const credentials = ({ email, password }) => ({ email, password });
-
-async function request(action, { actor, data, status = 200 } = {}) {
-  const response = await fetch(new URL(`/api/ledger/${action}`, origin), {
-    method: data ? "POST" : "GET",
-    headers: { ...(data ? { origin, "content-type": "application/json" } : {}), ...(actor?.cookie ? { cookie: actor.cookie } : {}) },
-    ...(data ? { body: JSON.stringify(data) } : {}),
-    redirect: "error",
-    signal: AbortSignal.timeout(15000),
-  });
-  assert.equal(response.status, status, `${data ? "POST" : "GET"} /api/ledger/${action}`);
-  const body = await response.json();
-  if (["sign-in", "setup"].includes(action) && actor && response.ok) {
-    actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
-    assert.ok(actor.cookie, "Expected an authenticated session");
+export async function checkPayoutAndReceivables(request, { controller, preparer, reviewer }, reviewBrowser) {
+  const reportDate = "2027-04-30";
+  const payoutDate = "2027-04-15";
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const read = (action, status = 200) => request(action, { actor: reviewer, status });
+  const posted = async (memo, lines) => {
+    const id = randomUUID();
+    await create("draft", { id, date: payoutDate, memo, lines });
+    await request("post", { actor: reviewer, data: { id } });
+    return id;
+  };
+  for (const account of [
+    { code: "1017", name: "Settlement bank", kind: "asset", bank: true },
+    { code: "1150", name: "Card clearing", kind: "asset", bank: false },
+    { code: "6107", name: "Processing fees", kind: "expense", bank: false },
+  ]) {
+    await request("account", { actor: controller, data: { code: account.code, name: account.name, kind: account.kind, bankAccount: account.bank }, status: 201 });
   }
-  return body;
+  const pair = (left, right, amount) => [{ account: left, amount }, { account: right, amount: "-" + amount }];
+  const first = await posted("First card sale", pair("1150", "4000", "100"));
+  const second = await posted("Second card sale", pair("1150", "4000", "150"));
+  const fee = await posted("Card processing fee", pair("6107", "1150", "5"));
+  const mismatched = await posted("Different card sale", pair("1150", "4000", "140"));
+  const cash = await posted("Settled card payout", pair("1017", "1150", "245"));
+  const laterCash = await posted("Second payout bank entry", pair("1017", "1150", "245"));
+  const statement = randomUUID();
+  await create("bank-import", { id: statement, account: "1017", start: "2027-04-01", end: reportDate, opening: "0.00", closing: "490.00",
+    csv: "reference,date,description,amount\npayout-one,2027-04-15,Processor settlement,245\npayout-two,2027-04-16,Other deposit,245" });
+  const detail = () => read("statement?id=" + statement);
+  const choices = await read("payout-sources?" + new URLSearchParams({ id: statement, reference: "payout-one", journal: cash, line: "1" }));
+  assert.equal(choices.account, "Card clearing");
+  const sources = [{ id: first, line_no: 1 }, { id: second, line_no: 1 }, { id: fee, line_no: 2 }];
+  assert.deepEqual(choices.sources.filter(source => sources.some(row => row.id === source.id)).map(row => row.amount_cents).sort(),
+    ["-500", "10000", "15000"]);
+  const payload = { id: statement, reference: "payout-one", journal: cash, line: 1, matchRevision: 0, payoutSources: sources };
+  await create("bank-match", { ...payload, payoutSources: [sources[0], { id: mismatched, line_no: 1 }, sources[2]] }, 409);
+  assert.equal((await detail()).matchRevision, 0);
+  if (reviewBrowser) await reviewBrowser({ statement, cash, first, second, fee });
+  else await create("bank-match", payload, 200);
+  const reversal = { id: randomUUID(), source: first, date: payoutDate };
+  await create("reverse", reversal);
+  await request("post", { actor: reviewer, data: { id: reversal.id }, status: 409 });
+  const matched = await detail();
+  assert.equal(matched.lines[0].journal_id, cash);
+  assert.deepEqual(matched.lines[0].payout_sources.map(row => row.id).sort(), [first, second, fee].sort());
+  assert.equal(matched.lines[0].payout_sources.reduce((net, row) => net + BigInt(row.amount_cents), 0n), 24500n);
+  await create("bank-match", payload, 200);
+  assert.equal((await detail()).matchRevision, matched.matchRevision, "Repeating the save leaves allocation and revision unchanged");
+  await create("bank-match", { ...payload, reference: "payout-two", journal: laterCash, matchRevision: matched.matchRevision }, 409);
+  await create("bank-match", { id: statement, reference: "payout-one", journal: null, matchRevision: matched.matchRevision - 1 }, 409);
+  await request("bank-match", { actor: controller, status: 409, data: { id: statement, reference: "payout-one", journal: null } });
+  assert.deepEqual(await detail(), matched, "An older client cannot clear a newer grouped match without its revision");
+  await create("bank-match", { id: statement, reference: "payout-one", journal: null, matchRevision: matched.matchRevision }, 200);
+  const cleared = await detail();
+  assert.equal(cleared.lines[0].journal_id, null);
+  assert.equal(cleared.lines[0].payout_sources.length, 0);
+  await create("bank-match", { ...payload, matchRevision: cleared.matchRevision }, 200);
+  await create("bank-match", { id: statement, reference: "payout-two", journal: laterCash, line: 1 }, 200);
+  const finished = await detail();
+  assert.equal(finished.lines[1].journal_id, laterCash);
+  assert.equal(finished.lines[1].payout_sources.length, 0);
+  await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: finished.matchRevision } });
+  await create("bank-match", { id: statement, reference: "payout-one", journal: null, matchRevision: finished.matchRevision }, 409);
+  const nextPeriod = { id: randomUUID(), source: fee, date: "2027-05-01" };
+  await create("reverse", nextPeriod);
+  await request("post", { actor: reviewer, data: { id: nextPeriod.id } });
+  const journals = await read("journals");
+  assert.equal(journals.filter(row => [first, second, fee, cash].includes(row.id)).length, 4);
+  assert(journals.find(row => row.id === cash).lines.some(line => line.account === "1017" && line.cents === "24500"));
+  assert(journals.find(row => row.id === fee).lines.some(line => line.account === "6107" && line.cents === "500"));
+
+  const invoice = { id: randomUUID(), kind: "receivable", counterparty: "Fictional Orchid Workshop", reference: "ORCHID-300", account: "4000",
+    date: "2027-04-18", due: "2027-04-30", amount: "300.00" };
+  const receipt = { id: randomUUID(), kind: "payment", item: invoice.id, account: "1000", date: "2027-04-21", amount: "200.00" };
+  const credit = { id: randomUUID(), kind: "credit", item: invoice.id, account: "4000", date: "2027-04-22", amount: "25.00" };
+  const beforeAR = BigInt((await read("trial-balance?date=" + reportDate)).find(row => row.code === "1100")?.cents ?? "0");
+  for (const [action, data] of [["open-item", invoice], ["settlement", receipt], ["settlement", credit]]) {
+    await create(action, data);
+    await request("post", { actor: reviewer, data: { id: data.id } });
+  }
+  const aging = await read("open-items?date=" + reportDate);
+  assert.equal(aging.find(row => row.id === invoice.id).outstanding_cents, "7500");
+  const endingAR = BigInt((await read("trial-balance?date=" + reportDate)).find(row => row.code === "1100").cents);
+  assert.equal(endingAR - beforeAR, 7500n);
+  const trace = await read("journals");
+  for (const [id, cents] of [[invoice.id, "30000"], [receipt.id, "-20000"], [credit.id, "-2500"]]) {
+    assert(trace.find(row => row.id === id).lines.some(line => line.account === "1100" && line.cents === cents));
+  }
+  return { statement, cash, invoice: invoice.id, receipt: receipt.id, credit: credit.id };
 }
 
-async function controllerLink() {
-  if (local) {
-    const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
-    const project = process.env.NEANDER_AUTH_PROJECT_ID;
-    const tenant = process.env.NEANDER_AUTH_TENANT_ID;
-    assert.ok(emulator && /^127\.0\.0\.1:\d+$/.test(emulator) && project && tenant);
-    const response = await fetch(
-      `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
-      { signal: AbortSignal.timeout(5000) },
-    );
-    assert.equal(response.status, 200);
-    const messages = (await response.json()).oobCodes;
-    return messages.findLast(message => message.email === publisher && message.requestType === "EMAIL_SIGNIN")?.oobCode;
-  }
-  const token = process.env.NEANDER_CERTIFICATION_MAIL_TOKEN;
-  assert.ok(token, "Require the verified staging publisher's dedicated mailbox token");
-  const seen = new Set();
-  const deadline = Date.now() + 180_000;
-  async function mailbox(path) {
-    const response = await fetch(new URL(path, "https://api.mail.tm"), {
-      headers: { authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(10000),
+export async function checkSavedReconciliation(request, { controller, preparer, reviewer }) {
+  const cashAccount = "1019";
+  await request("account", { actor: controller, data: {
+    code: cashAccount, name: "Close report bank", kind: "asset", bankAccount: true,
+  }, status: 201 });
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const post = async (memo, date, amount) => {
+    const id = randomUUID();
+    const offset = amount.startsWith("-") ? amount.slice(1) : "-" + amount;
+    await create("draft", { id, date, memo, lines: [{ account: cashAccount, amount }, { account: "3000", amount: offset }] });
+    await request("post", { actor: reviewer, data: { id } });
+    return id;
+  };
+  await post("Fictional report opening balance", "2027-03-31", "100.00");
+  const deposit = await post("Fictional matched deposit", "2027-04-10", "60.00");
+  const check = await post("Fictional check in transit", "2027-04-25", "-20.00");
+  async function close({ start, end, opening, closing, date, description, amount, journal, reference }) {
+    const id = randomUUID();
+    await create("bank-import", {
+      id, account: cashAccount, start, end, opening, closing,
+      csv: "reference,date,description,amount\n" + [reference, date, description, amount].join(","),
     });
-    assert.equal(response.status, 200, "Read the dedicated staging mailbox");
-    return response.json();
+    await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: 0 }, status: 409 });
+    await create("bank-match", { id, reference, journal, line: 1 }, 200);
+    const statement = await request("statement?id=" + id, { actor: reviewer });
+    await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: statement.matchRevision } });
+    return id;
   }
-  while (Date.now() < deadline) {
-    for (const row of (await mailbox("/messages"))["hydra:member"]) {
-      if (seen.has(row.id)) continue;
-      seen.add(row.id);
-      const message = await mailbox("/messages/" + encodeURIComponent(row.id));
-      if (!message.to.some(item => item.address === publisher)) continue;
-      for (const candidate of (message.text ?? "").match(/https:\/\/[^\s<>]+/g) ?? []) {
-        const url = URL.parse(candidate);
-        if (!url) continue;
-        const link = URL.parse(url.searchParams.get("link") ?? candidate);
-        const next = link && URL.parse(link.searchParams.get("continueUrl") ?? "");
-        if (next?.origin === origin && next.searchParams.get("entry") === "setup" && link.searchParams.has("oobCode")) {
-          return link.searchParams.get("oobCode");
+  const first = await close({ start: "2027-04-01", end: "2027-04-30", opening: "100", closing: "160",
+    date: "2027-04-10", description: "Deposit", amount: "60", journal: deposit, reference: "first-deposit" });
+  const read = id => request("reconciliation-report?id=" + id, { actor: reviewer });
+  const april = await read(first);
+  assert.deepEqual([april.statementClose, april.ledgerClose, april.outstandingNet, april.unexplained], ["16000", "14000", "-2000", "0"]);
+  assert.equal(april.matched[0].journal_id, deposit);
+  assert.deepEqual(april.outstanding.map(line => [line.journal_id, line.cents]), [[check, "-2000"]]);
+  await request("reconciliation-report?id=" + first, { actor: preparer, status: 403 });
+  await request("reconciliation-export?id=" + first, { status: 401 });
+
+  const second = await close({ start: "2027-05-01", end: "2027-05-31", opening: "160", closing: "140",
+    date: "2027-05-04", description: "Check cleared", amount: "-20", journal: check, reference: "later-check" });
+  const may = await read(second);
+  assert.equal(may.matched[0].journal_id, check);
+  assert.deepEqual([may.statementClose, may.ledgerClose, may.outstandingNet, may.unexplained], ["14000", "14000", "0", "0"]);
+  assert.deepEqual(may.outstanding, []);
+  assert.deepEqual(await read(first), april, "Later matching cannot change the earlier close report");
+  return { first, second, check };
+}
+
+async function certify() {
+  const configured = new URL(process.env.NEANDER_CERTIFICATION_ORIGIN ?? "");
+  const origin = configured.origin;
+  const local = configured.protocol === "http:" && ["localhost", "127.0.0.1"].includes(configured.hostname);
+  assert.ok(configured.protocol === "https:" || local, "Use a staging or loopback origin");
+  const publisher = local ? process.env.LEDGERWELL_TEST_EMAIL ?? "publisher@ledgerwell.example"
+    : process.env.NEANDER_CERTIFICATION_INBOX;
+  assert.ok(publisher, "Use the inbox of the account publishing this disposable Ledgerwell instance");
+  const suffix = randomUUID();
+  const accounts = ["controller", "preparer", "reviewer"].map(role => ({
+    role,
+    email: `${role}-${suffix}@ledgerwell.example`,
+    password: randomUUID() + "aD9#",
+    cookie: undefined,
+  }));
+  const [controller, preparer, reviewer] = accounts;
+  controller.email = publisher;
+  const credentials = ({ email, password }) => ({ email, password });
+
+  async function request(action, { actor, data, status = 200 } = {}) {
+    const response = await fetch(new URL(`/api/ledger/${action}`, origin), {
+      method: data ? "POST" : "GET",
+      headers: { ...(data ? { origin, "content-type": "application/json" } : {}), ...(actor?.cookie ? { cookie: actor.cookie } : {}) },
+      ...(data ? { body: JSON.stringify(data) } : {}),
+      redirect: "error",
+      signal: AbortSignal.timeout(15000),
+    });
+    assert.equal(response.status, status, `${data ? "POST" : "GET"} /api/ledger/${action}`);
+    const body = await response.json();
+    if (["sign-in", "setup"].includes(action) && actor && response.ok) {
+      actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
+      assert.ok(actor.cookie, "Expected an authenticated session");
+    }
+    return body;
+  }
+
+  async function controllerLink() {
+    if (local) {
+      const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+      const project = process.env.NEANDER_AUTH_PROJECT_ID;
+      const tenant = process.env.NEANDER_AUTH_TENANT_ID;
+      assert.ok(emulator && /^127\.0\.0\.1:\d+$/.test(emulator) && project && tenant);
+      const response = await fetch(
+        `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
+        { signal: AbortSignal.timeout(5000) },
+      );
+      assert.equal(response.status, 200);
+      const messages = (await response.json()).oobCodes;
+      return messages.findLast(message => message.email === publisher && message.requestType === "EMAIL_SIGNIN")?.oobCode;
+    }
+    const token = process.env.NEANDER_CERTIFICATION_MAIL_TOKEN;
+    assert.ok(token, "Require the verified staging publisher's dedicated mailbox token");
+    const seen = new Set();
+    const deadline = Date.now() + 180_000;
+    async function mailbox(path) {
+      const response = await fetch(new URL(path, "https://api.mail.tm"), {
+        headers: { authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(10000),
+      });
+      assert.equal(response.status, 200, "Read the dedicated staging mailbox");
+      return response.json();
+    }
+    while (Date.now() < deadline) {
+      for (const row of (await mailbox("/messages"))["hydra:member"]) {
+        if (seen.has(row.id)) continue;
+        seen.add(row.id);
+        const message = await mailbox("/messages/" + encodeURIComponent(row.id));
+        if (!message.to.some(item => item.address === publisher)) continue;
+        for (const candidate of (message.text ?? "").match(/https:\/\/[^\s<>]+/g) ?? []) {
+          const url = URL.parse(candidate);
+          if (!url) continue;
+          const link = URL.parse(url.searchParams.get("link") ?? candidate);
+          const next = link && URL.parse(link.searchParams.get("continueUrl") ?? "");
+          if (next?.origin === origin && next.searchParams.get("entry") === "setup" && link.searchParams.has("oobCode")) {
+            return link.searchParams.get("oobCode");
+          }
         }
       }
+      await pause(3000);
     }
-    await pause(3000);
   }
+
+  assert.equal((await fetch(origin + "/api/ready", { signal: AbortSignal.timeout(15000) })).status, 200, "GET /api/ready");
+  await request("journals", { status: 401 });
+  await request("setup", { data: { email: preparer.email, name: "Other company", code: "invalid" }, status: 403 });
+  await request("send-setup-link", { data: { email: controller.email } });
+  const code = await controllerLink();
+  assert.ok(code, "The first publisher received the normal verification link");
+  await request("setup", { actor: controller, data: { email: controller.email, code, name: "Northline Systems" }, status: 201 });
+  await request("setup", { data: { email: controller.email, code, name: "Another workspace" }, status: 409 });
+  for (const actor of [preparer, reviewer]) {
+    await request("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
+    await request("sign-in", { actor, data: credentials(actor) });
+    assert.equal((await request("workspace", { actor })).role, actor.role);
+  }
+
+  const date = "2026-09-15";
+  const journal = {
+    id: randomUUID(), date, memo: `Opening cash ${suffix}`,
+    lines: [{ account: "1000", amount: "2175.53" }, { account: "3000", amount: "-2175.53" }],
+  };
+  await request("draft", { actor: preparer, data: { ...journal, lines: [{ account: "1000", amount: "1" }, { account: "3000", amount: "-2" }] }, status: 400 });
+  await request("draft", { actor: preparer, data: journal, status: 201 });
+  await request("draft", { actor: preparer, data: journal, status: 201 });
+
+  const attachmentId = randomUUID();
+  const attachmentPath = `/api/evidence/${journal.id}/${attachmentId}`;
+  const content = "Fictional opening balance support for Ledgerwell staging.";
+  const upload = await fetch(origin + attachmentPath, {
+    method: "POST", headers: { origin, cookie: preparer.cookie, "x-filename": "opening-support.txt", "content-type": "application/octet-stream" },
+    body: content, signal: AbortSignal.timeout(15000),
+  });
+  assert.equal(upload.status, 201, `POST ${attachmentPath}`);
+  const anonymous = await fetch(origin + attachmentPath, { signal: AbortSignal.timeout(15000) });
+  assert.equal(anonymous.status, 401, `GET ${attachmentPath} without identity`);
+  const file = await fetch(origin + attachmentPath, { headers: { cookie: reviewer.cookie }, signal: AbortSignal.timeout(15000) });
+  assert.equal(file.status, 200, `GET ${attachmentPath}`);
+  assert.equal(await file.text(), content);
+
+  await request("post", { actor: preparer, data: { id: journal.id }, status: 403 });
+  await request("post", { actor: reviewer, data: { id: journal.id } });
+  await request("post", { actor: reviewer, data: { id: journal.id } });
+  await request("sign-out", { actor: reviewer, data: {} });
+  reviewer.cookie = undefined;
+  await request("sign-in", { actor: reviewer, data: credentials(reviewer) });
+  const entries = await request("journals", { actor: reviewer });
+  assert.equal(entries.filter(entry => entry.id === journal.id && entry.posted_at).length, 1);
+  const balances = await request(`trial-balance?date=${date}`, { actor: reviewer });
+  assert.equal(balances.find(account => account.code === "1000").cents, "217553");
+  assert.equal(balances.find(account => account.code === "3000").cents, "-217553");
+
+  await request("lock", { actor: controller, data: { date: "2026-09-30" } });
+  await request("draft", { actor: preparer, data: { ...journal, id: randomUUID() }, status: 409 });
+  const reversal = { id: randomUUID(), source: journal.id, date: "2026-10-01" };
+  await request("reverse", { actor: preparer, data: reversal, status: 201 });
+  await request("post", { actor: reviewer, data: { id: reversal.id } });
+  const subsequent = await request("trial-balance?date=2026-10-01", { actor: reviewer });
+  assert.equal(subsequent.find(account => account.code === "1000").cents, "0");
+  assert.equal((await request(`trial-balance?date=${date}`, { actor: reviewer })).find(account => account.code === "1000").cents, "217553");
+
+  const browserPath = "/clone-browser.mjs";
+  const runBrowser = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE
+    ? (await import(browserPath)).checkHostedPayout : undefined;
+  const payout = await checkPayoutAndReceivables(request, { controller, preparer, reviewer },
+    runBrowser && (fixture => runBrowser({ origin, cookie: preparer.cookie, fixture })));
+
+  const close = await checkSavedReconciliation(request, { controller, preparer, reviewer });
+
+  await writeFile(process.argv[2], JSON.stringify({
+    auth: { status: "passed", reference: "Separate managed controller, preparer and reviewer sign-ins and access checks" },
+    storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
+    database: { status: "passed", reference: "Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20" },
+  }));
 }
 
-assert.equal((await fetch(origin + "/api/ready", { signal: AbortSignal.timeout(15000) })).status, 200, "GET /api/ready");
-await request("journals", { status: 401 });
-await request("setup", { data: { email: preparer.email, name: "Other company", code: "invalid" }, status: 403 });
-await request("send-setup-link", { data: { email: controller.email } });
-const code = await controllerLink();
-assert.ok(code, "The first publisher received the normal verification link");
-await request("setup", { actor: controller, data: { email: controller.email, code, name: "Northline Systems" }, status: 201 });
-await request("setup", { data: { email: controller.email, code, name: "Another workspace" }, status: 409 });
-for (const actor of [preparer, reviewer]) {
-  await request("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
-  await request("sign-in", { actor, data: credentials(actor) });
-  assert.equal((await request("workspace", { actor })).role, actor.role);
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await certify();
 }
-
-const date = "2026-09-15";
-const journal = {
-  id: randomUUID(), date, memo: `Opening cash ${suffix}`,
-  lines: [{ account: "1000", amount: "2175.53" }, { account: "3000", amount: "-2175.53" }],
-};
-await request("draft", { actor: preparer, data: { ...journal, lines: [{ account: "1000", amount: "1" }, { account: "3000", amount: "-2" }] }, status: 400 });
-await request("draft", { actor: preparer, data: journal, status: 201 });
-await request("draft", { actor: preparer, data: journal, status: 201 });
-
-const attachmentId = randomUUID();
-const attachmentPath = `/api/evidence/${journal.id}/${attachmentId}`;
-const content = "Fictional opening balance support for Ledgerwell staging.";
-const upload = await fetch(origin + attachmentPath, {
-  method: "POST", headers: { origin, cookie: preparer.cookie, "x-filename": "opening-support.txt", "content-type": "application/octet-stream" },
-  body: content, signal: AbortSignal.timeout(15000),
-});
-assert.equal(upload.status, 201, `POST ${attachmentPath}`);
-const anonymous = await fetch(origin + attachmentPath, { signal: AbortSignal.timeout(15000) });
-assert.equal(anonymous.status, 401, `GET ${attachmentPath} without identity`);
-const file = await fetch(origin + attachmentPath, { headers: { cookie: reviewer.cookie }, signal: AbortSignal.timeout(15000) });
-assert.equal(file.status, 200, `GET ${attachmentPath}`);
-assert.equal(await file.text(), content);
-
-await request("post", { actor: preparer, data: { id: journal.id }, status: 403 });
-await request("post", { actor: reviewer, data: { id: journal.id } });
-await request("post", { actor: reviewer, data: { id: journal.id } });
-await request("sign-out", { actor: reviewer, data: {} });
-reviewer.cookie = undefined;
-await request("sign-in", { actor: reviewer, data: credentials(reviewer) });
-const entries = await request("journals", { actor: reviewer });
-assert.equal(entries.filter(entry => entry.id === journal.id && entry.posted_at).length, 1);
-const balances = await request(`trial-balance?date=${date}`, { actor: reviewer });
-assert.equal(balances.find(account => account.code === "1000").cents, "217553");
-assert.equal(balances.find(account => account.code === "3000").cents, "-217553");
-
-await request("lock", { actor: controller, data: { date: "2026-09-30" } });
-await request("draft", { actor: preparer, data: { ...journal, id: randomUUID() }, status: 409 });
-const reversal = { id: randomUUID(), source: journal.id, date: "2026-10-01" };
-await request("reverse", { actor: preparer, data: reversal, status: 201 });
-await request("post", { actor: reviewer, data: { id: reversal.id } });
-const subsequent = await request("trial-balance?date=2026-10-01", { actor: reviewer });
-assert.equal(subsequent.find(account => account.code === "1000").cents, "0");
-assert.equal((await request(`trial-balance?date=${date}`, { actor: reviewer })).find(account => account.code === "1000").cents, "217553");
-
-await writeFile(process.argv[2], JSON.stringify({
-  auth: { status: "passed", reference: "Separate managed controller, preparer and reviewer sign-ins and access checks" },
-  storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-  database: { status: "passed", reference: "Posted journal " + journal.id + " persisted across sign-ins and tied to trial balance and reversal" },
-}));

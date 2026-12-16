@@ -6,6 +6,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Field, WorkspaceForm } from "./forms";
 
 export type Department = { code: string; name: string };
+
+export function departmentLabel(code: string | null, departments: Department[]) {
+  if (code === null) return "Unassigned";
+  const department = departments.find(item => item.code === code);
+  return department ? `${department.name} (${code})` : code;
+}
+
 export function DepartmentField({ id, departments, required = false }: { id: string; departments: Department[]; required?: boolean }) {
   return <div className="grid gap-2">
     <Label htmlFor={id}>Department</Label>

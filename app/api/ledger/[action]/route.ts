@@ -1,5 +1,7 @@
 import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, signInWithLink, signOut } from "@/server/auth";
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
+import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
+import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
@@ -73,6 +75,11 @@ export function GET(request: Request, context: Context) {
     if (action === "attachments") return response(await listAttachments(member,new URL(request.url).searchParams.get("journal")));
     if (action === "journal-batches") return response(await listBatches(member));
     if (action === "statements") return response(await listStatements(member));
+    if (action === "reconciliation-report" || action === "reconciliation-export") {
+      const report = await reconciliationReport(member, new URL(request.url).searchParams.get("id"));
+      return action === "reconciliation-export" ? reconciliationCsv(report) : response(report);
+    }
+    if (action === "payout-sources") return response(await payoutSources(member, new URL(request.url).searchParams));
     if (action === "statement" || action === "bank-candidates") {
       const query = new URL(request.url).searchParams;
       return response(action === "statement" ?
@@ -139,7 +146,7 @@ export function POST(request: Request, context: Context) {
     if (action === "batch-post") return response(await postBatch(member, body.id));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
-    if (action === "bank-reconcile") return response(await reconcile(member, body.id));
+    if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member-access") return response(await setMemberAccess(member,body));

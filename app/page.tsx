@@ -6,7 +6,7 @@ import { Entry } from "./entry";
 import { Aging, OpenItemEntry } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
-import { AddDepartment, DepartmentField, type Department } from "./departments";
+import { AddDepartment, DepartmentField, departmentLabel, type Department } from "./departments";
 import { Attachments } from "./attachments";
 import { TaxHandoff } from "./tax-handoff";
 import { AccountForm } from "./account-form";
@@ -18,10 +18,10 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import type { Line } from "@/server/ledger";
 import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "@/src/neander-design-pack/attio/2.0.0/AttioFramework";
 
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
-type Line = { account: string; cents: string };
 type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; batch_id: string | null; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; department: string | null };
@@ -254,9 +254,10 @@ export default function Page() {
         primaryAction: !entry.posted_at && !entry.batch_id && member.role !== "preparer" && member.uid !== entry.created_by ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
         sections: [{ id: "lines", title: "Journal lines", content: <Table>
-          <TableHeader><TableRow><TableHead>Account</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
+          <TableHeader><TableRow><TableHead>Account</TableHead><TableHead>Department</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
           <TableBody>{entry.lines.map((line, index) => <TableRow key={index}>
             <TableCell>{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>
+            <TableCell className="whitespace-normal wrap-anywhere">{departmentLabel(line.department, departments)}</TableCell>
             <TableCell className="text-right tabular-nums">{amount(line.cents)}</TableCell>
           </TableRow>)}</TableBody>
         </Table> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
@@ -295,7 +296,7 @@ export default function Page() {
         recordPage: {
           tabs: [{ id: "overview", label: "Transactions", icon: "note" }],
           sections: [{ id: "reconcile", title: "Statement reconciliation", content: <StatementPanel key={statement.id}
-            statement={statement} canReview={member.role !== "preparer" && member.uid !== statement.imported_by}
+            statement={statement} canReadReport={member.role !== "preparer"} canReview={member.role !== "preparer" && member.uid !== statement.imported_by}
             load={load} money={amount} refresh={refresh} /> }],
         },
       })),
@@ -314,7 +315,8 @@ export default function Page() {
         recordPage: {
           tabs: [{ id: "overview", label: "Batch journals", icon: "note" }],
           sections: [{ id: "journals", title: "Journals in this batch", content: <BatchDetail key={batch.id}
-            batch={batch} canPost={member.role !== "preparer" && member.uid !== batch.created_by} load={load} money={amount} refresh={refresh} /> }],
+            batch={batch} departments={departments} canPost={member.role !== "preparer" && member.uid !== batch.created_by}
+            load={load} money={amount} refresh={refresh} /> }],
         },
       })),
       emptyState: { title: "No journal batches", description: "Import a balanced CSV from your accounting source." },
