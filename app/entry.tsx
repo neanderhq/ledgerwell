@@ -1,21 +1,41 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { BookOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, WorkspaceForm } from "./forms";
 
 type Mode = "password" | "link" | "setup";
 
-export function Entry({ ready, load, onSignedIn }: {
-  ready: boolean | null;
-  load: (action: string, data: Record<string, unknown>) => Promise<unknown>;
+export function Entry({ load, onSignedIn }: {
+  load: <T>(action: string, data?: Record<string, unknown>) => Promise<T>;
   onSignedIn: () => Promise<void>;
 }) {
   const [mode, setMode] = useState<Mode>("password");
   const [link, setLink] = useState<{ code: string; setup: boolean }>();
   const heading = useRef<HTMLHeadingElement>(null);
+  const setupButton = useRef<HTMLButtonElement>(null);
+  const focusAfterRetry = useRef(false);
   const moveFocus = useRef(false);
+  const [setupStatus, setSetupStatus] = useState<"checking" | "retrying" | "required" | "initialized" | "unavailable">("checking");
+  const checkSetup = useCallback(async () => {
+    try {
+      const { setupRequired } = await load<{ setupRequired: boolean }>("setup-status");
+      setSetupStatus(setupRequired ? "required" : "initialized");
+    } catch {
+      focusAfterRetry.current = false;
+      setSetupStatus("unavailable");
+    }
+  }, [load]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => { void checkSetup(); }, 0);
+    return () => window.clearTimeout(timer);
+  }, [checkSetup]);
+  useEffect(() => {
+    if (!focusAfterRetry.current || (setupStatus !== "required" && setupStatus !== "initialized")) return;
+    focusAfterRetry.current = false;
+    (setupButton.current ?? heading.current)?.focus();
+  }, [setupStatus]);
   useEffect(() => {
     const url = new URL(window.location.href);
     const code = url.searchParams.get("oobCode");
@@ -74,9 +94,20 @@ export function Entry({ ready, load, onSignedIn }: {
           onClick={() => switchMode("password")}>Back to sign in</Button>}
         {!link && mode === "password" && <Button className="min-h-11" variant="outline"
           onClick={() => switchMode("link")}>Use an email link</Button>}
-        {!link && ready && mode !== "setup" && <Button className="min-h-11" variant="outline"
+        {!link && setupStatus === "required" && mode !== "setup" && <Button ref={setupButton} className="min-h-11" variant="outline"
           onClick={() => switchMode("setup")}>Set up workspace</Button>}
       </div>
+      {!link && (setupStatus === "unavailable" || setupStatus === "retrying") && <div className="mt-4">
+        <p role="status" className="mb-2 text-sm text-muted-foreground">
+          {setupStatus === "retrying" ? "Checking workspace setup…" : "Workspace setup status is temporarily unavailable."}
+        </p>
+        <Button className="min-h-11" variant="outline" aria-disabled={setupStatus === "retrying"} onClick={() => {
+          if (setupStatus === "retrying") return;
+          focusAfterRetry.current = true;
+          setSetupStatus("retrying");
+          void checkSetup();
+        }}>Retry setup status</Button>
+      </div>}
     </section>
   </main>;
 }
