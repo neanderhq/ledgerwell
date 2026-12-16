@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Storage } from "@google-cloud/storage";
 import { db, transaction } from "./db";
 import { Problem, uuid } from "./http";
@@ -51,7 +51,7 @@ function fileName(request: Request) {
 
 async function authorizedJournal(member: Member, journal: string) {
   const result = await db().query(
-    "select created_by,posted_at from journals where workspace_id=$1 and id=$2",
+    "select created_by,posted_at,rejected_at from journals where workspace_id=$1 and id=$2",
     [member.workspace_id,journal]);
   if (!result.rowCount) throw new Problem(404, "Journal unavailable.");
   return result.rows[0];
@@ -74,78 +74,99 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
   const file = objectFile(member,journal,id);
   const buffer = await contents(request);
   const digest = createHash("sha256").update(buffer).digest("hex");
-  const alreadyStored = await transaction(async client => {
+  const key = [member.workspace_id,journal,id];
+  const claimToken = randomUUID();
+  const claimKey = [...key, claimToken];
+  const claim = await transaction(async client => {
     await requireOpen(client,member);
-    const { rows } = await client.query(
-      "select name,size,sha256,actor,stored_at from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3",
-      [member.workspace_id,journal,id]);
-    const existing = rows[0];
+    const { rows: [entry] } = await client.query(
+      "select created_by,posted_at,rejected_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal]);
+    const { rows: [existing] } = await client.query(
+      "select name,size,sha256,actor,stored_at from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3", key);
+    const closed = entry?.rejected_at || entry?.posted_at;
+    if (entry?.rejected_at && (!existing || existing.stored_at)) {
+      throw new Problem(409, "This journal has been rejected.");
+    }
     if (existing) {
       if (existing.actor !== member.uid || existing.sha256 !== digest || existing.name !== name || existing.size !== buffer.length) {
         throw new Problem(409, "That attachment reference is already in use.");
       }
-      return Boolean(existing.stored_at);
+      if (existing.stored_at) return "stored";
+    } else {
+      if (closed || (entry?.created_by !== member.uid && member.role !== "controller")) {
+        throw new Problem(403, "Only the draft creator or a controller can attach supporting files.");
+      }
+      const usage = await client.query(
+        `select count(*) filter(where journal_id=$2)::int as journal_files,
+          count(*)::int as workspace_files,coalesce(sum(size),0)::text as bytes
+         from journal_attachments where workspace_id=$1`, [member.workspace_id,journal]);
+      if (usage.rows[0].journal_files >= 20 || usage.rows[0].workspace_files >= 20000 ||
+          BigInt(usage.rows[0].bytes) + BigInt(buffer.length) > 20n * 1024n * 1024n * 1024n) {
+        throw new Problem(409, "This workspace has reached its attachment limit.");
+      }
+      await client.query(
+        "insert into journal_attachments (workspace_id,journal_id,id,name,size,sha256,actor) values ($1,$2,$3,$4,$5,$6,$7)",
+        [...key,name,buffer.length,digest,member.uid]);
     }
-    const { rows: entries } = await client.query(
-      "select created_by,posted_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal]);
-    if (entries[0]?.posted_at || (entries[0]?.created_by !== member.uid && member.role !== "controller")) {
-      throw new Problem(403, "Only the draft creator or a controller can attach supporting files.");
-    }
-    const usage = await client.query(
-      `select count(*) filter(where journal_id=$2)::int as journal_files,
-        count(*)::int as workspace_files,coalesce(sum(size),0)::text as bytes
-       from journal_attachments where workspace_id=$1`, [member.workspace_id,journal]);
-    if (usage.rows[0].journal_files >= 20 || usage.rows[0].workspace_files >= 20000 ||
-        BigInt(usage.rows[0].bytes) + BigInt(buffer.length) > 20n * 1024n * 1024n * 1024n) {
-      throw new Problem(409, "This workspace has reached its attachment limit.");
-    }
-    await client.query(
-      "insert into journal_attachments (workspace_id,journal_id,id,name,size,sha256,actor) values ($1,$2,$3,$4,$5,$6,$7)",
-      [member.workspace_id,journal,id,name,buffer.length,digest,member.uid]);
-    return false;
-  });
-  if (!alreadyStored) {
-    const finalized = await transaction(async client => {
-      // The committed reservation survives a failed upload. Lock it before writing
-      // so a retry cannot write while another request is cleaning up the object.
-      const reservation = await client.query(
-        "select stored_at from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3 for update",
-        [member.workspace_id,journal,id]);
-      if (!reservation.rowCount) return false;
-      if (reservation.rows[0].stored_at) return true;
 
+    // Expiry allows recovery after a worker stops. The token fences database writes from an earlier claimant.
+    const claimed = await client.query(
+      `update journal_attachments set claim_token=$4,claim_expires_at=now()+interval '1 minute'
+       where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null
+         and (claim_expires_at is null or claim_expires_at<=now())`, claimKey);
+    if (!claimed.rowCount) throw new Problem(409, "This file is being processed. Retry with the same file.");
+    return closed ? "cleanup" : "upload";
+  });
+  const attachment = { id,name,size:buffer.length };
+  if (claim === "stored") return attachment;
+
+  try {
+    if (claim === "upload") {
       try {
         await file.save(buffer, { resumable: false, preconditionOpts: { ifGenerationMatch: 0 },
           metadata: { contentType: "application/octet-stream", cacheControl: "private, no-store", metadata: { sha256: digest } } });
       } catch {
-        // If the initial create committed, verify those bytes before finalizing it.
         const existing = await file.getMetadata().then(([metadata]) => metadata, () => null);
         if (!existing || existing.metadata?.sha256 !== digest || Number(existing.size) !== buffer.length) {
           throw new Problem(503, "The file has not been confirmed. Retry with the same file.");
         }
       }
+    }
 
+    const outcome = await transaction(async client => {
       await requireOpen(client,member);
-      const updated = await client.query(
-        `update journal_attachments a set stored_at=now() from journals j
-         where a.workspace_id=$1 and a.journal_id=$2 and a.id=$3 and a.stored_at is null
-           and j.workspace_id=a.workspace_id and j.id=a.journal_id and j.posted_at is null`,
-        [member.workspace_id,journal,id]);
-      if (updated.rowCount) {
-        await audit(client,member,"journal.attachment_added",id);
-        return true;
-      }
+      const { rows: [current] } = await client.query(
+        `select a.stored_at,a.claim_token,j.posted_at,j.rejected_at from journal_attachments a
+         join journals j on j.workspace_id=a.workspace_id and j.id=a.journal_id
+         where a.workspace_id=$1 and a.journal_id=$2 and a.id=$3 for update of a`, key);
+      if (current?.stored_at) return "stored";
+      // A newer claimant may have already removed the reservation while this upload was in flight.
+      const state = current ?? (await client.query(
+        "select posted_at,rejected_at from journals where workspace_id=$1 and id=$2", [member.workspace_id,journal])).rows[0];
+      if (state?.rejected_at) return "rejected";
+      if (state?.posted_at) return "posted";
+      if (current?.claim_token !== claimToken) return "lost";
 
-      // Keep the reservation available for retry until object cleanup succeeds.
-      await file.delete({ ignoreNotFound: true });
       await client.query(
-        "delete from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
-        [member.workspace_id,journal,id]);
-      return false;
+        `update journal_attachments set stored_at=now(),claim_token=null,claim_expires_at=null
+         where workspace_id=$1 and journal_id=$2 and id=$3 and claim_token=$4`, claimKey);
+      await audit(client,member,"journal.attachment_added",id);
+      return "stored";
     });
-    if (!finalized) throw new Problem(409, "The journal has already been posted.");
+    if (outcome === "stored") return attachment;
+    if (outcome === "lost") throw new Problem(409, "This file is being processed. Retry with the same file.");
+
+    // Posting and rejection are terminal. An unpublished object can be cleaned up outside the workspace lock.
+    await file.delete({ ignoreNotFound: true });
+    await db().query(
+      "delete from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null and claim_token=$4",
+      claimKey);
+    throw new Problem(409, outcome === "rejected" ? "This journal has been rejected." : "The journal has already been posted.");
+  } finally {
+    await db().query(
+      `update journal_attachments set claim_token=null,claim_expires_at=null
+       where workspace_id=$1 and journal_id=$2 and id=$3 and claim_token=$4`, claimKey);
   }
-  return { id,name,size:buffer.length };
 }
 
 export async function getAttachment(member: Member, journalInput: unknown, idInput: unknown) {
