@@ -31,7 +31,7 @@ function AccountField({ id, choices }: { id: string; choices: Account[] }) {
     <Label htmlFor={id}>Account</Label>
     <Select name={id} required>
       <SelectTrigger id={id} className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
-      <SelectContent>{choices.map(account => <SelectItem key={account.code} value={account.code}>{account.code} · {account.name}</SelectItem>)}</SelectContent>
+      <SelectContent>{choices.map(account => <SelectItem key={account.code} value={account.code} className="min-h-11">{account.code} · {account.name}</SelectItem>)}</SelectContent>
     </Select>
   </div>;
 }
@@ -139,7 +139,7 @@ function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
         <Label htmlFor="batch-ach-party">{customer ? "Customer" : "Supplier"}</Label>
         <Select value={party} onValueChange={value => { setParty(value); setAllocations({}); setReference(""); }}>
           <SelectTrigger id="batch-ach-party" className="min-h-11 w-full"><SelectValue placeholder="Select a counterparty" /></SelectTrigger>
-          <SelectContent>{[...parties].sort().map(name => <SelectItem key={name} value={name}>{name}</SelectItem>)}</SelectContent>
+          <SelectContent>{[...parties].sort().map(name => <SelectItem key={name} value={name} className="min-h-11">{name}</SelectItem>)}</SelectContent>
         </Select>
       </div>
       <div className="grid gap-4 sm:grid-cols-2">

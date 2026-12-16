@@ -575,10 +575,14 @@ try {
   await page.getByRole("button", { name: "Show aging", exact: true }).click();
   await page.getByText("Record batch ACH", { exact: true }).click();
   await page.getByRole("combobox", { name: "Customer", exact: true }).click();
-  await page.getByRole("option", { name: achCustomer, exact: true }).click();
+  const customerOption = page.getByRole("option", { name: achCustomer, exact: true });
+  assert((await customerOption.boundingBox()).height >= 44, "The customer option is tappable");
+  await customerOption.click();
   await page.getByLabel("ACH date", { exact: true }).fill(achDate);
   await page.getByRole("combobox", { name: "Account", exact: true }).click();
-  await page.getByRole("option", { name: /Fictional ACH bank/ }).click();
+  const bankOption = page.getByRole("option", { name: /Fictional ACH bank/ });
+  assert((await bankOption.boundingBox()).height >= 44, "The bank option is tappable");
+  await bankOption.click();
   await page.getByLabel(/ACH-100/).fill(firstAch.amount);
   await expect(page.getByRole("button", { name: "Save ACH draft", exact: true })).toBeDisabled();
   await expect(page.getByText("Enter amounts for 2–20 invoices.")).toBeVisible();
