@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
+import { BankRules } from "./bank-rules";
 import { Aging, JournalLink, OpenItemEntry } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
@@ -449,6 +450,8 @@ export default function Page() {
           <p className="text-sm text-muted-foreground">{member.locked_through ? `Books are locked through ${member.locked_through}.` : "No periods are locked."} Closing prevents additional postings dated on or before the selected date.</p>
           <Field id="lock-date" label="Lock through" type="date" />
         </WorkspaceForm> },
+        { id: "bank-rules", label: "Bank Rules", title: "Bank Rules", icon: "company" as const,
+          content: <BankRules accounts={accounts.filter(account => account.bank_account)} load={load} /> },
         { id: "team", label: "Team", title: "Team", icon: "people" as const, content: <Team members={team} departments={departments} refresh={refresh} /> },
       ] : []),
       accountPage,

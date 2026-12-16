@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { ReconciliationReport } from "@/server/reconciliation-report";
+import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
 import { Field, WorkspaceForm } from "./forms";
 
@@ -92,6 +93,12 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       <div><dt className="text-sm text-muted-foreground">Closing balance</dt><dd>{money(statement.closing_cents)}</dd></div>
       <div><dt className="text-sm text-muted-foreground">Unmatched</dt><dd>{statement.unmatched}</dd></div>
     </dl>
+    {lines && !statement.reconciled_at && <>
+      <p className="text-sm">Unmatched transaction total {money(String(lines.filter(line => !line.journal_id)
+        .reduce((sum, line) => sum + BigInt(line.amount_cents), 0n)))}</p>
+      <BankRuleReview statement={statement.id} matchRevision={details.matchRevision} load={load} money={money}
+        refresh={async () => { await Promise.all([read(), refresh()]); }} />
+    </>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!lines && !error && <p role="status" className="text-sm">Loading statement transactions…</p>}
     <ul className="grid divide-y">

@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -526,6 +526,11 @@ try {
     await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
     console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
   }
+  const bankRules = await bankRuleFixtures(call, { controller, preparer, reviewer });
+  await bankRuleJourney(page, (name, result) => assert.equal(result, true, name), bankRules, controller.cookie, preparer.cookie);
+  console.log("Saved Bank Rule reused across two CSV statement periods with visible discrepancies, ambiguity and separate approval.");
+  await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
+    save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
 } finally {
   await manualBrowser.close();
 }

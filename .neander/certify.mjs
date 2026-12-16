@@ -181,47 +181,92 @@ export async function manualStatementFixtures(request, { controller, preparer, r
   return fixtures;
 }
 
-async function checkHostedAch(request, { controller, preparer, reviewer }) {
-  const account = "1044", date = "2027-07-13";
+const account = "1051";
+const accountName = "Fictional recurring deposits";
+const memo = "Fictional monthly deposit";
+
+export async function bankRuleFixtures(request, { controller, preparer, reviewer }) {
+  await request("account", { actor: controller, status: 201,
+    data: { code: account, name: accountName, kind: "asset", bankAccount: true } });
+  async function posted(date, description, amount) {
+    const id = randomUUID();
+    await request("draft", { actor: preparer, status: 201, data: { id, date, memo: description,
+      lines: [{ account, amount }, { account: "4000", amount: "-" + amount }] } });
+    await request("post", { actor: reviewer, data: { id } });
+    return id;
+  }
+  const first = await posted("2027-09-08", memo, "40.00");
+  const second = await posted("2027-10-08", memo, "50.00");
+  await posted("2027-10-14", memo, "15.00");
+  await posted("2027-10-15", memo, "15.00");
+  const periods = [
+    { start: "2027-09-01", end: "2027-09-30", opening: "0", closing: "50", journal: first, reference: "repeat-sep",
+      rows: "repeat-sep,2027-09-09,Recurring deposit,40\nexception,2027-09-15,Extra deposit,10", difference: "$10.00" },
+    { start: "2027-10-01", end: "2027-10-31", opening: "50", closing: "115", journal: second, reference: "repeat-oct",
+      rows: "repeat-oct,2027-10-09,RECURRING   DEPOSIT,50\nambiguous,2027-10-15,Recurring deposit,15", difference: "$15.00" },
+  ];
+  const importPeriod = async period => {
+    const id = randomUUID();
+    await request("bank-import", { actor: preparer, status: 201, data: { id, account, start: period.start, end: period.end,
+      opening: period.opening, closing: period.closing, csv: "reference,date,description,amount\n" + period.rows } });
+    return id;
+  };
+  const detail = id => request("statement?id=" + id, { actor: reviewer });
+  async function closeFirst(id) {
+    const revision = (await detail(id)).matchRevision;
+    await request("bank-reconcile", { actor: preparer, status: 403, data: { id, matchRevision: revision } });
+    await request("bank-reconcile", { actor: reviewer, status: 409, data: { id, matchRevision: revision } });
+    const extra = await posted("2027-09-15", "Fictional extra deposit", "10.00");
+    await request("bank-match", { actor: preparer, data: { id, reference: "exception", journal: extra, line: 1, matchRevision: revision } });
+    await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: (await detail(id)).matchRevision } });
+    assert.equal((await request("reconciliation-report?id=" + id, { actor: reviewer })).unexplained, "0");
+  }
+  return { accountName, memo, periods, importPeriod, detail, closeFirst };
+}
+
+export async function checkHostedAch(request, { controller, preparer, reviewer }, saveInBrowser) {
+  const account = "1049", date = "2027-08-12", through = "2027-08-31";
+  const name = "Fictional ACH settlements", customer = "Fictional ACH tester customer";
   const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
   const post = id => request("post", { actor: reviewer, data: { id } });
   const invoices = [];
   await request("account", { actor: controller, status: 201,
-    data: { code: account, name: "Fictional ACH bank", kind: "asset", bankAccount: true } });
-  for (const [reference, amount] of [["ACH-100", "100.00"], ["ACH-150", "150.00"]]) {
+    data: { code: account, name, kind: "asset", bankAccount: true } });
+  for (const [reference, amount] of [["Hosted-ACH-100", "100.00"], ["Hosted-ACH-150", "150.00"]]) {
     const item = randomUUID();
-    await create("open-item", { id: item, kind: "receivable", counterparty: "Fictional ACH customer",
-      reference, account: "4000", date: "2027-07-01", due: "2027-07-31", amount });
+    await create("open-item", { id: item, kind: "receivable", counterparty: customer,
+      reference, account: "4000", date, due: through, amount });
     await post(item);
-    invoices.push({ item, amount });
+    invoices.push({ item, amount, reference });
   }
-  const id = randomUUID();
-  const batch = { id, account, date, allocations: invoices };
-  await create("batch-ach", { ...batch, allocations: [{ ...invoices[0], amount: "101.00" }, invoices[1]] }, 409);
-  await create("batch-ach", batch);
-  await create("batch-ach", { ...batch, allocations: [...invoices].reverse() });
+  const allocations = invoices.map(({ item, amount }) => ({ item, amount }));
+  const newBatch = { id: randomUUID(), account, date, allocations };
+  await create("batch-ach", { ...newBatch, allocations: [{ ...allocations[0], amount: "101.00" }, allocations[1]] }, 409);
+  const id = saveInBrowser ? await saveInBrowser({ date, through, name, customer, invoices }) : newBatch.id;
+  const batch = { ...newBatch, id };
+  if (!saveInBrowser) await create("batch-ach", batch);
+  await create("batch-ach", { ...batch, allocations: [...allocations].reverse() });
   await create("batch-ach", { ...batch, id: randomUUID() }, 409);
   await request("post", { actor: preparer, status: 403, data: { id } });
   await post(id);
-  const july = await request("open-items?date=2027-07-31", { actor: reviewer });
+  const july = await request("open-items?date=" + through, { actor: reviewer });
   for (const { item } of invoices) assert.equal(july.find(row => row.id === item).outstanding_cents, "0");
-  const journals = await request("journals", { actor: reviewer });
-  const cash = journals.find(row => row.id === id);
+  const cash = await request("journal?id=" + id, { actor: reviewer });
   assert.deepEqual(cash.lines.filter(line => line.account === account).map(line => line.cents), ["25000"]);
   assert.deepEqual(cash.allocations.map(row => row.id).sort(), invoices.map(row => row.item).sort());
 
   const statement = randomUUID();
-  await create("bank-import", { id: statement, account, start: "2027-07-01", end: "2027-07-31",
-    opening: "0.00", closing: "250.00", csv: "reference,date,description,amount\nach,2027-07-13,Fictional ACH receipt,250.00" });
-  const candidates = await request(`bank-candidates?id=${statement}&reference=ach`, { actor: preparer });
+  await create("bank-import", { id: statement, account, start: "2027-08-01", end: through,
+    opening: "0.00", closing: "250.00", csv: "reference,date,description,amount\ncert-ach,2027-08-12,Fictional ACH receipt,250.00" });
+  const candidates = await request(`bank-candidates?id=${statement}&reference=cert-ach`, { actor: preparer });
   assert.equal(candidates.length, 1);
   assert.equal(candidates[0].id, id);
-  await create("bank-match", { id: statement, reference: "ach", journal: id, line: candidates[0].line_no }, 200);
+  await create("bank-match", { id: statement, reference: "cert-ach", journal: id, line: candidates[0].line_no }, 200);
   const matched = await request("statement?id=" + statement, { actor: reviewer });
   await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: matched.matchRevision } });
   const saved = await request("reconciliation-report?id=" + statement, { actor: reviewer });
   assert.equal(saved.unexplained, "0");
-  return id;
+  return { id, invoices };
 }
 
 async function certify() {
@@ -381,18 +426,22 @@ async function certify() {
   const runBrowser = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE
     ? (await import(browserPath)).checkHostedPayout : undefined;
   const actors = { controller, preparer, reviewer };
+  let ach;
+  const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
-    await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, fixture, statements });
+    const bankRules = await bankRuleFixtures(request, actors);
+    await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
+      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
-  const ach = await checkHostedAch(request, actors);
+  ach ??= await runAch();
 
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Separate managed controller, preparer and reviewer sign-ins and access checks" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach + " recorded one 250 cash entry with two invoice links" },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links" },
   }));
 }
 
