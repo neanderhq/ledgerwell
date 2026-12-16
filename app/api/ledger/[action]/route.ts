@@ -8,7 +8,7 @@ import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journ
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
 import { listAttachments } from "@/server/attachments";
 import { db } from "@/server/db";
-import { Problem } from "@/server/http";
+import { Problem, uuid } from "@/server/http";
 import { addAccount, addDepartment, draft, entries, lockPeriod, post, reject, reverse, trialBalance } from "@/server/ledger";
 
 type Context = { params: Promise<{ action: string }> };
@@ -50,6 +50,11 @@ export function GET(request: Request, context: Context) {
       return response(await financialStatements(member,params.get("from"),params.get("through"),member.department_code));
     }
     if (action === "journals") return response(await entries(member));
+    if (action === "journal") {
+      const [journal] = await entries(member, uuid(new URL(request.url).searchParams.get("id")));
+      if (!journal) throw new Problem(404, "This journal is unavailable.");
+      return response(journal);
+    }
     if (action === "departments") {
       const { rows } = await db().query("select code,name from departments where workspace_id=$1 order by code", [member.workspace_id]);
       return response(rows);

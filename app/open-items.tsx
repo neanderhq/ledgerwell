@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DepartmentField, type Department } from "./departments";
@@ -16,6 +16,15 @@ type Item = {
   due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean;
 };
 const today = () => new Date().toISOString().slice(0, 10);
+
+export function JournalLink({ id, children }: { id: string; children: ReactNode }) {
+  const href = "#journals/" + id;
+  return <a className="inline-flex min-h-11 w-fit max-w-full items-center wrap-anywhere underline" href={href} onClick={event => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || window.location.hash !== href) return;
+    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  }}>{children}</a>;
+}
 
 function AccountField({ id, choices }: { id: string; choices: Account[] }) {
   return <div className="grid gap-2">
@@ -83,6 +92,8 @@ function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
   const [party, setParty] = useState("");
   const [allocations, setAllocations] = useState<Record<string, string>>({});
   const [reference, setReference] = useState("");
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const retryId = useRef("");
   const parties = new Set<string>();
   const seen = new Set<string>();
@@ -100,10 +111,21 @@ function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
     return sum + BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
   }, 0n) : undefined;
   const customer = kind === "receivable";
-  return <details className="grid gap-4 rounded-md border p-4">
+  const validCount = entered.length >= 2 && entered.length <= 20;
+  async function refreshJournals() {
+    setRefreshing(true);
+    try {
+      await refresh();
+      setRefreshFailed(false);
+    } catch {
+      setRefreshFailed(true);
+    } finally {
+      setRefreshing(false);
+    }
+  }
+  return <details className="grid min-w-0 gap-4 rounded-md border p-4">
     <summary className="min-h-11 cursor-pointer py-2 font-medium">Record batch ACH</summary>
-    <WorkspaceForm label="Save ACH draft" onSuccess="ACH draft saved. A reviewer must post it." onSubmit={async data => {
-      if (entered.length < 2 || entered.length > 20) throw new Error("Allocate the payment to 2–20 items.");
+    <WorkspaceForm label="Save ACH draft" disabled={!validCount || total === undefined || refreshFailed || refreshing} onSubmit={async data => {
       retryId.current ||= crypto.randomUUID();
       const saved = await load<{ id: string }>("batch-ach", {
         id: retryId.current, date: data.get("batch-ach-date"), account: data.get("batch-ach-account"), allocations: entered,
@@ -111,7 +133,7 @@ function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
       retryId.current = "";
       setReference(saved.id);
       setAllocations({});
-      await refresh();
+      await refreshJournals();
     }}>
       <div className="grid gap-2">
         <Label htmlFor="batch-ach-party">{customer ? "Customer" : "Supplier"}</Label>
@@ -124,18 +146,24 @@ function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
         <Field id="batch-ach-date" label="ACH date" type="date" initial={date} />
         <AccountField id="batch-ach-account" choices={accounts.filter(row => row.kind === "asset" && row.bank_account)} />
       </div>
-      {choices.length > 0 && <fieldset className="grid gap-3">
+      {choices.length > 0 && <fieldset className="grid min-w-0 gap-3">
         <legend>Allocations in USD</legend>
-        {choices.map(item => <div key={item.id} className="grid gap-2">
-          <Label htmlFor={"allocation-" + item.id}>{item.reference} · {money(item.outstanding_cents)} outstanding</Label>
-          <Input id={"allocation-" + item.id} inputMode="decimal" maxLength={15}
+        {choices.map(item => <div key={item.id} className="grid min-w-0 gap-2">
+          <Label className="block wrap-anywhere" htmlFor={"allocation-" + item.id}>{item.reference} · {money(item.outstanding_cents)} outstanding</Label>
+          <Input id={"allocation-" + item.id} className="min-h-11" inputMode="decimal" maxLength={15}
             value={allocations[item.id] ?? ""}
             onChange={event => setAllocations({ ...allocations, [item.id]: event.target.value })} />
         </div>)}
       </fieldset>}
+      {party && !validCount && <p className="text-sm text-muted-foreground">Enter amounts for 2–20 {customer ? "invoices" : "bills"}.</p>}
       <p className="text-sm">{total === undefined ? "Enter exact amounts with up to two decimal places." : "ACH total " + money(String(total))}</p>
     </WorkspaceForm>
-    {reference && <a className="underline" href={"#journals/" + reference}>Open ACH draft</a>}
+    {reference && <><p role="status" className="text-sm">ACH draft saved. A reviewer must post it.</p>
+      <JournalLink id={reference}>Open ACH draft</JournalLink></>}
+    {refreshFailed && <div className="grid gap-2">
+      <p role="alert" className="text-sm">The journal list could not refresh.</p>
+      <Button type="button" variant="outline" className="min-h-11 w-fit" disabled={refreshing} onClick={refreshJournals}>Retry journal refresh</Button>
+    </div>}
   </details>;
 }
 
@@ -164,20 +192,20 @@ export function Aging({ kind, accounts, load, refresh, money }: {
   const posted = rows?.filter(row => row.posted);
   const total = posted?.reduce((sum, row) => sum + BigInt(row.outstanding_cents), 0n);
   const overdue = posted?.filter(row => row.days_to_due < 0).reduce((sum, row) => sum + BigInt(row.outstanding_cents), 0n);
-  return <div className="grid gap-5">
+  return <div className="grid min-w-0 gap-5">
     <WorkspaceForm label="Show aging" onSubmit={async data => {
       setSelected(undefined);
       await read(String(data.get("as-of")));
     }}>
       <Field id="as-of" label="As of" type="date" initial={today()} />
     </WorkspaceForm>
-    {rows && <section className="grid gap-3" aria-label="Aging results">
+    {rows && <section className="grid min-w-0 gap-3" aria-label="Aging results">
       <p className="text-sm">As of {date} · Outstanding {money(String(total))} · Overdue {money(String(overdue))}</p>
       <BatchAch items={posted ?? []} accounts={accounts} kind={kind} date={date} load={load} money={money} refresh={refresh} />
       {!rows.length ? <p className="text-sm text-muted-foreground">No open items as of this date.</p> :
         <ul className="grid divide-y">{rows.map(row => <li key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
-          <div>
-            <p className="font-medium">{row.counterparty} · {row.reference}</p>
+          <div className="min-w-0">
+            <p className="font-medium wrap-anywhere">{row.counterparty} · {row.reference}</p>
             <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
           </div>
           {row.posted && <Button variant="outline" className="min-h-11" onClick={event => { trigger.current = event.currentTarget; setId(""); setSelected(row); }}>Record settlement</Button>}

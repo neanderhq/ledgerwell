@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
-import { Aging, OpenItemEntry } from "./open-items";
+import { Aging, JournalLink, OpenItemEntry } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
 import { AddDepartment, DepartmentField, departmentLabel, type Department } from "./departments";
@@ -239,6 +239,8 @@ function RejectJournal({ journal, refresh }: { journal: Journal; refresh: () => 
 export default function Page() {
   const focusWorkspace = useRef(false);
   const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[] }>();
+  const [linkedJournal, setLinkedJournal] = useState<Journal>();
+  const [journalLinkError, setJournalLinkError] = useState("");
   const [ready, setReady] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -262,6 +264,33 @@ export default function Page() {
     load<{ setupRequired: boolean }>("setup-status").then(value => setReady(value.setupRequired)).catch(() => setReady(false));
     Promise.resolve().then(refresh).catch((cause: RequestError) => { if (cause.status !== 401) setError(cause.message); }).finally(() => setLoading(false));
   }, [refresh]);
+  useEffect(() => {
+    const readLinkedJournal = () => {
+      setJournalLinkError("");
+      const hash = window.location.hash;
+      const id = /^#journals\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/.exec(hash)?.[1];
+      if (!snapshot || snapshot.member.role === "department-reader" || !id || snapshot.journals.some(journal => journal.id === id)) {
+        setLinkedJournal(undefined);
+        return;
+      }
+      setLinkedJournal(previous => previous?.id === id ? previous : undefined);
+      void load<Journal>("journal?id=" + id).then(journal => {
+        if (active && window.location.hash === hash) setLinkedJournal(journal);
+      }).catch((cause: Error) => {
+        if (active && window.location.hash === hash) {
+          setLinkedJournal(undefined);
+          setJournalLinkError(cause.message);
+        }
+      });
+    };
+    let active = true;
+    readLinkedJournal();
+    window.addEventListener("hashchange", readLinkedJournal);
+    return () => {
+      active = false;
+      window.removeEventListener("hashchange", readLinkedJournal);
+    };
+  }, [snapshot]);
   const workspaceOpen = Boolean(snapshot);
   useEffect(() => {
     if (!workspaceOpen || !focusWorkspace.current) return;
@@ -283,6 +312,7 @@ export default function Page() {
       await load("sign-out", {});
       setError("");
       setReady(false);
+      setLinkedJournal(undefined);
       setSnapshot(undefined);
     }}><p className="text-sm">{member.email} · {member.role.replace("-"," ")}</p></WorkspaceForm>,
   };
@@ -296,7 +326,9 @@ export default function Page() {
     return <AttioFramework model={reader} initialPage="page:department-report" />;
   }
   const canClose = member.role === "controller";
-  const records: FrameworkRecord[] = journals.map(entry => {
+  const visibleJournals = linkedJournal && !journals.some(journal => journal.id === linkedJournal.id)
+    ? [...journals, linkedJournal] : journals;
+  const records: FrameworkRecord[] = visibleJournals.map(entry => {
     const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
     const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
     const canReject = canReview && (entry.standalone || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
@@ -313,8 +345,8 @@ export default function Page() {
           ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
           ...(entry.allocations?.length ? [{ id: "allocations", title: "ACH allocations", content:
             <ul className="grid divide-y">{entry.allocations.map(item => <li key={item.id}
-              className="flex flex-wrap justify-between gap-2 py-2">
-              <a className="break-words underline" href={"#journals/" + item.id}>{item.reference}</a>
+              className="flex flex-wrap items-center justify-between gap-2 py-1">
+              <JournalLink id={item.id}>{item.reference}</JournalLink>
               <span className="whitespace-nowrap tabular-nums">{amount(item.cents)}</span>
             </li>)}</ul>,
           }] : []),
@@ -422,12 +454,15 @@ export default function Page() {
       accountPage,
     ],
   };
-  return <AttioFramework model={model} initialPage="object:journals" actions={{
-    recordAction: async (object, id, action) => {
-      if (object !== "journals" || action !== "custom:post") return false;
-      await load("post", { id });
-      await refresh();
-      return true;
-    },
-  }} />;
+  return <>
+    <AttioFramework model={model} initialPage="object:journals" actions={{
+      recordAction: async (object, id, action) => {
+        if (object !== "journals" || action !== "custom:post") return false;
+        await load("post", { id });
+        await refresh();
+        return true;
+      },
+    }} />
+    {journalLinkError && <p className="fixed bottom-4 left-4 right-4 z-50 rounded-md border bg-background p-3 text-sm" role="alert">{journalLinkError}</p>}
+  </>;
 }
