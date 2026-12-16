@@ -181,6 +181,49 @@ export async function manualStatementFixtures(request, { controller, preparer, r
   return fixtures;
 }
 
+async function checkHostedAch(request, { controller, preparer, reviewer }) {
+  const account = "1044", date = "2027-07-13";
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const post = id => request("post", { actor: reviewer, data: { id } });
+  const invoices = [];
+  await request("account", { actor: controller, status: 201,
+    data: { code: account, name: "Fictional ACH bank", kind: "asset", bankAccount: true } });
+  for (const [reference, amount] of [["ACH-100", "100.00"], ["ACH-150", "150.00"]]) {
+    const item = randomUUID();
+    await create("open-item", { id: item, kind: "receivable", counterparty: "Fictional ACH customer",
+      reference, account: "4000", date: "2027-07-01", due: "2027-07-31", amount });
+    await post(item);
+    invoices.push({ item, amount });
+  }
+  const id = randomUUID();
+  const batch = { id, account, date, allocations: invoices };
+  await create("batch-ach", { ...batch, allocations: [{ ...invoices[0], amount: "101.00" }, invoices[1]] }, 409);
+  await create("batch-ach", batch);
+  await create("batch-ach", { ...batch, allocations: [...invoices].reverse() });
+  await create("batch-ach", { ...batch, id: randomUUID() }, 409);
+  await request("post", { actor: preparer, status: 403, data: { id } });
+  await post(id);
+  const july = await request("open-items?date=2027-07-31", { actor: reviewer });
+  for (const { item } of invoices) assert.equal(july.find(row => row.id === item).outstanding_cents, "0");
+  const journals = await request("journals", { actor: reviewer });
+  const cash = journals.find(row => row.id === id);
+  assert.deepEqual(cash.lines.filter(line => line.account === account).map(line => line.cents), ["25000"]);
+  assert.deepEqual(cash.allocations.map(row => row.id).sort(), invoices.map(row => row.item).sort());
+
+  const statement = randomUUID();
+  await create("bank-import", { id: statement, account, start: "2027-07-01", end: "2027-07-31",
+    opening: "0.00", closing: "250.00", csv: "reference,date,description,amount\nach,2027-07-13,Fictional ACH receipt,250.00" });
+  const candidates = await request(`bank-candidates?id=${statement}&reference=ach`, { actor: preparer });
+  assert.equal(candidates.length, 1);
+  assert.equal(candidates[0].id, id);
+  await create("bank-match", { id: statement, reference: "ach", journal: id, line: candidates[0].line_no }, 200);
+  const matched = await request("statement?id=" + statement, { actor: reviewer });
+  await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: matched.matchRevision } });
+  const saved = await request("reconciliation-report?id=" + statement, { actor: reviewer });
+  assert.equal(saved.unexplained, "0");
+  return id;
+}
+
 async function certify() {
   const configured = new URL(process.env.NEANDER_CERTIFICATION_ORIGIN ?? "");
   const origin = configured.origin;
@@ -343,12 +386,13 @@ async function certify() {
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, fixture, statements });
   }));
 
-  const close = await checkSavedReconciliation(request, { controller, preparer, reviewer });
+  const close = await checkSavedReconciliation(request, actors);
+  const ach = await checkHostedAch(request, actors);
 
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Separate managed controller, preparer and reviewer sign-ins and access checks" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20" },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach + " recorded one 250 cash entry with two invoice links" },
   }));
 }
 

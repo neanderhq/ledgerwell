@@ -153,13 +153,15 @@ export async function reject(member: Member, input: unknown) {
   return transaction(async client => {
     const lock = await requireOpen(client, member);
     const { rows: [entry] } = await client.query(
-      `select j.book_date::text, j.created_by, j.posted_at, j.rejected_at, (${standaloneJournal}) as standalone
+      `select j.book_date::text, j.created_by, j.posted_at, j.rejected_at, (${standaloneJournal}) as standalone,
+        (select count(*) > 1 from item_settlements s where s.workspace_id=j.workspace_id and s.id=j.id
+          and s.kind='payment' and s.payment_method='ach') as ach_batch
        from journals j where j.workspace_id=$1 and j.id=$2`, [member.workspace_id, id]);
     if (!entry) throw new Problem(404, "Journal unavailable.");
     if (entry.created_by === member.uid) throw new Problem(403, "Ask another reviewer to reject your journal.");
     if (entry.rejected_at) return { id };
     if (entry.posted_at) throw new Problem(409, "This journal has already been posted.");
-    if (!entry.standalone) throw new Problem(409, "Only standalone drafts can be rejected.");
+    if (!entry.standalone && !entry.ach_batch) throw new Problem(409, "Only standalone drafts can be rejected.");
     if (lock && entry.book_date <= lock) throw new Problem(409, "This period is locked.");
     await client.query("update journals set rejected_at=now() where workspace_id=$1 and id=$2", [member.workspace_id, id]);
     await audit(client, member, "journal.rejected", id);
@@ -216,6 +218,9 @@ export async function entries(member: Member) {
   const result = await db().query(
     `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,
       (${standaloneJournal}) as standalone,
+      (select json_agg(json_build_object('id',i.id,'reference',i.reference,'cents',s.amount_cents::text) order by s.item_id)
+         from item_settlements s join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
+         where s.workspace_id=j.workspace_id and s.id=j.id having count(*) > 1) as allocations,
       json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code) order by l.line_no) as lines
      from (select * from journals where workspace_id=$1 order by book_date desc,created_at desc,id limit 200) j
      join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id

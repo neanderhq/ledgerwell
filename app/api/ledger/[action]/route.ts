@@ -2,7 +2,7 @@ import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, 
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
-import { createOpenItem, listOpenItems, recordSettlement } from "@/server/open-items";
+import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
@@ -141,6 +141,7 @@ export function POST(request: Request, context: Context) {
     const member = await signedIn();
     if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     if (action === "open-item") return response(await createOpenItem(member, body), 201);
+    if (action === "batch-ach") return response(await recordAchBatch(member, body), 201);
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
     if (action === "batch-post") return response(await postBatch(member, body.id));

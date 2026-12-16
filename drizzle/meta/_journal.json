@@ -85,6 +85,13 @@
       "when": 1796908100000,
       "tag": "0011_attachment_claims",
       "breakpoints": false
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1796908200000,
+      "tag": "0012_batch_ach_allocations",
+      "breakpoints": false
     }
   ]
 }

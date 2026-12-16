@@ -26,7 +26,8 @@ import type { Line } from "@/server/ledger";
 import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "@/src/neander-design-pack/attio/2.0.0/AttioFramework";
 
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; lines: Line[] };
+type PaymentAllocation = { id: string; reference: string; cents: string };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; allocations?: PaymentAllocation[] | null; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -298,7 +299,7 @@ export default function Page() {
   const records: FrameworkRecord[] = journals.map(entry => {
     const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
     const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
-    const canReject = canReview && entry.standalone && (!member.locked_through || entry.book_date > member.locked_through);
+    const canReject = canReview && (entry.standalone || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
     const debit = amount(String(entry.lines.reduce((total, line) => total + (BigInt(line.cents) > 0n ? BigInt(line.cents) : 0n), 0n)));
     return {
       id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit },
@@ -310,6 +311,13 @@ export default function Page() {
           { id: "post", label: "Post journal", icon: "check" } : undefined,
         sections: [
           ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
+          ...(entry.allocations?.length ? [{ id: "allocations", title: "ACH allocations", content:
+            <ul className="grid divide-y">{entry.allocations.map(item => <li key={item.id}
+              className="flex flex-wrap justify-between gap-2 py-2">
+              <a className="break-words underline" href={"#journals/" + item.id}>{item.reference}</a>
+              <span className="whitespace-nowrap tabular-nums">{amount(item.cents)}</span>
+            </li>)}</ul>,
+          }] : []),
           { id: "lines", title: "Journal lines", content: <Table>
           <TableHeader><TableRow><TableHead>Account</TableHead><TableHead>Department</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
           <TableBody>{entry.lines.map((line, index) => <TableRow key={index}>

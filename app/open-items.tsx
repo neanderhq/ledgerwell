@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DepartmentField, type Department } from "./departments";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Field, WorkspaceForm } from "./forms";
@@ -75,6 +76,69 @@ export function OpenItemEntry({ kind, accounts, departments, load, refresh }: { 
   </WorkspaceForm>;
 }
 
+function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
+  items: Item[]; accounts: Account[]; kind: Item["kind"]; date: string;
+  load: Load; money: (cents: string) => string; refresh: () => Promise<void>;
+}) {
+  const [party, setParty] = useState("");
+  const [allocations, setAllocations] = useState<Record<string, string>>({});
+  const [reference, setReference] = useState("");
+  const retryId = useRef("");
+  const parties = new Set<string>();
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (seen.has(item.counterparty)) parties.add(item.counterparty);
+    seen.add(item.counterparty);
+  }
+  if (!parties.size) return null;
+  const choices = items.filter(item => item.counterparty === party);
+  const entered = choices.filter(item => allocations[item.id]?.trim())
+    .map(item => ({ item: item.id, amount: allocations[item.id].trim() }));
+  const validAmounts = entered.every(({ amount }) => /^\d{1,12}(\.\d{1,2})?$/.test(amount));
+  const total = validAmounts ? entered.reduce((sum, { amount }) => {
+    const [whole, fraction = ""] = amount.split(".");
+    return sum + BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
+  }, 0n) : undefined;
+  const customer = kind === "receivable";
+  return <details className="grid gap-4 rounded-md border p-4">
+    <summary className="min-h-11 cursor-pointer py-2 font-medium">Record batch ACH</summary>
+    <WorkspaceForm label="Save ACH draft" onSuccess="ACH draft saved. A reviewer must post it." onSubmit={async data => {
+      if (entered.length < 2 || entered.length > 20) throw new Error("Allocate the payment to 2–20 items.");
+      retryId.current ||= crypto.randomUUID();
+      const saved = await load<{ id: string }>("batch-ach", {
+        id: retryId.current, date: data.get("batch-ach-date"), account: data.get("batch-ach-account"), allocations: entered,
+      });
+      retryId.current = "";
+      setReference(saved.id);
+      setAllocations({});
+      await refresh();
+    }}>
+      <div className="grid gap-2">
+        <Label htmlFor="batch-ach-party">{customer ? "Customer" : "Supplier"}</Label>
+        <Select value={party} onValueChange={value => { setParty(value); setAllocations({}); setReference(""); }}>
+          <SelectTrigger id="batch-ach-party" className="min-h-11 w-full"><SelectValue placeholder="Select a counterparty" /></SelectTrigger>
+          <SelectContent>{[...parties].sort().map(name => <SelectItem key={name} value={name}>{name}</SelectItem>)}</SelectContent>
+        </Select>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field id="batch-ach-date" label="ACH date" type="date" initial={date} />
+        <AccountField id="batch-ach-account" choices={accounts.filter(row => row.kind === "asset" && row.bank_account)} />
+      </div>
+      {choices.length > 0 && <fieldset className="grid gap-3">
+        <legend>Allocations in USD</legend>
+        {choices.map(item => <div key={item.id} className="grid gap-2">
+          <Label htmlFor={"allocation-" + item.id}>{item.reference} · {money(item.outstanding_cents)} outstanding</Label>
+          <Input id={"allocation-" + item.id} inputMode="decimal" maxLength={15}
+            value={allocations[item.id] ?? ""}
+            onChange={event => setAllocations({ ...allocations, [item.id]: event.target.value })} />
+        </div>)}
+      </fieldset>}
+      <p className="text-sm">{total === undefined ? "Enter exact amounts with up to two decimal places." : "ACH total " + money(String(total))}</p>
+    </WorkspaceForm>
+    {reference && <a className="underline" href={"#journals/" + reference}>Open ACH draft</a>}
+  </details>;
+}
+
 export function Aging({ kind, accounts, load, refresh, money }: {
   kind: Item["kind"]; accounts: Account[]; load: Load; refresh: () => Promise<void>; money: (cents: string) => string;
 }) {
@@ -109,6 +173,7 @@ export function Aging({ kind, accounts, load, refresh, money }: {
     </WorkspaceForm>
     {rows && <section className="grid gap-3" aria-label="Aging results">
       <p className="text-sm">As of {date} · Outstanding {money(String(total))} · Overdue {money(String(overdue))}</p>
+      <BatchAch items={posted ?? []} accounts={accounts} kind={kind} date={date} load={load} money={money} refresh={refresh} />
       {!rows.length ? <p className="text-sm text-muted-foreground">No open items as of this date.</p> :
         <ul className="grid divide-y">{rows.map(row => <li key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
           <div>
