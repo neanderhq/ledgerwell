@@ -111,7 +111,7 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
           <ul className="grid gap-2 text-sm" aria-label="Matched payout components">
             {line.payout_sources.map(source => <li key={source.id + ":" + source.line_no}>
               <a className="break-words underline" href={"#journals/" + source.id}>{source.memo}</a>
-              <span className="text-muted-foreground"> · {source.book_date} · {money(source.amount_cents)}</span>
+              <span className="text-muted-foreground"> · {source.book_date} · <span className="whitespace-nowrap">{money(source.amount_cents)}</span></span>
             </li>)}
           </ul>
         </>}
@@ -185,7 +185,7 @@ function SavedReport({ id, load, money }: { id: string; load: Load; money: (valu
         <ul className="grid max-h-60 gap-2 overflow-auto text-sm">
           {report.matched.map(line => <li key={line.reference}>
             <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
-            <span className="text-muted-foreground"> · {line.reference} · {money(line.cents)}</span>
+            <span className="text-muted-foreground"> · {line.reference} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
           </li>)}
         </ul>
       </div>
@@ -194,7 +194,7 @@ function SavedReport({ id, load, money }: { id: string; load: Load; money: (valu
         {report.outstanding.length ? <ul className="grid gap-2 text-sm">
           {report.outstanding.map(line => <li key={line.journal_id + ":" + line.line_no}>
             <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
-            <span className="text-muted-foreground"> · {line.book_date} · {money(line.cents)}</span>
+            <span className="text-muted-foreground"> · {line.book_date} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
           </li>)}
         </ul> : <p className="text-sm text-muted-foreground">No outstanding journal lines at this close.</p>}
       </div>
