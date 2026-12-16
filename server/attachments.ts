@@ -74,7 +74,7 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
   const file = objectFile(member,journal,id);
   const buffer = await contents(request);
   const digest = createHash("sha256").update(buffer).digest("hex");
-  const reserved = await transaction(async client => {
+  const alreadyStored = await transaction(async client => {
     await requireOpen(client,member);
     const { rows } = await client.query(
       "select name,size,sha256,actor,stored_at from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3",
@@ -104,23 +104,46 @@ export async function putAttachment(member: Member, journalInput: unknown, idInp
       [member.workspace_id,journal,id,name,buffer.length,digest,member.uid]);
     return false;
   });
-  if (!reserved) {
-    try {
-      await file.save(buffer, { resumable: false, preconditionOpts: { ifGenerationMatch: 0 },
-        metadata: { contentType: "application/octet-stream", cacheControl: "private, no-store", metadata: { sha256: digest } } });
-    } catch {
-      // If the initial create committed, verify those bytes before finalizing it.
-      const existing = await file.getMetadata().then(([metadata]) => metadata, () => null);
-      if (!existing || existing.metadata?.sha256 !== digest || Number(existing.size) !== buffer.length) {
-        throw new Problem(503, "The file has not been confirmed. Retry with the same file.");
-      }
-    }
-    await transaction(async client => {
-      const updated = await client.query(
-        "update journal_attachments set stored_at=now() where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
+  if (!alreadyStored) {
+    const finalized = await transaction(async client => {
+      // The committed reservation survives a failed upload. Lock it before writing
+      // so a retry cannot write while another request is cleaning up the object.
+      const reservation = await client.query(
+        "select stored_at from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3 for update",
         [member.workspace_id,journal,id]);
-      if (updated.rowCount) await audit(client,member,"journal.attachment_added",id);
+      if (!reservation.rowCount) return false;
+      if (reservation.rows[0].stored_at) return true;
+
+      try {
+        await file.save(buffer, { resumable: false, preconditionOpts: { ifGenerationMatch: 0 },
+          metadata: { contentType: "application/octet-stream", cacheControl: "private, no-store", metadata: { sha256: digest } } });
+      } catch {
+        // If the initial create committed, verify those bytes before finalizing it.
+        const existing = await file.getMetadata().then(([metadata]) => metadata, () => null);
+        if (!existing || existing.metadata?.sha256 !== digest || Number(existing.size) !== buffer.length) {
+          throw new Problem(503, "The file has not been confirmed. Retry with the same file.");
+        }
+      }
+
+      await requireOpen(client,member);
+      const updated = await client.query(
+        `update journal_attachments a set stored_at=now() from journals j
+         where a.workspace_id=$1 and a.journal_id=$2 and a.id=$3 and a.stored_at is null
+           and j.workspace_id=a.workspace_id and j.id=a.journal_id and j.posted_at is null`,
+        [member.workspace_id,journal,id]);
+      if (updated.rowCount) {
+        await audit(client,member,"journal.attachment_added",id);
+        return true;
+      }
+
+      // Keep the reservation available for retry until object cleanup succeeds.
+      await file.delete({ ignoreNotFound: true });
+      await client.query(
+        "delete from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
+        [member.workspace_id,journal,id]);
+      return false;
     });
+    if (!finalized) throw new Problem(409, "The journal has already been posted.");
   }
   return { id,name,size:buffer.length };
 }
