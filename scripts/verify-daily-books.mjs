@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { chromium, expect } from "@playwright/test";
+import AxeBuilder from "@axe-core/playwright";
 import pg from "pg";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
@@ -52,6 +53,10 @@ for (const actor of [preparer, reviewer]) {
 }
 const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
 const post = id => call("post", { actor: reviewer, data: { id } });
+const assertLinkedDraft = async id => {
+  const result = await call("reject", { actor: reviewer, data: { id }, status: 409 });
+  assert.equal(result.message, "Only standalone drafts can be rejected.");
+};
 const readBank = id => call("statement?id=" + id, { actor: reviewer });
 const approveBank = (id, matchRevision, status = 200, actor = reviewer) =>
   call("bank-reconcile", { actor, data: { id, matchRevision }, status });
@@ -78,8 +83,27 @@ const batch = {
 await create("draft", journal);
 await create("batch-import", batch);
 
+const rejectedDraft = { ...journal, id: randomUUID(), date: "2026-08-31", memo: "Duplicate operating expense" };
+await create("draft", rejectedDraft);
+const rejection = { id: rejectedDraft.id };
+const close = { actor: controller, data: { date: rejectedDraft.date } };
+assert.match((await call("lock", { ...close, status: 409 })).message, /outstanding journals/);
+await call("reject", { actor: preparer, data: rejection, status: 403 });
+const ownDraft = { ...journal, id: randomUUID(), memo: "Reviewer’s own submission" };
+await call("draft", { actor: reviewer, data: ownDraft, status: 201 });
+await call("reject", { actor: reviewer, data: { id: ownDraft.id }, status: 403 });
+await call("reject", { actor: controller, data: { id: ownDraft.id } });
+
+const { workspace_id: workspaceId, uid: reviewerId } = await call("workspace", { actor: reviewer });
+const { uid: preparerId } = await call("workspace", { actor: preparer });
+const pendingAttachment = [workspaceId, rejectedDraft.id, randomUUID(), preparerId];
+const insertPending = `insert into journal_attachments (workspace_id,journal_id,id,name,size,sha256,actor)
+  values ($1,$2,$3,'receipt.txt',1,repeat('a',64),$4)`;
+const rejectionDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
 const browser = await chromium.launch();
 try {
+  await rejectionDb.connect();
+  await rejectionDb.query(insertPending, pendingAttachment);
   const page = await browser.newPage();
   await page.goto(origin);
   await page.getByLabel("Email").fill(reviewer.email);
@@ -122,8 +146,64 @@ try {
     await expect(row.getByText(department, { exact: true })).toBeVisible();
     await expect(row.getByText(amount, { exact: true })).toBeVisible();
   }
+
+  await page.getByRole("button", { name: "Close record" }).click();
+  await page.getByRole("button", { name: "Journals", exact: true }).click();
+  await page.getByRole("button", { name: rejectedDraft.memo, exact: true }).click();
+  const draftReview = page.getByRole("region", { name: `${rejectedDraft.memo} record panel` });
+  const rejectButton = draftReview.getByRole("button", { name: "Reject journal" });
+  const dialog = page.getByRole("alertdialog", { name: "Reject this journal?" });
+  for (const [width, height] of [[1440, 900], [820, 900], [1280, 600], [375, 600], [375, 812]]) {
+    await page.setViewportSize({ width, height });
+    await rejectButton.press("Enter");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+    const box = await dialog.boundingBox();
+    assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= width + 1 && box.y + box.height <= height + 1);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    if (width === 1440 || (width === 375 && height === 812)) {
+      const { violations } = await new AxeBuilder({ page }).include('[role="alertdialog"]')
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+      assert.deepEqual(violations.map(({ id }) => id), [], "Journal rejection confirmation accessibility");
+    }
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(rejectButton).toBeFocused();
+  }
+  await rejectButton.press("Enter");
+  const [rejectResponse] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/reject" && response.request().method() === "POST"),
+    dialog.getByRole("button", { name: "Confirm rejection" }).press("Enter"),
+  ]);
+  assert.equal(rejectResponse.status(), 200);
+  assert.deepEqual(rejectResponse.request().postDataJSON(), rejection);
+  await expect(dialog).toBeHidden();
+  await expect(draftReview.getByText("Rejected", { exact: true })).toBeVisible();
+  await expect(draftReview.getByRole("button", { name: "Post journal" })).toBeHidden();
+  await expect(rejectButton).toBeHidden();
+
+  assert.match((await call("post", { actor: reviewer, data: rejection, status: 409 })).message, /has been rejected/);
+  assert.match((await create("draft", rejectedDraft, 409)).message, /has been rejected/);
+  await call("reject", { actor: reviewer, data: rejection });
+  const { rows: audit } = await rejectionDb.query(
+    "select actor from audit_events where workspace_id=$1 and target=$2 and action='journal.rejected'", [workspaceId, rejectedDraft.id]);
+  assert.deepEqual(audit, [{ actor: reviewerId }]);
+  await assert.rejects(rejectionDb.query(
+    "update journals set posted_by=$3,posted_at=now() where workspace_id=$1 and id=$2",
+    [workspaceId, rejectedDraft.id, reviewerId]), { constraint: "journals_posting_rejection_exclusive" });
+  await assert.rejects(rejectionDb.query(
+    "update journal_attachments set stored_at=now() where workspace_id=$1 and journal_id=$2 and id=$3 and stored_at is null",
+    pendingAttachment.slice(0, 3)), { constraint: "journal_attachment_open_for_upload" });
+  await assert.rejects(rejectionDb.query(insertPending, [workspaceId, rejectedDraft.id, randomUUID(), preparerId]),
+    { constraint: "journal_attachment_open_for_upload" });
+  const { rows: [file] } = await rejectionDb.query(
+    "select stored_at from journal_attachments where workspace_id=$1 and journal_id=$2 and id=$3", pendingAttachment.slice(0, 3));
+  assert.equal(file.stored_at, null);
+  assert.deepEqual(await call("lock", close), { lockedThrough: rejectedDraft.date });
+  console.log("Browser rejection cleared the period-close blocker. Posting and attachment finalization stayed blocked.");
 } finally {
   await browser.close();
+  await rejectionDb.end();
 }
 
 await post(journal.id);
@@ -151,11 +231,13 @@ const bill = { id: randomUUID(), kind: "payable", counterparty: "Wren Office", r
 for (const item of [invoice, bill]) {
   await create("open-item", item);
   await create("open-item", item);
+  await assertLinkedDraft(item.id);
   await post(item.id);
 }
 
 const payment = { id: randomUUID(), kind: "payment", item: invoice.id, account: "1000", date: "2026-09-16", amount: "200.00" };
 await create("settlement", payment);
+await assertLinkedDraft(payment.id);
 await create("settlement", { ...payment, id: randomUUID(), amount: "301.00" }, 409);
 await post(payment.id);
 const transfer = { id: randomUUID(), kind: "payment", item: bill.id, account: "1000", date: "2026-09-19", amount: "120.00" };
@@ -194,7 +276,6 @@ await create("bank-match", {
 const staleApproval = await approveBank(bank.id, reviewedBank.matchRevision, 409);
 assert.equal(staleApproval.message, "Matches changed. Reload the statement and review them again.");
 
-const { workspace_id: workspaceId, uid: reviewerId } = await call("workspace", { actor: reviewer });
 const db = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
 await db.connect();
 try {
@@ -251,6 +332,7 @@ const payrollJournals = await call("batch-detail?id=" + payroll.id, { actor: rev
 assert.equal(payrollJournals.length, 1);
 assert.deepEqual(payrollJournals[0].lines.map(line => line.department), [null, null]);
 await call("post", { actor: reviewer, data: { id: payrollJournals[0].id }, status: 409 });
+await assertLinkedDraft(payrollJournals[0].id);
 await call("batch-post", { actor: preparer, data: { id: payroll.id }, status: 403 });
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });

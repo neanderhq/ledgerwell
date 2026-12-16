@@ -7,7 +7,7 @@ import { taxReport, vendorReport } from "@/server/jurisdictions/us";
 import { listAttachments } from "@/server/attachments";
 import { db } from "@/server/db";
 import { Problem } from "@/server/http";
-import { addAccount, addDepartment, draft, entries, lockPeriod, post, reverse, trialBalance } from "@/server/ledger";
+import { addAccount, addDepartment, draft, entries, lockPeriod, post, reject, reverse, trialBalance } from "@/server/ledger";
 
 type Context = { params: Promise<{ action: string }> };
 export const dynamic = "force-dynamic";
@@ -146,6 +146,7 @@ export function POST(request: Request, context: Context) {
     if (action === "member") return response(await addMember(member, body), 201);
     if (action === "draft") return response(await draft(member, body), 201);
     if (action === "post") return response(await post(member, body.id));
+    if (action === "reject") return response(await reject(member, body.id));
     if (action === "reverse") return response(await reverse(member, body), 201);
     if (action === "lock") return response(await lockPeriod(member, body.date));
     return response({ message: "Page unavailable." }, 404);
