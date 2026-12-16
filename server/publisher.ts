@@ -3,8 +3,13 @@ import { Problem } from "./http";
 
 const google = new GoogleAuth();
 const path = "/cloud/auth/first-publisher";
+let pendingPublisher: Promise<string> | undefined;
 
-export async function publisherEmail() {
+export function publisherEmail() {
+  return pendingPublisher ??= lookupPublisherEmail().finally(() => { pendingPublisher = undefined; });
+}
+
+async function lookupPublisherEmail() {
   const address = process.env.NEANDER_AUTH_FIRST_PUBLISHER_URL;
   if (!address) throw new Problem(503, "Publish Ledgerwell in Neander before setting up your workspace.");
   const url = URL.parse(address);
