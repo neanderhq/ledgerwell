@@ -296,7 +296,7 @@ export default function Page() {
         recordPage: {
           tabs: [{ id: "overview", label: "Transactions", icon: "note" }],
           sections: [{ id: "reconcile", title: "Statement reconciliation", content: <StatementPanel key={statement.id}
-            statement={statement} canReview={member.role !== "preparer" && member.uid !== statement.imported_by}
+            statement={statement} canReadReport={member.role !== "preparer"} canReview={member.role !== "preparer" && member.uid !== statement.imported_by}
             load={load} money={amount} refresh={refresh} /> }],
         },
       })),
