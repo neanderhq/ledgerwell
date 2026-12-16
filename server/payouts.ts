@@ -101,3 +101,18 @@ export async function addPayoutSources(client: PoolClient, member: Member, match
     where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3`,
   [member.workspace_id, match.id, match.reference, JSON.stringify(lines)]);
 }
+
+export async function requirePayoutReversalDate(client: PoolClient, member: Member, journal: string, date: string) {
+  const { rows } = await client.query<{ reconciled_at: Date | null }>(
+    `select s.reconciled_at
+     from statement_payout_sources source
+     join statement_lines sl using(workspace_id,account_code,reference)
+     join bank_statements s on s.workspace_id=sl.workspace_id and s.id=sl.statement_id
+     where source.workspace_id=$1 and (source.journal_id=$2 or sl.journal_id=$2) and $3::date<=s.ends_on
+     order by s.reconciled_at nulls last limit 1`, [member.workspace_id, journal, date]);
+  if (rows.length) {
+    throw new Problem(409, rows[0].reconciled_at
+      ? "Use a later reversal date. This journal supports a reviewed grouped payout."
+      : "Clear the grouped payout before posting a reversal dated through the statement close.");
+  }
+}

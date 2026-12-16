@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
+import { requirePayoutReversalDate } from "./payouts";
 import { bookDate, field, Problem, uuid } from "./http";
 
 export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
@@ -114,7 +115,7 @@ export async function post(member: Member, input: unknown) {
   return transaction(async (client) => {
     const lock = await requireOpen(client, member);
     const saved = await client.query(
-      `select book_date::text, created_by, posted_at, posted_by from journals where workspace_id=$1 and id=$2`,
+      `select book_date::text, created_by, posted_at, posted_by, reverses from journals where workspace_id=$1 and id=$2`,
       [member.workspace_id, id]);
     const entry = saved.rows[0];
     if (!entry) throw new Problem(404, "Journal unavailable.");
@@ -127,6 +128,7 @@ export async function post(member: Member, input: unknown) {
       throw new Problem(409, "Review this journal as part of its import batch.");
     }
     if (lock && entry.book_date <= lock) throw new Problem(409, "This period is locked.");
+    if (entry.reverses) await requirePayoutReversalDate(client, member, entry.reverses, entry.book_date);
     const balance = await client.query(
       "select count(*)::int as lines, coalesce(sum(amount_cents),0)::text as net from journal_lines where workspace_id=$1 and journal_id=$2",
       [member.workspace_id, id]);

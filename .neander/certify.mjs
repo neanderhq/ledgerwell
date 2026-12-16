@@ -43,6 +43,9 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   assert.equal((await detail()).matchRevision, 0);
   if (reviewBrowser) await reviewBrowser({ statement, cash, first, second, fee });
   else await create("bank-match", payload, 200);
+  const reversal = { id: randomUUID(), source: first, date: payoutDate };
+  await create("reverse", reversal);
+  await request("post", { actor: reviewer, data: { id: reversal.id }, status: 409 });
   const matched = await detail();
   assert.equal(matched.lines[0].journal_id, cash);
   assert.deepEqual(matched.lines[0].payout_sources.map(row => row.id).sort(), [first, second, fee].sort());
@@ -64,6 +67,9 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   assert.equal(finished.lines[1].payout_sources.length, 0);
   await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: finished.matchRevision } });
   await create("bank-match", { id: statement, reference: "payout-one", journal: null, matchRevision: finished.matchRevision }, 409);
+  const nextPeriod = { id: randomUUID(), source: fee, date: "2027-05-01" };
+  await create("reverse", nextPeriod);
+  await request("post", { actor: reviewer, data: { id: nextPeriod.id } });
   const journals = await read("journals");
   assert.equal(journals.filter(row => [first, second, fee, cash].includes(row.id)).length, 4);
   assert(journals.find(row => row.id === cash).lines.some(line => line.account === "1017" && line.cents === "24500"));
