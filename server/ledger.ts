@@ -7,6 +7,11 @@ export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
 export type Line = { account: string; cents: string; department: string | null };
 export type Entry = { id: string; book_date: string; memo: string; lines: Line[] };
+const standaloneJournal = `j.reverses is null
+  and not exists (select 1 from journal_batch_items b where b.workspace_id=j.workspace_id and b.journal_id=j.id)
+  and not exists (select 1 from open_items i where i.workspace_id=j.workspace_id and i.id=j.id)
+  and not exists (select 1 from item_settlements s where s.workspace_id=j.workspace_id and s.id=j.id)`;
+
 const starterAccounts = [
   ["1000", "Operating cash", "asset"],
   ["1100", "Accounts receivable", "asset"],
@@ -66,15 +71,15 @@ export async function audit(client: PoolClient, member: Member, action: string, 
 }
 
 export async function insertDraft(client: PoolClient, member: Member, entry: Entry, reverses: string | null = null) {
-  const existing = await client.query("select 1 from journals where workspace_id=$1 and id=$2", [member.workspace_id, entry.id]);
-  if (existing.rowCount) {
-    const prior = await client.query(
-      `select book_date::text, memo, created_by, reverses from journals where workspace_id=$1 and id=$2`, [member.workspace_id, entry.id]);
+  const { rows: [prior] } = await client.query(
+    "select book_date::text, memo, created_by, reverses, rejected_at from journals where workspace_id=$1 and id=$2",
+    [member.workspace_id, entry.id]);
+  if (prior) {
+    if (prior.rejected_at) throw new Problem(409, "This journal has been rejected.");
     const previous = await client.query(
       `select account_code as account,amount_cents::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no`, [member.workspace_id, entry.id]);
-    const row = prior.rows[0];
-    if (row.created_by === member.uid && row.book_date === entry.book_date && row.memo === entry.memo &&
-      row.reverses === reverses && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
+    if (prior.created_by === member.uid && prior.book_date === entry.book_date && prior.memo === entry.memo &&
+      prior.reverses === reverses && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
     throw new Problem(409, "That journal reference is already in use.");
   }
   const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [
@@ -115,10 +120,11 @@ export async function post(member: Member, input: unknown) {
   return transaction(async (client) => {
     const lock = await requireOpen(client, member);
     const saved = await client.query(
-      `select book_date::text, created_by, posted_at, posted_by, reverses from journals where workspace_id=$1 and id=$2`,
+      `select book_date::text, created_by, posted_at, posted_by, reverses, rejected_at from journals where workspace_id=$1 and id=$2`,
       [member.workspace_id, id]);
     const entry = saved.rows[0];
     if (!entry) throw new Problem(404, "Journal unavailable.");
+    if (entry.rejected_at) throw new Problem(409, "This journal has been rejected.");
     if (entry.posted_at) {
       if (entry.posted_by === member.uid) return { id };
       throw new Problem(409, "This journal has already been posted.");
@@ -135,6 +141,28 @@ export async function post(member: Member, input: unknown) {
     if (balance.rows[0].lines < 2 || balance.rows[0].net !== "0") throw new Problem(409, "The journal does not balance.");
     await client.query("update journals set posted_by=$3,posted_at=now() where workspace_id=$1 and id=$2", [member.workspace_id, id, member.uid]);
     await audit(client, member, "journal.posted", id);
+    return { id };
+  });
+}
+
+export async function reject(member: Member, input: unknown) {
+  if (member.role !== "reviewer" && member.role !== "controller") {
+    throw new Problem(403, "A reviewer must reject the journal.");
+  }
+  const id = uuid(input);
+  return transaction(async client => {
+    const lock = await requireOpen(client, member);
+    const { rows: [entry] } = await client.query(
+      `select j.book_date::text, j.created_by, j.posted_at, j.rejected_at, (${standaloneJournal}) as standalone
+       from journals j where j.workspace_id=$1 and j.id=$2`, [member.workspace_id, id]);
+    if (!entry) throw new Problem(404, "Journal unavailable.");
+    if (entry.created_by === member.uid) throw new Problem(403, "Ask another reviewer to reject your journal.");
+    if (entry.rejected_at) return { id };
+    if (entry.posted_at) throw new Problem(409, "This journal has already been posted.");
+    if (!entry.standalone) throw new Problem(409, "Only standalone drafts can be rejected.");
+    if (lock && entry.book_date <= lock) throw new Problem(409, "This period is locked.");
+    await client.query("update journals set rejected_at=now() where workspace_id=$1 and id=$2", [member.workspace_id, id]);
+    await audit(client, member, "journal.rejected", id);
     return { id };
   });
 }
@@ -171,9 +199,9 @@ export async function lockPeriod(member: Member, input: unknown) {
     if (current === date) return { lockedThrough: date };
     if (current && current > date) throw new Problem(409, "Choose a date after the current lock.");
     const drafts = await client.query(
-      "select 1 from journals where workspace_id=$1 and book_date <= $2 and posted_at is null limit 1",
+      "select 1 from journals where workspace_id=$1 and book_date <= $2 and posted_at is null and rejected_at is null limit 1",
       [member.workspace_id, date]);
-    if (drafts.rowCount) throw new Problem(409, "Post the outstanding journals before closing this period.");
+    if (drafts.rowCount) throw new Problem(409, "Resolve the outstanding journals before closing this period.");
     const openStatements = await client.query(
       "select 1 from bank_statements where workspace_id=$1 and ends_on <= $2 and reconciled_at is null limit 1",
       [member.workspace_id, date]);
@@ -186,12 +214,13 @@ export async function lockPeriod(member: Member, input: unknown) {
 
 export async function entries(member: Member) {
   const result = await db().query(
-    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.reverses,b.batch_id,
+    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,
+      (${standaloneJournal}) as standalone,
       json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code) order by l.line_no) as lines
      from (select * from journals where workspace_id=$1 order by book_date desc,created_at desc,id limit 200) j
      join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
      left join journal_batch_items b on b.workspace_id=j.workspace_id and b.journal_id=j.id
-     group by j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.reverses,j.created_at,b.batch_id
+     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.created_at,b.batch_id
      order by j.book_date desc,j.created_at desc,j.id`, [member.workspace_id]);
   return result.rows;
 }
