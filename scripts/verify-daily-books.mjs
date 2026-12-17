@@ -409,16 +409,35 @@ try {
   assert.ok(reconciledBank.reconciled_at);
   assert.equal(reconciledBank.reconciled_by, reviewerId);
   assert.equal(reconciledBank.audit_count, 1);
+
+  // August is already locked, and the operating cash account has a September statement.
+  const pendingBank = {
+    id: randomUUID(), account: "2100", start: "2026-09-01", end: sep, opening: "10.00", closing: "25.00",
+    csvFormat: "signed",
+    csv: "Ref,Posted Date,Memo,Transaction Amount\nseptember-deposit,2026/09/16,Fictional September deposit,15.00",
+  };
+  const beforeLock = await create("bank-import-preview", pendingBank, 200);
+  assert.equal(beforeLock.alreadyImported, false);
+  assert.deepEqual([beforeLock.movement, beforeLock.count], ["1500", 1]);
+  assert.equal(typeof beforeLock.hash, "string");
+  assert.deepEqual(await call("lock", { actor: controller, data: { date: sep } }), { lockedThrough: sep });
+  const confirmation = await create("bank-import", { ...pendingBank, previewHash: beforeLock.hash }, 409);
+  assert.match(confirmation.message, /locked period/);
+  assert.match((await create("bank-import-preview", pendingBank, 409)).message, /locked period/);
+  const { rows: [writes] } = await db.query(`
+    select (select count(*)::int from bank_statements
+            where workspace_id=$1 and (id=$2::uuid or (account_code=$3 and starts_on <= $5 and ends_on >= $4))) as statements,
+           (select count(*)::int from audit_events
+            where workspace_id=$1 and target=$2::uuid::text and action='statement.imported') as imports
+    `, [workspaceId, pendingBank.id, pendingBank.account, pendingBank.start, pendingBank.end]);
+  assert.deepEqual(writes, { statements: 0, imports: 0 }, "Confirmation after lock left no statement or import audit event");
 } finally {
   await db.end();
 }
 console.log("Stale bank approval returned 409 without closing or auditing the statement. Reloaded approval succeeded.");
-await call("lock", { actor: controller, data: { date: sep } });
+console.log("Statement previewed before close could not be confirmed after lock and left no statement or import audit event.");
 assert.equal((await create("bank-import", bank)).id, bank.id);
 await create("bank-match", { id: bank.id, reference: "rcpt-901", journal: null }, 409);
-const lockedBank = { ...mappedBank, id: randomUUID(), start: "2026-08-01", end: "2026-08-31",
-  csv: mappedBank.csv.replace("2026/09/16", "2026/08/16").replace("19/09/2026", "19/08/2026") };
-assert.match((await create("bank-import-preview", lockedBank, 409)).message, /locked period/);
 
 const credit = { id: randomUUID(), kind: "credit", item: invoice.id, account: "4000", date: "2026-10-02", amount: "25.00" };
 await create("settlement", credit);
