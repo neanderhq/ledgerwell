@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { deleteApp, initializeApp } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
@@ -17,11 +19,10 @@ assert.ok(connectionString, "Set DATABASE_URL to the app's isolated test databas
 
 const suffix = randomUUID();
 const roles = ["controller","preparer","reviewer"].map(role => ({
-  role, email: `${role}-${suffix}@ledgerwell.example`, password: randomUUID() + "s9#",
+  role, email: `${role}-${suffix}@ledgerwell.example`,
 }));
 const [controller, preparer, reviewer] = roles;
 controller.email = process.env.LEDGERWELL_TEST_EMAIL ?? "publisher@ledgerwell.example";
-const credentials = ({ email, password }) => ({ email, password });
 
 async function call(action, { actor, data, status = 200 } = {}) {
   const response = await fetch(origin + "/api/ledger/" + action, {
@@ -32,27 +33,88 @@ async function call(action, { actor, data, status = 200 } = {}) {
   });
   const value = await response.json();
   assert.equal(response.status, status, `${action}: ${value.message ?? ""}`);
-  if (["sign-in", "setup"].includes(action) && actor) {
-    actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
-    assert.ok(actor.cookie);
+  const session = response.headers.getSetCookie().find(value => /^ledgerwell_session=[^;]/.test(value))?.split(";")[0];
+  if (["setup", "redeem-sign-in-link"].includes(action) && response.ok) {
+    assert.ok(actor && session, "Verified redemption must issue a session");
+    actor.cookie = session;
+  } else {
+    assert.equal(session, undefined, "Only verified redemption issues a session");
   }
   return value;
 }
 
-await call("send-setup-link", { data: { email: controller.email } });
-const mailbox = await fetch(
-  `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
-  { signal: AbortSignal.timeout(5000) },
-);
-assert.equal(mailbox.status, 200);
-const { oobCodes } = await mailbox.json();
-const link = oobCodes.findLast(message => message.email === controller.email && message.requestType === "EMAIL_SIGNIN");
-assert.ok(link?.oobCode);
-await call("setup", { actor: controller, data: { email: controller.email, code: link.oobCode, name: "Northline Systems" }, status: 201 });
-for (const actor of [preparer, reviewer]) {
-  await call("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
-  await call("sign-in", { actor, data: credentials(actor) });
+async function emailCode(email) {
+  const mailbox = await fetch(
+    `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
+    { signal: AbortSignal.timeout(5000) },
+  );
+  assert.equal(mailbox.status, 200);
+  const { oobCodes } = await mailbox.json();
+  const code = oobCodes.findLast(message => message.email === email && message.requestType === "EMAIL_SIGNIN")?.oobCode;
+  assert.ok(code, "The intended recipient received a sign-in link");
+  return code;
 }
+
+async function redeem(actor) {
+  await call("redeem-sign-in-link", { actor, data: { email: actor.email, code: await emailCode(actor.email) } });
+}
+
+async function invite(actor, role = actor.role, department) {
+  const result = await call("member", { actor: controller, data: { email: actor.email, role, department }, status: 201 });
+  assert.deepEqual(result, { invited: true, linkSent: true });
+}
+
+await call("send-setup-link", { data: { email: controller.email } });
+await call("setup", { actor: controller, data: { email: controller.email, code: await emailCode(controller.email), name: "Northline Systems" }, status: 201 });
+await invite(preparer);
+await redeem(preparer);
+
+const oldPassword = randomUUID() + "s9#";
+await call("member", { actor: preparer, data: { email: reviewer.email, role: reviewer.role }, status: 403 });
+await call("member", { actor: controller, data: { email: reviewer.email, role: reviewer.role, password: oldPassword }, status: 400 });
+await invite(reviewer);
+const pending = (await call("team", { actor: controller })).find(row => row.email === reviewer.email);
+assert.ok(pending?.pending && !pending.active);
+await call("member-access", { actor: controller, data: { email: reviewer.email, active: true }, status: 404 });
+await call("workspace", { actor: reviewer, status: 401 });
+await call("redeem-sign-in-link", { data: { email: preparer.email, code: await emailCode(reviewer.email) }, status: 401 });
+await call("send-sign-in-link", { data: { email: reviewer.email } });
+await redeem(reviewer);
+assert.equal((await call("workspace", { actor: reviewer })).role, "reviewer");
+
+const legacy = { email: `legacy-${suffix}@ledgerwell.example`, uid: randomUUID() };
+const firebase = initializeApp({ projectId: project }, "legacy-member-fixture");
+const legacyDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000 });
+await legacyDb.connect();
+try {
+  await getAuth(firebase).tenantManager().authForTenant(tenant)
+    .createUser({ uid: legacy.uid, email: legacy.email, password: oldPassword });
+  const workspace = await call("workspace", { actor: controller });
+  await legacyDb.query("insert into members (workspace_id,uid,email,role) values ($1,$2,$3,'reviewer')",
+    [workspace.workspace_id, legacy.uid, legacy.email]);
+} finally {
+  await legacyDb.end();
+  await deleteApp(firebase);
+}
+
+const legacySession = await fetch(
+  `http://${emulator}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=ledgerwell-test`,
+  { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(5000),
+    body: JSON.stringify({ tenantId: tenant, email: legacy.email, password: oldPassword, returnSecureToken: true }) },
+);
+assert.equal(legacySession.status, 200);
+const { idToken: legacyToken } = await legacySession.json();
+assert.ok(legacyToken);
+const oldActor = { cookie: `ledgerwell_session=${legacyToken}` };
+await call("workspace", { actor: oldActor, status: 401 });
+await call("sign-in", { data: { email: legacy.email, password: oldPassword }, status: 401 });
+await call("send-sign-in-link", { data: { email: legacy.email } });
+await redeem(legacy);
+assert.equal((await call("workspace", { actor: legacy })).uid, legacy.uid);
+await call("workspace", { actor: oldActor, status: 401 });
+await call("sign-in", { data: { email: legacy.email, password: oldPassword }, status: 401 });
+console.log("Pending invitations require verified redemption. Legacy credentials lose workspace access and verified recovery preserves the UID.");
+
 const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
 const post = id => call("post", { actor: reviewer, data: { id } });
 const assertLinkedDraft = async id => {
@@ -116,7 +178,10 @@ try {
   const page = await context.newPage();
   await page.goto(origin);
   await page.getByLabel("Email").fill(reviewer.email);
-  await page.getByLabel("Password").fill(reviewer.password);
+  await page.getByRole("button", { name: "Send sign-in link" }).click();
+  await expect(page.getByRole("status")).toContainText("check your email");
+  await page.goto(origin + "/?" + new URLSearchParams({ entry: "sign-in", oobCode: await emailCode(reviewer.email) }));
+  await page.getByLabel("Email").fill(reviewer.email);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
 
   await page.getByRole("button", { name: journal.memo, exact: true }).click();
@@ -427,9 +492,9 @@ if (process.env.LEDGERWELL_VOLUME_TEST === "1") {
   }
   const reviewers = [reviewer];
   for (let i = 0; i < 9; i++) {
-    const actor = { email: `volume-${i}-${suffix}@ledgerwell.example`, password: randomUUID() + "j9#" };
-    await call("member", { actor: controller, data: { ...credentials(actor), role: "reviewer" }, status: 201 });
-    await call("sign-in", { actor, data: credentials(actor) });
+    const actor = { email: `volume-${i}-${suffix}@ledgerwell.example` };
+    await invite(actor, "reviewer");
+    await redeem(actor);
     reviewers.push(actor);
   }
   const reads = performance.now();
@@ -443,10 +508,9 @@ if (process.env.LEDGERWELL_VOLUME_TEST === "1") {
 
 const departmentReader = {
   email: process.env.LEDGERWELL_TEST_READER_EMAIL ?? `department-${suffix}@ledgerwell.example`,
-  password: process.env.LEDGERWELL_TEST_READER_PASSWORD ?? randomUUID() + "c9#",
 };
-await call("member", { actor:controller, data:{ ...credentials(departmentReader),role:"department-reader",department:"SAL" },status:201 });
-await call("sign-in",{ actor:departmentReader,data:credentials(departmentReader) });
+await invite(departmentReader, "department-reader", "SAL");
+await redeem(departmentReader);
 const scoped = await call("financial-statements?from=2026-11-01&through=2026-11-30",{ actor:departmentReader });
 assert.equal(scoped.department,"SAL");
 assert.equal(scoped.netIncome,"10000");

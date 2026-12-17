@@ -6,9 +6,12 @@ import { resolve } from "node:path";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const email = process.env.LEDGERWELL_TEST_EMAIL;
-const password = process.env.LEDGERWELL_TEST_PASSWORD;
+const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
+const project = process.env.NEANDER_AUTH_PROJECT_ID;
+const tenant = process.env.NEANDER_AUTH_TENANT_ID;
 const evidence = process.env.LEDGERWELL_TEST_EVIDENCE;
-assert.ok(origin && email && password && evidence);
+assert.ok(origin && /^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(origin) && email && evidence
+  && /^127\.0\.0\.1:\d+$/.test(emulator ?? "") && project && tenant, "Use an isolated local workspace and identity emulator");
 await mkdir(evidence, { recursive: true });
 const browser = await chromium.launch();
 const defects = [];
@@ -26,7 +29,18 @@ try {
     };
     await audit("sign-in");
     await page.getByLabel("Email").fill(email);
-    await page.getByLabel("Password").fill(password);
+    await page.getByRole("button", { name: "Send sign-in link" }).click();
+    await page.getByText(/check your email/).waitFor();
+    const mailbox = await fetch(
+      `http://${emulator}/emulator/v1/projects/${encodeURIComponent(project)}/tenants/${encodeURIComponent(tenant)}/oobCodes`,
+      { signal: AbortSignal.timeout(5000) },
+    );
+    assert.equal(mailbox.status, 200);
+    const { oobCodes } = await mailbox.json();
+    const code = oobCodes.findLast(message => message.email === email && message.requestType === "EMAIL_SIGNIN")?.oobCode;
+    assert.ok(code, "Expected a sign-in link for the browser fixture");
+    await page.goto(origin + "/?" + new URLSearchParams({ entry: "sign-in", oobCode: code }));
+    await page.getByLabel("Email").fill(email);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await page.getByText("All Journals", { exact: true }).first().waitFor();
     await audit("journals");
