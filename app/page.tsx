@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
 import { BankRules } from "./bank-rules";
-import { Aging, JournalLink, OpenItemEntry } from "./open-items";
+import { Aging, BillEntry, InvoiceEntry, JournalLink, type Supplier } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
 import { AddDepartment, DepartmentField, departmentLabel, type Department } from "./departments";
@@ -244,7 +244,7 @@ function RejectJournal({ journal, refresh }: { journal: Journal; refresh: () => 
 
 export default function Page() {
   const focusWorkspace = useRef(false);
-  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[] }>();
+  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[]; suppliers: Supplier[] }>();
   const [linkedJournal, setLinkedJournal] = useState<Journal>();
   const [journalLinkError, setJournalLinkError] = useState("");
   const [ready, setReady] = useState<boolean | null>(null);
@@ -254,17 +254,18 @@ export default function Page() {
     const member = await load<Member>("workspace");
     if (member.role === "department-reader") {
       const departments = member.department_code && member.department_name ? [{ code: member.department_code, name: member.department_name }] : [];
-      setSnapshot({ member,accounts:[],journals:[],team:[],statements:[],batches:[],departments });
+      setSnapshot({ member,accounts:[],journals:[],team:[],statements:[],batches:[],departments,suppliers:[] });
       return;
     }
-    const [accounts, journals, team, statements, batches, departments] = await Promise.all([
+    const [accounts, journals, team, statements, batches, departments, suppliers] = await Promise.all([
       load<Account[]>("accounts"), load<Journal[]>("journals"),
       member.role === "controller" ? load<MemberRow[]>("team") : Promise.resolve([]),
       load<Statement[]>("statements"),
       load<Batch[]>("journal-batches"),
       load<Department[]>("departments"),
+      load<Supplier[]>("suppliers"),
     ]);
-    setSnapshot({ member, accounts, journals, team, statements, batches, departments });
+    setSnapshot({ member, accounts, journals, team, statements, batches, departments, suppliers });
   }, []);
   useEffect(() => {
     load<{ setupRequired: boolean }>("setup-status").then(value => setReady(value.setupRequired)).catch(() => setReady(false));
@@ -312,7 +313,7 @@ export default function Page() {
     }} />}
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
-  const { member, accounts, journals, team, statements, batches, departments } = snapshot;
+  const { member, accounts, journals, team, statements, batches, departments, suppliers } = snapshot;
   const accountPage = { id: "account", label: "Your account", title: "Your account", icon: "settings" as const,
     content: <WorkspaceForm label="Sign out" onSubmit={async () => {
       await load("sign-out", {});
@@ -438,9 +439,9 @@ export default function Page() {
       { id: "payables", label: "Payables", title: "Payables aging", icon: "chart",
         content: <Aging kind="payable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
       { id: "new-invoice", label: "New invoice", title: "New invoice", icon: "plus",
-        content: <OpenItemEntry kind="receivable" accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
+        content: <InvoiceEntry accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
       { id: "new-bill", label: "New bill", title: "New bill", icon: "plus",
-        content: <OpenItemEntry kind="payable" accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
+        content: <BillEntry accounts={accounts} departments={departments} suppliers={suppliers} load={load} refresh={refresh} /> },
       ...(member.role !== "preparer" ? [{ id: "tax", label: "US tax handoff", title: "US tax handoff", icon: "folder" as const,
         content: <TaxHandoff load={load} money={amount} /> }] : []),
       ...(canClose ? [

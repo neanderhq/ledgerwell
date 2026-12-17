@@ -276,6 +276,84 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   return { id, invoices };
 }
 
+export async function checkStructuredBills(request, { controller, preparer, reviewer }, saveInBrowser) {
+  const suffix = randomUUID().slice(0, 8);
+  const supplier = "Fictional office supplier " + suffix;
+  const invoiceDate = "2026-09-15", postingDate = "2026-11-02", asOf = "2026-11-16";
+  const reference = "BILL-" + suffix, secondReference = reference + "-2";
+  const lines = [
+    { account: "6100", amount: "20.01", department: "OPS" },
+    { account: "5000", amount: "15.09", department: null },
+  ];
+  const first = { id: randomUUID(), kind: "payable", counterparty: supplier, reference, invoiceDate, postingDate, termsDays: 60, lines };
+  const read = action => request(action, { actor: reviewer });
+  const create = (data, status = 201, actor = preparer) => request("open-item", { actor, data, status });
+  const aging = date => read("open-items?date=" + date);
+  const findSupplier = async () => {
+    const matches = (await read("suppliers")).filter(row => row.name === supplier);
+    assert.equal(matches.length, 1, "Both drafts use one saved supplier");
+    return matches[0];
+  };
+
+  await create({ ...first, postingDate: invoiceDate }, 409);
+  await create({ ...first, supplierId: randomUUID() }, 400);
+  await create({ ...first, termsDays: -1 }, 400);
+  await create({ ...first, termsDays: 60, due: "2026-11-14" }, 400);
+  await create({ ...first, lines: [lines[0], { ...lines[1], account: "2000" }] }, 400);
+  await create({ ...first, lines: [lines[0], { ...lines[1], department: "MISSING" }] }, 400);
+  assert.equal((await read("suppliers")).some(row => row.name === supplier), false, "Failed drafts do not create a supplier");
+
+  if (saveInBrowser) await saveInBrowser({ supplier, first, secondReference, asOf });
+  else {
+    await create(first, 201, reviewer);
+    const savedSupplier = await findSupplier();
+    await create({ ...first, id: randomUUID(), reference: secondReference, counterparty: undefined,
+      supplierId: savedSupplier.id, termsDays: undefined, due: "2026-11-25", lines: [lines[1]] });
+  }
+  const savedSupplier = await findSupplier();
+  const drafts = await aging(asOf);
+  const saved = drafts.find(row => row.reference === reference);
+  const second = drafts.find(row => row.reference === secondReference);
+  assert(saved && second, "Both bills are saved");
+  assert.deepEqual([saved.supplier_id, second.supplier_id], [savedSupplier.id, savedSupplier.id]);
+  assert.deepEqual([second.due_on, second.terms_days], ["2026-11-25", null]);
+  assert.equal(saved.posted, false);
+  assert(!(await aging("2026-11-01")).some(row => row.id === saved.id));
+  const payable = async date => BigInt((await read("trial-balance?date=" + date)).find(row => row.code === "2000").cents);
+  const priorGL = await payable("2026-11-01"), beforePost = await payable(postingDate);
+
+  const retry = { ...first, id: saved.id, counterparty: undefined, supplierId: savedSupplier.id };
+  const author = saveInBrowser ? preparer : reviewer;
+  await create(retry, 201, author);
+  await create({ ...retry, invoiceDate: "2026-09-14", termsDays: 61 }, 409, author);
+  await create({ ...retry, id: randomUUID() }, 409, author);
+  const journal = await read("journal?id=" + saved.id);
+  assert.equal(journal.book_date, postingDate);
+  assert.deepEqual(journal.lines, [
+    { account: "2000", cents: "-3510", department: null },
+    { account: "6100", cents: "2001", department: "OPS" },
+    { account: "5000", cents: "1509", department: null },
+  ]);
+  const data = { id: saved.id };
+  await request("post", { actor: author, data, status: 403 });
+  const poster = saveInBrowser ? reviewer : controller;
+  await request("post", { actor: poster, data });
+  assert.equal(await payable("2026-11-01"), priorGL);
+  assert.equal(await payable(postingDate), beforePost - 3510n, "AP changes on the GL posting date");
+  const posted = (await aging(asOf)).find(row => row.id === saved.id);
+  assert.deepEqual(
+    [posted.posted, posted.invoice_on, posted.posting_on, posted.due_on, posted.terms_days,
+      posted.age_days, posted.days_to_due, posted.outstanding_cents],
+    [true, invoiceDate, postingDate, "2026-11-14", 60, 62, -2, "3510"],
+  );
+  assert(!(await aging("2026-11-01")).some(row => row.id === saved.id), "Posted bill is excluded before its GL date");
+  const credit = { id: randomUUID(), item: saved.id, kind: "credit", date: asOf, account: "5000", amount: "5" };
+  await request("settlement", { actor: reviewer, data: credit, status: 201 });
+  assert.equal((await read("journal?id=" + credit.id)).lines[1].department, null);
+  await request("post", { actor: reviewer, data: { id: credit.id }, status: 403 });
+  return { reference, asOf };
+}
+
 async function certify() {
   const configured = new URL(process.env.NEANDER_CERTIFICATION_ORIGIN ?? "");
   const origin = configured.origin;
@@ -462,17 +540,19 @@ async function certify() {
   const runBrowser = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE
     ? (await import(browserPath)).checkHostedPayout : undefined;
   const actors = { controller, preparer, reviewer };
-  let ach;
+  let ach, bills;
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
+  const runBills = async saveInBrowser => bills = await checkStructuredBills(request, actors, saveInBrowser);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch });
+      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch, runBills });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
   ach ??= await runAch();
+  bills ??= await runBills();
 
   await request("sign-out", { actor: reviewer, data: {} });
   await request("workspace", { actor: reviewer, status: 401 });
@@ -480,7 +560,7 @@ async function certify() {
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links" },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. Bill " + bills.reference + " verified a reusable supplier, balanced expense lines, independent posting, separate GL date, and terms-based aging." },
   }));
 }
 

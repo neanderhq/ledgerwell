@@ -11,10 +11,13 @@ import { Field, WorkspaceForm } from "./forms";
 
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
+export type Supplier = { id: string; name: string };
 type Item = {
   id: string; kind: "receivable" | "payable"; counterparty: string; reference: string;
   due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean;
+  invoice_on: string | null; posting_on: string; age_days: number | null;
 };
+type EntryProps = { accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void> };
 const today = () => new Date().toISOString().slice(0, 10);
 
 export function JournalLink({ id, children }: { id: string; children: ReactNode }) {
@@ -36,19 +39,16 @@ function AccountField({ id, choices }: { id: string; choices: Account[] }) {
   </div>;
 }
 
-export function OpenItemEntry({ kind, accounts, departments, load, refresh }: { kind: Item["kind"]; accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void> }) {
+export function InvoiceEntry({ accounts, departments, load, refresh }: EntryProps) {
   const [id, setId] = useState("");
   const [saved, setSaved] = useState(0);
   const [includeTax, setIncludeTax] = useState(false);
-  const receivable = kind === "receivable";
-  const document = receivable ? "invoice" : "bill";
-  return <WorkspaceForm key={saved} label={`Save ${document} draft`} onSubmit={async data => {
+  return <WorkspaceForm key={saved} label="Save invoice draft" onSubmit={async data => {
     const itemId = id || crypto.randomUUID();
     setId(itemId);
     await load("open-item", {
-      ...Object.fromEntries(data), kind, id: itemId,
+      ...Object.fromEntries(data), kind: "receivable", id: itemId,
       department: data.get("department") === "all" ? null : data.get("department"),
-      reportingVendor: data.get("reporting-vendor") === "on",
       tax: includeTax ? {
         jurisdiction: data.get("tax-jurisdiction"), reference: data.get("tax-reference"),
         taxable: data.get("taxable"), charged: data.get("tax-charged"),
@@ -60,28 +60,106 @@ export function OpenItemEntry({ kind, accounts, departments, load, refresh }: { 
     setSaved(index => index + 1);
   }}>
     {saved > 0 && <p role="status" className="text-sm">Draft saved. It will appear in aging after a reviewer posts the journal.</p>}
-    <Field id="counterparty" label={receivable ? "Customer" : "Supplier"} />
-    <Field id="reference" label={receivable ? "Invoice reference" : "Bill reference"} />
+    <Field id="counterparty" label="Customer" />
+    <Field id="reference" label="Invoice reference" />
     <div className="grid gap-4 sm:grid-cols-2">
       <Field id="date" label="Document date" type="date" initial={today()} />
       <Field id="due" label="Due date" type="date" initial={today()} />
-      <Field id="amount" label={receivable ? "Subtotal before tax (USD)" : "Amount (USD)"} />
+      <Field id="amount" label="Subtotal before tax (USD)" />
       <DepartmentField id="department" departments={departments} />
-      <AccountField id="account" choices={accounts.filter(row => row.kind === (receivable ? "income" : "expense") && !row.bank_account)} />
+      <AccountField id="account" choices={accounts.filter(row => row.kind === "income" && !row.bank_account)} />
     </div>
-    {receivable ? <>
-      <Label htmlFor="include-tax" className="min-h-11 w-fit">
-        <Checkbox id="include-tax" checked={includeTax} onCheckedChange={value => setIncludeTax(value === true)} /> Record sales tax from billing provider
-      </Label>
-      {includeTax && <div className="grid gap-4 sm:grid-cols-2">
-        <Field id="tax-jurisdiction" label="Source jurisdiction" />
-        <Field id="tax-reference" label="Billing provider reference" />
-        <Field id="taxable" label="Taxable subtotal (USD)" />
-        <Field id="tax-charged" label="Tax charged (USD)" />
-      </div>}
-    </> : <Label htmlFor="reporting-vendor" className="min-h-11 w-fit">
+    <Label htmlFor="include-tax" className="min-h-11 w-fit">
+      <Checkbox id="include-tax" checked={includeTax} onCheckedChange={value => setIncludeTax(value === true)} /> Record sales tax from billing provider
+    </Label>
+    {includeTax && <div className="grid gap-4 sm:grid-cols-2">
+      <Field id="tax-jurisdiction" label="Source jurisdiction" />
+      <Field id="tax-reference" label="Billing provider reference" />
+      <Field id="taxable" label="Taxable subtotal (USD)" />
+      <Field id="tax-charged" label="Tax charged (USD)" />
+    </div>}
+  </WorkspaceForm>;
+}
+
+export function BillEntry({ accounts, departments, suppliers, load, refresh }: EntryProps & { suppliers: Supplier[] }) {
+  const id = useRef("");
+  const nextLine = useRef(1);
+  const [lines, setLines] = useState([0]);
+  const [saved, setSaved] = useState(0);
+  const [supplier, setSupplier] = useState("");
+  const [dueMethod, setDueMethod] = useState("date");
+  const supplierChoice = supplier || (suppliers.length ? "" : "new");
+  const expenses = accounts.filter(account => account.kind === "expense" && !account.bank_account);
+  return <WorkspaceForm key={saved} label="Save bill draft" onSubmit={async data => {
+    id.current ||= crypto.randomUUID();
+    await load("open-item", {
+      id: id.current, kind: "payable", reference: data.get("bill-reference"),
+      ...(supplierChoice === "new" ? { counterparty: data.get("supplier-name") } : { supplierId: supplierChoice }),
+      invoiceDate: data.get("invoice-date"), postingDate: data.get("posting-date"),
+      ...(dueMethod === "terms" ? { termsDays: Number(data.get("terms-days")) } : { due: data.get("due") }),
+      lines: lines.map(line => ({
+        account: data.get(`account-${line}`), amount: data.get(`amount-${line}`),
+        department: data.get(`department-${line}`) === "all" ? null : data.get(`department-${line}`),
+      })),
+      reportingVendor: data.get("reporting-vendor") === "on",
+    });
+    await refresh();
+    id.current = "";
+    nextLine.current = 1;
+    setLines([0]);
+    setSupplier("");
+    setDueMethod("date");
+    setSaved(value => value + 1);
+  }}>
+    {saved > 0 && <p role="status" className="text-sm">Draft saved. It will appear in aging after a reviewer posts the journal.</p>}
+    <div className="grid min-w-0 gap-2">
+      <Label htmlFor="bill-supplier">Supplier</Label>
+      <Select name="supplier" required value={supplierChoice} onValueChange={setSupplier}>
+        <SelectTrigger id="bill-supplier" className="min-h-11 w-full"><SelectValue placeholder="Choose supplier" /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="new" className="min-h-11">Add new supplier</SelectItem>
+          {suppliers.map(item => <SelectItem key={item.id} value={item.id} className="min-h-11">{item.name}</SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+    {supplierChoice === "new" && <Field id="supplier-name" label="New supplier name" />}
+    <Field id="bill-reference" label="Bill reference" />
+    <div className="grid gap-4 sm:grid-cols-2">
+      <Field id="invoice-date" label="Invoice date" type="date" initial={today()} />
+      <Field id="posting-date" label="GL posting date" type="date" initial={today()} />
+      <div className="grid gap-2">
+        <Label htmlFor="due-method">Due date method</Label>
+        <Select value={dueMethod} onValueChange={setDueMethod}>
+          <SelectTrigger id="due-method" className="min-h-11 w-full"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="date" className="min-h-11">Enter due date</SelectItem>
+            <SelectItem value="terms" className="min-h-11">Use payment terms</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+      {dueMethod === "terms" ? <div className="grid gap-2">
+        <Label htmlFor="terms-days">Days after invoice date</Label>
+        <Input id="terms-days" name="terms-days" type="number" min={0} max={365} step={1} required defaultValue={30} className="min-h-11" />
+      </div> : <Field id="due" label="Due date" type="date" initial={today()} />}
+    </div>
+    <fieldset className="grid min-w-0 gap-3">
+      <legend className="mb-2 text-sm font-semibold">Expense lines</legend>
+      {lines.map((line, index) => <fieldset key={line} className="grid min-w-0 gap-3 rounded-md border p-3 sm:grid-cols-2">
+        <legend className="px-1 text-sm">Line {index + 1}</legend>
+        <AccountField id={`account-${line}`} choices={expenses} />
+        <Field id={`amount-${line}`} label="Amount (USD)" />
+        <DepartmentField id={`department-${line}`} departments={departments} emptyLabel="Unassigned" />
+        {lines.length > 1 && <Button type="button" variant="outline" className="min-h-11 w-fit self-end"
+          aria-label={`Remove expense line ${index + 1}`} onClick={() => setLines(current => current.filter(value => value !== line))}>Remove</Button>}
+      </fieldset>)}
+      {lines.length < 99 && <Button type="button" variant="outline" className="min-h-11 w-fit" onClick={() => {
+        const line = nextLine.current++;
+        setLines(current => [...current, line]);
+      }}>Add expense line</Button>}
+    </fieldset>
+    <Label htmlFor="reporting-vendor" className="min-h-11 w-fit">
       <Checkbox id="reporting-vendor" name="reporting-vendor" /> Include in contractor payment review
-    </Label>}
+    </Label>
   </WorkspaceForm>;
 }
 
@@ -206,6 +284,10 @@ export function Aging({ kind, accounts, load, refresh, money }: {
         <ul className="grid divide-y">{rows.map(row => <li key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
           <div className="min-w-0">
             <p className="font-medium wrap-anywhere">{row.counterparty} · {row.reference}</p>
+            {row.invoice_on && <p className="text-sm text-muted-foreground">
+              Invoice {row.invoice_on} · GL date {row.posting_on}
+              {row.posted && row.age_days !== null && row.age_days >= 0 && ` · Age ${row.age_days} ${row.age_days === 1 ? "day" : "days"}`}
+            </p>}
             <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
           </div>
           {row.posted && <Button variant="outline" className="min-h-11" onClick={event => { trigger.current = event.currentTarget; setId(""); setSelected(row); }}>Record settlement</Button>}

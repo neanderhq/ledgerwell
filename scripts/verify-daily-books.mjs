@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch, checkStructuredBills } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney, structuredBillJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -595,6 +595,14 @@ try {
   console.log("Saved Bank Rule reused across two CSV statement periods with visible discrepancies, ambiguity and separate approval.");
   await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
     save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
+  await structuredBillJourney(page, (name, result) => assert.equal(result, true, name),
+    save => checkStructuredBills(call, { controller, preparer, reviewer }, save), preparer.cookie, reviewer.cookie);
+  if (!manualPhone) {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await structuredBillJourney(page, (name, result) => assert.equal(result, true, name),
+      save => checkStructuredBills(call, { controller, preparer, reviewer }, save), preparer.cookie, reviewer.cookie);
+  }
+  console.log("Structured bills reused a supplier, balanced two expense lines, required independent posting, and aged from invoice terms.");
 } finally {
   await manualBrowser.close();
 }

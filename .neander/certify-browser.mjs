@@ -204,7 +204,64 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch }) {
+export async function structuredBillJourney(page, check, runBills, preparerCookie, reviewerCookie) {
+  async function openSection(name) {
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    const section = page.getByRole("button", { name, exact: true });
+    await navigation.or(section).first().waitFor();
+    if (await navigation.isVisible()) await navigation.click();
+    await section.click();
+  }
+  async function choose(scope, name, option) {
+    await scope.getByRole("combobox", { name, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: typeof option === "string" }).click();
+  }
+  async function expense(index, { account, amount, department }) {
+    const row = page.getByRole("group", { name: "Line " + index, exact: true });
+    await choose(row, "Account", new RegExp("^" + account + " · "));
+    await row.getByLabel("Amount (USD)", { exact: true }).fill(amount);
+    if (department) await choose(row, "Department", "Operations");
+    else assert.match(await row.getByRole("combobox", { name: "Department" }).innerText(), /Unassigned/);
+  }
+
+  await asActor(page, preparerCookie, "/");
+  const { reference, asOf } = await runBills(async ({ supplier, first, secondReference }) => {
+    await openSection("New bill");
+    await choose(page, "Supplier", "Add new supplier");
+    await page.getByLabel("New supplier name", { exact: true }).fill(supplier);
+    await page.getByLabel("Bill reference", { exact: true }).fill(first.reference);
+    await page.getByLabel("Invoice date", { exact: true }).fill(first.invoiceDate);
+    await page.getByLabel("GL posting date", { exact: true }).fill(first.postingDate);
+    await choose(page, "Due date method", "Use payment terms");
+    await page.getByLabel("Days after invoice date", { exact: true }).fill(String(first.termsDays));
+    await expense(1, first.lines[0]);
+    await page.getByRole("button", { name: "Add expense line" }).click();
+    await expense(2, first.lines[1]);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    check("structured-bill-lines-fit-viewport", true);
+    const save = page.getByRole("button", { name: "Save bill draft" });
+    await save.click();
+    await page.getByText(/Draft saved\. It will appear in aging/).waitFor();
+    await choose(page, "Supplier", supplier);
+    await page.getByLabel("Bill reference", { exact: true }).fill(secondReference);
+    await page.getByLabel("Invoice date", { exact: true }).fill(first.invoiceDate);
+    await page.getByLabel("GL posting date", { exact: true }).fill(first.postingDate);
+    await page.getByLabel("Due date", { exact: true }).fill("2026-11-25");
+    await expense(1, first.lines[1]);
+    await save.click();
+    await page.waitForFunction(() => document.querySelector("#bill-reference")?.value === "");
+  });
+  await asActor(page, reviewerCookie, "/");
+  await openSection("Payables");
+  await page.getByLabel("As of", { exact: true }).fill(asOf);
+  await page.getByRole("button", { name: "Show aging", exact: true }).click();
+  const row = page.getByRole("listitem").filter({ has: page.getByText(new RegExp(" · " + reference + "$")) });
+  await row.getByText(/Invoice 2026-09-15 · GL date 2026-11-02 · Age 62 days/).waitFor();
+  await row.getByText("Due 2026-11-14 · $35.10 outstanding", { exact: true }).waitFor();
+  check("structured-bills-reuse-supplier-and-age-from-invoice-date", true);
+}
+
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runBills }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
@@ -212,5 +269,6 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await achBatchJourney(page, check, runAch, cookie);
+    await structuredBillJourney(page, check, runBills, cookie, reviewerCookie);
   });
 }
