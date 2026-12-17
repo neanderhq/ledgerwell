@@ -61,9 +61,9 @@ function amount(value: string) {
 function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> }) {
   const [rows, setRows] = useState([0, 1]);
   const [next, setNext] = useState(2);
-  const [version, setVersion] = useState(0);
+  const [savedId, setSavedId] = useState("");
   const [id, setId] = useState("");
-  return <WorkspaceForm key={version} label="Save draft" onSubmit={async data => {
+  return <WorkspaceForm key={savedId} label="Save draft" onSubmit={async data => {
     const journalId = id || crypto.randomUUID();
     setId(journalId);
     await load("draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
@@ -73,9 +73,12 @@ function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; de
     setId("");
     setRows([0, 1]);
     setNext(2);
-    setVersion(value => value + 1);
+    setSavedId(journalId);
   }}>
-    {version > 0 && <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>}
+    {savedId && <div>
+      <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>
+      <JournalLink id={savedId}>Open journal</JournalLink>
+    </div>}
     <Field id="date" label="Journal date" type="date" initial={today()} />
     <Field id="memo" label="Memo" />
     <fieldset className="grid gap-3">
@@ -335,8 +338,9 @@ export default function Page() {
   const visibleJournals = linkedJournal && !journals.some(journal => journal.id === linkedJournal.id)
     ? [...journals, linkedJournal] : journals;
   const records: FrameworkRecord[] = visibleJournals.map(entry => {
-    const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
-    const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
+    const pending = !entry.rejected_at && !entry.posted_at;
+    const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Pending review";
+    const canReview = pending && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
     const canReject = canReview && (entry.standalone || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
     const debit = amount(String(entry.lines.reduce((total, line) => total + (BigInt(line.cents) > 0n ? BigInt(line.cents) : 0n), 0n)));
     return {
@@ -348,6 +352,11 @@ export default function Page() {
         primaryAction: canReview && !entry.batch_id ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
         sections: [
+          ...(pending ? [{ id: "posting", title: "Posting", content: <p className="text-sm text-muted-foreground">
+            {entry.batch_id ? "This draft is pending review. A separate reviewer must post the journal batch." :
+              canReview ? "Review the draft below, then choose Post journal." :
+                "This draft is pending review. Ask a separate reviewer to open this journal and choose Post journal."}
+          </p> }] : []),
           ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
           ...(entry.allocations?.length ? [{ id: "allocations", title: "ACH allocations", content:
             <ul className="grid divide-y">{entry.allocations.map(item => <li key={item.id}
@@ -364,7 +373,7 @@ export default function Page() {
             <TableCell className="text-right tabular-nums">{amount(line.cents)}</TableCell>
           </TableRow>)}</TableBody>
         </Table> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
-          allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
+          allowUpload={pending && (member.uid === entry.created_by || member.role === "controller")} /> },
         ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
     };

@@ -150,12 +150,16 @@ export async function manualStatementFixtures(request, { controller, preparer, r
   ]) {
     const name = "Fictional June " + kind;
     await request("account", { actor: controller, data: { code: account, name, kind, bankAccount: true }, status: 201 });
-    const posted = async (day, memo, cash, offset) => {
+    const draft = async (day, memo, cash, offset, actor = preparer) => {
       const id = randomUUID();
       const inverse = cash.startsWith("-") ? cash.slice(1) : "-" + cash;
-      await request("draft", { actor: preparer, data: {
+      await request("draft", { actor, data: {
         id, memo, date: day, lines: [{ account, amount: cash }, { account: offset, amount: inverse }],
       }, status: 201 });
+      return id;
+    };
+    const posted = async (day, memo, cash, offset) => {
+      const id = await draft(day, memo, cash, offset);
       await request("post", { actor: reviewer, data: { id } });
       return id;
     };
@@ -164,7 +168,7 @@ export async function manualStatementFixtures(request, { controller, preparer, r
     await posted("2027-06-11", alternate, amount, "3000");
     const feeMemo = name + " correcting fee";
     fixtures.push({
-      name, kind, candidate, alternate, feeMemo, closing,
+      account, name, kind, candidate, alternate, feeMemo, fee, closing,
       csv: "reference,date,description,amount\nmatch,2027-06-10,Supported CSV match," + amount
         + "\nfee,2027-06-16,Unposted fee exception," + fee,
       async state() {
@@ -174,7 +178,11 @@ export async function manualStatementFixtures(request, { controller, preparer, r
         return request("statement?id=" + statement.id, { actor: reviewer }).then(detail => ({ statement, detail }));
       },
       matchedJournal,
-      postFee: () => posted("2027-06-16", feeMemo, fee, "6107"),
+      async draftOther(memo) {
+        const id = await draft("2027-06-16", memo, "-1", "6107", reviewer);
+        await request("post", { actor: reviewer, data: { id }, status: 403 });
+      },
+      available: id => request("bank-candidates?id=" + id + "&reference=fee", { actor: preparer }),
       report: id => request("reconciliation-report?id=" + id, { actor: reviewer }),
     });
   }

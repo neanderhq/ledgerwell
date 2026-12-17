@@ -581,15 +581,43 @@ try {
 console.log("Saved close, next-period clearing, private export and as-of journal drill-down passed.");
 
 const manualFixtures = await manualStatementFixtures(call, { controller, preparer, reviewer });
+// The hosted setup admits one company. Seed a second one only in CI's disposable database.
+const otherBooks = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+const foreignWorkspace = randomUUID();
+const foreignJournal = randomUUID();
+const foreignPreparer = randomUUID();
+const foreignReviewer = randomUUID();
+const [bankFixture] = manualFixtures;
+await otherBooks.connect();
+try {
+  await otherBooks.query("insert into workspaces (id,name) values ($1,'Fictional Other Company')", [foreignWorkspace]);
+  await otherBooks.query(`insert into members (workspace_id,uid,email,role) values
+    ($1,$2,'preparer@other.example','preparer'),($1,$3,'reviewer@other.example','reviewer')`,
+  [foreignWorkspace, foreignPreparer, foreignReviewer]);
+  await otherBooks.query(`insert into accounts (workspace_id,code,name,kind,bank_account) values
+    ($1,$2,'Other operating cash','asset',true),($1,'6107','Other processing fees','expense',false)`,
+  [foreignWorkspace, bankFixture.account]);
+  await otherBooks.query(`insert into journals (workspace_id,id,book_date,memo,created_by,posted_by,posted_at)
+    values ($1,$2,'2027-06-16','Other company cash fixture',$3,$4,now())`,
+  [foreignWorkspace, foreignJournal, foreignPreparer, foreignReviewer]);
+  await otherBooks.query(`insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents)
+    values ($1,$2,1,$3,$4::bigint),($1,$2,2,'6107',-($4::bigint))`,
+  [foreignWorkspace, foreignJournal, bankFixture.account, Number(bankFixture.fee) * 100]);
+} finally {
+  await otherBooks.end();
+}
+await call("journal?id=" + foreignJournal, { actor: preparer, status: 404 });
 const manualPhone = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE === "iphone-webkit";
 const manualBrowser = await (manualPhone ? webkit : chromium).launch();
 try {
   const page = await manualBrowser.newPage({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
   await page.goto("/");
   for (const fixture of manualFixtures) {
+    if (!manualPhone) await page.setViewportSize(fixture.kind === "asset" ? { width: 1440, height: 900 } : { width: 375, height: 812 });
     await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
-    console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
+    console.log(`Verified ${fixture.kind} CSV, posting handoff, scoped matching, reviewer close and journal drill-down.`);
   }
+  if (!manualPhone) await page.setViewportSize({ width: 1280, height: 720 });
   const bankRules = await bankRuleFixtures(call, { controller, preparer, reviewer });
   await bankRuleJourney(page, (name, result) => assert.equal(result, true, name), bankRules, controller.cookie, preparer.cookie);
   console.log("Saved Bank Rule reused across two CSV statement periods with visible discrepancies, ambiguity and separate approval.");
