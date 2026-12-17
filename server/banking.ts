@@ -145,8 +145,7 @@ async function bankCandidates(member: Member, id: string, reference: string, bil
      where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3 and sl.journal_id is null
        and ($4::text is null or payment.searched)
        and (category.id is null or category.id=j.id)
-       and not exists (select 1 from statement_lines owner where owner.workspace_id=j.workspace_id
-         and owner.categorization_journal_id=j.id and (owner.statement_id,owner.reference)<>(sl.statement_id,sl.reference))
+       and (not j.bank_categorization or category.id=j.id)
        and not exists (select 1 from statement_lines matched where matched.workspace_id=l.workspace_id and matched.journal_id=l.journal_id and matched.journal_line_no=l.line_no)
        and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
          and used.journal_id=l.journal_id and used.line_no=l.line_no)
@@ -204,6 +203,8 @@ export async function categorizeBankLine(member: Member, input: Record<string, u
     ] };
     await insertDraft(client, member, entry);
     if (!line.categorization_id) {
+      await client.query("update journals set bank_categorization=true where workspace_id=$1 and id=$2",
+        [member.workspace_id, journal]);
       await client.query("update statement_lines set categorization_journal_id=$4 where workspace_id=$1 and statement_id=$2 and reference=$3",
         [member.workspace_id, id, reference, journal]);
       await client.query("update bank_statements set match_revision=match_revision+1 where workspace_id=$1 and id=$2",
@@ -272,8 +273,7 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
            and category.rejected_at is null
          where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3
            and (category.id is null or (category.id=j.id and not $7::boolean))
-           and not exists (select 1 from statement_lines owner where owner.workspace_id=j.workspace_id
-             and owner.categorization_journal_id=j.id and (owner.statement_id,owner.reference)<>(sl.statement_id,sl.reference))
+           and (not j.bank_categorization or category.id=j.id)
            and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
              and used.journal_id=l.journal_id and used.line_no=l.line_no)
            and not exists (select 1 from statement_lines other where other.workspace_id=l.workspace_id and other.journal_id=l.journal_id

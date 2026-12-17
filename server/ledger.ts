@@ -114,13 +114,50 @@ export async function draft(member: Member, body: Record<string, unknown>) {
   return { id: entry.id };
 }
 
+async function competingBankPosting(client: PoolClient, workspace: string, id: string) {
+  const { rowCount } = await client.query(
+    `select 1 from statement_lines sl
+     join bank_statements s on s.workspace_id=sl.workspace_id and s.id=sl.statement_id
+     join journals category on category.workspace_id=sl.workspace_id and category.id=sl.categorization_journal_id
+     join journal_lines cash on cash.workspace_id=sl.workspace_id and cash.account_code=sl.account_code
+       and cash.amount_cents=sl.amount_cents
+     join journals payment on payment.workspace_id=cash.workspace_id and payment.id=cash.journal_id
+       and payment.book_date<=s.ends_on
+     join item_settlements p on p.workspace_id=payment.workspace_id and p.id=payment.id and p.kind='payment'
+     join open_items bill on bill.workspace_id=p.workspace_id and bill.id=p.item_id and bill.kind='payable'
+       and lower(bill.reference)=lower(sl.reference)
+     where sl.workspace_id=$1 and category.rejected_at is null
+       and ((category.id=$2 and payment.posted_at is not null) or (payment.id=$2 and category.posted_at is not null))
+       and not exists (select 1 from journals reversal where reversal.workspace_id=category.workspace_id
+         and reversal.reverses=category.id and reversal.posted_at is not null)
+     limit 1`, [workspace, id]);
+  return Boolean(rowCount);
+}
+
+async function reopenReversedCategorization(client: PoolClient, member: Member, source: string) {
+  const { rows: [line] } = await client.query<{ statement_id: string; reference: string }>(
+    `update statement_lines sl set categorization_journal_id=null,
+       journal_id=case when sl.journal_id=$2 then null else sl.journal_id end,
+       journal_line_no=case when sl.journal_id=$2 then null else sl.journal_line_no end
+     from bank_statements s where sl.workspace_id=$1 and sl.categorization_journal_id=$2
+       and s.workspace_id=sl.workspace_id and s.id=sl.statement_id and s.reconciled_at is null
+     returning sl.statement_id,sl.reference`, [member.workspace_id, source]);
+  if (!line) return;
+  await client.query("update bank_statements set match_revision=match_revision+1 where workspace_id=$1 and id=$2",
+    [member.workspace_id, line.statement_id]);
+  await audit(client, member, "statement.categorization-reversed", line.statement_id + "/" + line.reference);
+}
+
 export async function post(member: Member, input: unknown) {
   if (member.role === "preparer") throw new Problem(403, "A reviewer must post the journal.");
   const id = uuid(input);
   return transaction(async (client) => {
     const lock = await requireOpen(client, member);
     const saved = await client.query(
-      `select book_date::text, created_by, posted_at, posted_by, reverses, rejected_at from journals where workspace_id=$1 and id=$2`,
+      `select j.book_date::text,j.created_by,j.posted_at,j.posted_by,j.reverses,j.rejected_at,j.bank_categorization,
+         exists (select 1 from item_settlements p join open_items i on i.workspace_id=p.workspace_id and i.id=p.item_id
+           where p.workspace_id=j.workspace_id and p.id=j.id and p.kind='payment' and i.kind='payable') as bill_payment
+       from journals j where j.workspace_id=$1 and j.id=$2`,
       [member.workspace_id, id]);
     const entry = saved.rows[0];
     if (!entry) throw new Problem(404, "Journal unavailable.");
@@ -135,11 +172,17 @@ export async function post(member: Member, input: unknown) {
     }
     if (lock && entry.book_date <= lock) throw new Problem(409, "This period is locked.");
     if (entry.reverses) await requirePayoutReversalDate(client, member, entry.reverses, entry.book_date);
+    if ((entry.bank_categorization || entry.bill_payment) && await competingBankPosting(client, member.workspace_id, id)) {
+      throw new Problem(409, entry.bank_categorization
+        ? "A bill payment is already posted for this bank reference. Reject this draft and match the posted payment."
+        : "A bank categorization is already posted for this bill reference. Reverse the categorization before posting the payment.");
+    }
     const balance = await client.query(
       "select count(*)::int as lines, coalesce(sum(amount_cents),0)::text as net from journal_lines where workspace_id=$1 and journal_id=$2",
       [member.workspace_id, id]);
     if (balance.rows[0].lines < 2 || balance.rows[0].net !== "0") throw new Problem(409, "The journal does not balance.");
     await client.query("update journals set posted_by=$3,posted_at=now() where workspace_id=$1 and id=$2", [member.workspace_id, id, member.uid]);
+    if (entry.reverses) await reopenReversedCategorization(client, member, entry.reverses);
     await audit(client, member, "journal.posted", id);
     return { id };
   });

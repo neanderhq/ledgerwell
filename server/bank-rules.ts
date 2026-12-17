@@ -88,11 +88,11 @@ export async function bankRulePreview(member: Member, value: unknown, client?: P
           select l.journal_id,l.line_no,j.memo,j.book_date
           from journal_lines l join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id
           where l.workspace_id=e.workspace_id and l.account_code=e.account_code and l.amount_cents=e.amount_cents
-            and j.posted_at is not null and j.book_date<=e.ends_on
+            and j.posted_at is not null and j.book_date<=e.ends_on and not j.bank_categorization
             and abs(j.book_date-e.bank_date)<=e.date_window
             and lower(regexp_replace(btrim(j.memo),'[[:space:]]+',' ','g'))=e.journal_text
             and not exists (select 1 from statement_lines used where used.workspace_id=l.workspace_id
-              and (used.categorization_journal_id=l.journal_id or (used.journal_id=l.journal_id and used.journal_line_no=l.line_no)))
+              and used.journal_id=l.journal_id and used.journal_line_no=l.line_no)
             and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
               and used.journal_id=l.journal_id and used.line_no=l.line_no)
           order by l.journal_id,l.line_no limit 2

@@ -24,7 +24,7 @@ async function clearingAccount(connection: Connection, member: Member, match: Pa
        and cash.account_code=sl.account_code and cash.amount_cents=sl.amount_cents
      join accounts bank on bank.workspace_id=cash.workspace_id and bank.code=cash.account_code and bank.kind='asset'
      join journals j on j.workspace_id=cash.workspace_id and j.id=cash.journal_id
-       and j.posted_at is not null and j.book_date<=s.ends_on and j.reverses is null
+       and j.posted_at is not null and j.book_date<=s.ends_on and j.reverses is null and not j.bank_categorization
      join journal_lines offset_line on offset_line.workspace_id=j.workspace_id and offset_line.journal_id=j.id
        and offset_line.amount_cents=-cash.amount_cents
      join accounts account on account.workspace_id=offset_line.workspace_id and account.code=offset_line.account_code
@@ -44,9 +44,7 @@ const sourceQuery = `select l.journal_id as id,l.line_no,j.memo,j.book_date::tex
   from journal_lines l
   join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id
   where l.workspace_id=$1 and l.account_code=$2 and j.book_date<=$3 and l.journal_id<>$4
-    and j.posted_at is not null and j.reverses is null
-    and not exists (select 1 from statement_lines categorized where categorized.workspace_id=j.workspace_id
-       and categorized.categorization_journal_id=j.id)
+    and j.posted_at is not null and j.reverses is null and not j.bank_categorization
     and not exists (select 1 from journals reversal where reversal.workspace_id=j.workspace_id and reversal.reverses=j.id
        and reversal.posted_at is not null and reversal.book_date<=$3)
     and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
