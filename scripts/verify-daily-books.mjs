@@ -6,7 +6,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
 import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
+import { payoutBrowserJourney, manualStatementJourneys, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -342,8 +342,11 @@ const bank = {
   csv: 'reference,date,description,amount\nrcpt-901,2026-09-16,"Receipt, Arbor",200.00\npmt-410,2026-09-19,Vendor payment,-120.00',
 };
 await create("bank-import", { ...bank, closing: "81.00" }, 409);
-assert.equal((await create("bank-import", bank)).id, bank.id);
-assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
+const bankReceipt = await create("bank-import", bank);
+const storedBank = (await call("statements", { actor: reviewer })).find(row => row.id === bank.id);
+assert.ok(storedBank, "The receipt identifies a saved statement");
+assert.deepEqual(bankReceipt, { id: bank.id, accountName: storedBank.name, startsOn: bank.start, endsOn: bank.end, lineCount: 2 });
+assert.deepEqual(await create("bank-import", { ...bank, id: randomUUID() }), bankReceipt);
 const unmatchedBank = await readBank(bank.id);
 const unmatchedApproval = await approveBank(bank.id, unmatchedBank.matchRevision, 409);
 assert.equal(unmatchedApproval.message, "Match every bank transaction and resolve the statement difference.");
@@ -586,10 +589,10 @@ const manualBrowser = await (manualPhone ? webkit : chromium).launch();
 try {
   const page = await manualBrowser.newPage({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
   await page.goto("/");
-  for (const fixture of manualFixtures) {
-    await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
-    console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
-  }
+  await manualStatementJourneys(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(`Verified ${name}.`);
+  }, manualFixtures, preparer.cookie, reviewer.cookie);
   const bankRules = await bankRuleFixtures(call, { controller, preparer, reviewer });
   await bankRuleJourney(page, (name, result) => assert.equal(result, true, name), bankRules, controller.cookie, preparer.cookie);
   console.log("Saved Bank Rule reused across two CSV statement periods with visible discrepancies, ambiguity and separate approval.");
