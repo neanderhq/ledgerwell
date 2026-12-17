@@ -283,14 +283,28 @@ export async function manualStatementFixtures(request, { controller, preparer, r
     const matchedJournal = await posted("2027-06-10", candidate, amount, "3000");
     await posted("2027-06-11", alternate, amount, "3000");
     const feeMemo = name + " correcting fee";
+    const split = kind === "asset";
+    const csv = split
+      ? `Transaction ID,Posted Date,Details,Debit Amount,Credit Amount\nmatch,2027/06/10,Supported CSV match,,${amount}\nfee,16/06/2027,Unposted fee exception,${fee.slice(1)},`
+      : `reference,date,description,amount\nmatch,2027-06-10,Supported CSV match,${amount}\nfee,2027-06-16,Unposted fee exception,${fee}`;
+    const statements = async () => (await request("statements", { actor: reviewer })).filter(row => row.account_code === account);
+    if (split) {
+      const input = { id: randomUUID(), account, start: "2027-06-01", end: "2027-06-30",
+        opening: "0", closing, csv, csvFormat: "debit-negative" };
+      assert.match((await request("bank-import-preview", { actor: preparer, status: 400,
+        data: { ...input, csv: csv.replace("2027/06/10", "06/10/2027") } })).message, /ambiguous/);
+      assert.match((await request("bank-import-preview", { actor: preparer, status: 409,
+        data: { ...input, closing: "51" } })).message, /do not tie/);
+      assert.deepEqual(await statements(), [], "Rejected previews left no statement");
+    }
     fixtures.push({
-      name, kind, candidate, alternate, feeMemo, closing,
-      csv: "reference,date,description,amount\nmatch,2027-06-10,Supported CSV match," + amount
-        + "\nfee,2027-06-16,Unposted fee exception," + fee,
+      name, kind, candidate, alternate, feeMemo, closing, csv, split,
+      expectedLines: [["match", "2027-06-10", amount], ["fee", "2027-06-16", fee]],
+      statements,
       async state() {
-        const rows = await request("statements", { actor: reviewer });
-        const statement = rows.find(row => row.name === name);
-        assert.ok(statement, "The browser imported this statement");
+        const rows = await statements();
+        assert.equal(rows.length, 1, "The browser confirmed exactly one statement");
+        const [statement] = rows;
         return request("statement?id=" + statement.id, { actor: reviewer }).then(detail => ({ statement, detail }));
       },
       matchedJournal,
@@ -326,7 +340,7 @@ export async function suggestedMatchFixture(request, { controller, preparer, rev
     "fee,2027-06-16,Missing fee,-8",
   ].join("\n");
   const detail = id => request("statement?id=" + id, { actor: reviewer });
-  const statements = () => request("statements", { actor: reviewer });
+  const statements = async () => (await request("statements", { actor: reviewer })).filter(row => row.account_code === account);
   const confirm = (data, status) => request("bank-match-confirm", { actor: preparer, data, status });
   const close = (id, matchRevision, actor, status) => request("bank-reconcile", { actor, data: { id, matchRevision }, status });
   async function useElsewhere() {
@@ -340,7 +354,11 @@ export async function suggestedMatchFixture(request, { controller, preparer, rev
     return () => request("bank-match", { actor: preparer, data: { ...data, journal: null, matchRevision: 1 } });
   }
   return {
-    name, closing, csv, unique, manual, manualMemo, duplicate, detail, statements, confirm, useElsewhere,
+    name, kind: "suggested-match", closing, csv, unique, manual, manualMemo, duplicate, detail, statements, confirm, useElsewhere,
+    expectedLines: [
+      ["unique", "2027-06-10", "60"], ["ambiguous", "2027-06-12", "25"],
+      ["different-day", "2027-06-15", "12"], ["fee", "2027-06-16", "-8"],
+    ],
     earlyReconcile: async (id, revision) => {
       await close(id, revision, preparer, 403);
       const failure = await close(id, revision, reviewer, 409);

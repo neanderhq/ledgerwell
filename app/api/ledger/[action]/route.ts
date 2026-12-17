@@ -1,6 +1,6 @@
 import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
 import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signInWithLink, signOut } from "@/server/auth";
-import { candidates, confirmMatches, importStatement, listStatements, previewMatches, reconcile, statementDetails, updateMatch } from "@/server/banking";
+import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewStatement, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
@@ -149,7 +149,7 @@ export function POST(request: Request, context: Context) {
       throw new Problem(415, "Send the form as JSON.");
     }
     const bodyLimit = action === "bank-match-confirm" ? 72000 : 32768;
-    const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : bodyLimit);
+    const body = await readForm(request, ["bank-import", "bank-import-preview", "batch-import"].includes(action) ? 512000 : bodyLimit);
     if (action === "sign-in") throw new Problem(401, "Sign in with a link sent to your email.");
     if (action === "send-setup-link" || action === "send-sign-in-link") {
       return response(await requestEmailLink(body, expected, action === "send-setup-link"));
@@ -167,6 +167,7 @@ export function POST(request: Request, context: Context) {
     if (action === "batch-import") return response(await importBatch(member, body), 201);
     if (action === "batch-post") return response(await postBatch(member, body.id));
     if (action === "bank-rule") return response(await saveBankRule(member, body));
+    if (action === "bank-import-preview") return response(await previewStatement(member, body));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
     if (action === "bank-match-confirm") return response(await confirmMatches(member, body));

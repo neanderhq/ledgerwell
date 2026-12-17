@@ -18,6 +18,72 @@ function cents(value: unknown) {
   return amount.startsWith("-") ? -magnitude : magnitude;
 }
 
+const bankHeaders = {
+  reference: ["reference", "ref", "transaction id"],
+  date: ["date", "transaction date", "posted date"],
+  description: ["description", "memo", "details"],
+  amount: ["amount", "transaction amount"],
+  debit: ["debit", "debit amount"],
+  credit: ["credit", "credit amount"],
+};
+type BankColumn = keyof typeof bankHeaders;
+
+const amountFormats = {
+  signed: "Use the sign in the Amount column.",
+  "signed-reversed": "Reverse the sign in the Amount column.",
+  "debit-negative": "Debits are negative and credits are positive.",
+  "debit-positive": "Debits are positive and credits are negative.",
+} as const;
+type AmountFormat = keyof typeof amountFormats;
+
+function csvAmountFormat(value: unknown): AmountFormat | undefined {
+  if (value === undefined) return;
+  if (typeof value !== "string" || !Object.hasOwn(amountFormats, value)) {
+    throw new Problem(400, "Choose how to interpret the CSV amounts.");
+  }
+  return value as AmountFormat;
+}
+
+function statementColumns(header: string[], format: AmountFormat) {
+  const keys: BankColumn[] = ["reference", "date", "description"];
+  if (format === "signed" || format === "signed-reversed") keys.push("amount");
+  else keys.push("debit", "credit");
+  const names = header.map(name => name.trim().toLowerCase().replace(/[\s_-]+/g, " "));
+  const positions = new Map<BankColumn, number>();
+  for (const key of keys) {
+    const matches = names.flatMap((name, index) => bankHeaders[key].includes(name) ? [index] : []);
+    if (matches.length !== 1) throw new Problem(400, `Use exactly one column for ${key}.`);
+    positions.set(key, matches[0]);
+  }
+  return positions;
+}
+
+function statementDate(value: string, row: number) {
+  const date = value.trim();
+  if (/^\d{4}\/\d{2}\/\d{2}$/.test(date)) return bookDate(date.replaceAll("/", "-"));
+  const slash = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(date);
+  if (!slash) return bookDate(date);
+  const [, first, second, year] = slash;
+  if (Number(first) <= 12 && Number(second) <= 12) {
+    throw new Problem(400, `The date on row ${row} is ambiguous. Use YYYY-MM-DD.`);
+  }
+  const [month, day] = Number(first) > 12 ? [second, first] : [first, second];
+  return bookDate(`${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`);
+}
+
+function statementAmount(read: (key: BankColumn) => string, format: AmountFormat, row: number) {
+  if (format === "signed" || format === "signed-reversed") {
+    const amount = cents(read("amount").trim().replace(/^\+(?=\d)/, ""));
+    return format === "signed" ? amount : -amount;
+  }
+  const debit = cents(read("debit").trim() || "0");
+  const credit = cents(read("credit").trim() || "0");
+  if (debit < 0n || credit < 0n || (debit > 0n) === (credit > 0n)) {
+    throw new Problem(400, `Enter one positive debit or credit on row ${row} and leave the other blank or zero.`);
+  }
+  return format === "debit-positive" ? debit - credit : credit - debit;
+}
+
 function parseStatement(body: Record<string, unknown>) {
   const id = uuid(body.id);
   const account = field(body.account, "account", 20);
@@ -27,47 +93,78 @@ function parseStatement(body: Record<string, unknown>) {
   const opening = cents(body.opening);
   const closing = cents(body.closing);
   const csv = field(body.csv, "bank CSV", 240000);
-  const [header, ...rows] = csvRows(csv);
-  if (header?.join(",") !== "reference,date,description,amount" || rows.length === 0 || rows.length > 2500) {
-    throw new Problem(400, "Use the required four columns and 1 to 2,500 transactions.");
-  }
+  const [header = [], ...rows] = csvRows(csv);
+  const format = csvAmountFormat(body.csvFormat);
+  const strictHeader = "reference,date,description,amount";
+  if (rows.length === 0 || rows.length > 2500) throw new Problem(400, "Use 1 to 2,500 transactions.");
+  if (!format && header.join(",") !== strictHeader) throw new Problem(400, "Use the required four columns.");
+  const columns = statementColumns(header, format ?? "signed");
   const lines = rows.map((row, index) => {
-    if (row.length !== 4) throw new Problem(400, `Check the columns on row ${index + 2}.`);
-    const date = bookDate(row[1]);
-    const amount = cents(row[3]);
+    const number = index + 2;
+    if (row.length !== header.length) throw new Problem(400, `Check the columns on row ${number}.`);
+    const read = (key: BankColumn) => row[columns.get(key)!];
+    const date = format ? statementDate(read("date"), number) : bookDate(row[1]);
+    const amount = format ? statementAmount(read, format, number) : cents(row[3]);
     if (date < startsOn || date > endsOn || amount === 0n) {
       throw new Problem(400, `Check the date and amount on row ${index + 2}.`);
     }
-    return { reference: field(row[0], "bank reference", 100), date, label: field(row[2], "description", 300), cents: String(amount) };
+    return {
+      reference: field(read("reference"), "bank reference", 100), date,
+      label: field(read("description"), "description", 300), cents: String(amount),
+    };
   });
   if (new Set(lines.map(line => line.reference)).size !== lines.length) throw new Problem(400, "Bank references must be unique within a statement.");
-  if (opening + lines.reduce((total, line) => total + BigInt(line.cents), 0n) !== closing) {
+  const movement = lines.reduce((total, line) => total + BigInt(line.cents), 0n);
+  if (opening + movement !== closing) {
     throw new Problem(409, "The transactions do not tie to the opening and closing balances.");
   }
   const payload = { account, startsOn, endsOn, opening: String(opening), closing: String(closing), lines };
   const hash = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
-  return { ...payload, id, hash };
+  return { ...payload, id, hash, movement: String(movement), format,
+    mapping: Array.from(columns, ([field, index]) => ({ field, header: header[index].trim() })) };
+}
+
+async function checkStatement(client: Pick<PoolClient, "query">, member: Member, data: ReturnType<typeof parseStatement>, lock: string | null) {
+  const account = await client.query("select 1 from accounts where workspace_id=$1 and code=$2 and bank_account",
+    [member.workspace_id, data.account]);
+  if (!account.rowCount) throw new Problem(404, "Choose a bank or card account.");
+  const prior = await client.query<{ id: string; source_hash: string }>(
+    `select id,source_hash from bank_statements where workspace_id=$1
+     and (id=$2 or (account_code=$3 and starts_on <= $5 and ends_on >= $4))`,
+    [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn]);
+  const existing = prior.rows.find(row => row.source_hash === data.hash);
+  if (existing) return existing.id;
+  if (prior.rowCount) throw new Problem(409, "This account already has a statement covering those dates.");
+  if (lock && data.startsOn <= lock) throw new Problem(409, "This statement overlaps a locked period.");
+  if ((await client.query(
+    "select 1 from statement_lines where workspace_id=$1 and account_code=$2 and reference=any($3) limit 1",
+    [member.workspace_id, data.account, data.lines.map(line => line.reference)])).rowCount) {
+    throw new Problem(409, "A bank reference is already present on another statement.");
+  }
+}
+
+export async function previewStatement(member: Member, body: Record<string, unknown>) {
+  const data = parseStatement(body);
+  const client = db();
+  const { rows } = await client.query<{ locked_through: string | null }>(
+    "select locked_through::text from workspaces where id=$1", [member.workspace_id]);
+  const existing = await checkStatement(client, member, data, rows[0].locked_through);
+  return {
+    startsOn: data.startsOn, endsOn: data.endsOn, opening: data.opening, closing: data.closing, movement: data.movement,
+    mapping: data.mapping, amountRule: data.format ? amountFormats[data.format] : amountFormats.signed,
+    lines: data.lines.slice(0, 10), count: data.lines.length, hash: data.hash, alreadyImported: Boolean(existing),
+  };
 }
 
 export async function importStatement(member: Member, body: Record<string, unknown>) {
   const data = parseStatement(body);
+  if ((data.format || body.previewHash !== undefined) && body.previewHash !== data.hash) {
+    throw new Problem(409, "Preview the current statement before confirming the import.");
+  }
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const account = await client.query("select 1 from accounts where workspace_id=$1 and code=$2 and bank_account",
-      [member.workspace_id, data.account]);
-    if (!account.rowCount) throw new Problem(404, "Choose a bank or card account.");
-    const prior = await client.query(
-      `select id,source_hash from bank_statements where workspace_id=$1
-       and (id=$2 or (account_code=$3 and starts_on <= $5 and ends_on >= $4))`,
-      [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn]);
-    if (prior.rows.some(row => row.source_hash === data.hash)) return { id: prior.rows.find(row => row.source_hash === data.hash).id };
-    if (prior.rowCount) throw new Problem(409, "This account already has a statement covering those dates.");
-    if (lock && data.startsOn <= lock) throw new Problem(409, "This statement overlaps a locked period.");
-    if ((await client.query(
-      "select 1 from statement_lines where workspace_id=$1 and account_code=$2 and reference=any($3) limit 1",
-      [member.workspace_id, data.account, data.lines.map(line => line.reference)])).rowCount) {
-      throw new Problem(409, "A bank reference is already present on another statement.");
-    }
+    const existing = await checkStatement(client, member, data, lock);
+    if (existing) return { id: existing };
     await client.query(
       `insert into bank_statements (workspace_id,id,account_code,starts_on,ends_on,opening_cents,closing_cents,source_hash,imported_by)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,

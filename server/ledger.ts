@@ -1,3 +1,4 @@
+import { hasReversibleLines } from "../lib/journal-lines";
 import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
 import { requirePayoutReversalDate } from "./payouts";
@@ -197,6 +198,7 @@ export async function reverse(member: Member, body: Record<string, unknown>) {
     const { rows: lines } = await client.query<Line>(
       "select account_code as account,(-amount_cents)::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no",
       [member.workspace_id, source]);
+    if (!hasReversibleLines(lines)) throw new Problem(409, "Cannot reverse a journal with missing or unbalanced lines.");
     await insertDraft(client, member, { id, book_date: date, memo: `Reversal of ${original.rows[0].memo}`.slice(0, 180), lines }, source);
     return { id };
   });
