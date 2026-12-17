@@ -11,8 +11,8 @@ const reviewer = { uid: "reviewer", role: "reviewer", workspace_id };
 let fixture;
 
 export const signedIn = async () => fixture.member;
-export const addMember = undefined, requestEmailLink = undefined, setMemberAccess = undefined,
-  setup = undefined, signIn = undefined, signInWithLink = undefined, signOut = undefined;
+export const cancelInvitation = undefined, inviteMember = undefined, requestEmailLink = undefined,
+  setMemberAccess = undefined, setup = undefined, signInWithLink = undefined, signOut = undefined;
 
 export class Storage {
   bucket() {

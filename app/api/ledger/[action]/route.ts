@@ -1,5 +1,5 @@
 import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
-import { addMember, requestEmailLink, setMemberAccess, setup, signedIn, signIn, signInWithLink, signOut } from "@/server/auth";
+import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signInWithLink, signOut } from "@/server/auth";
 import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
@@ -96,7 +96,14 @@ export function GET(request: Request, context: Context) {
     }
     if (action === "team") {
       if (member.role !== "controller") throw new Problem(403, "Only a controller can view the team.");
-      const { rows } = await db().query("select m.email,m.role,m.active,d.name as department from members m left join departments d on d.workspace_id=m.workspace_id and d.code=m.department_code where m.workspace_id=$1 order by m.email", [member.workspace_id]);
+      const { rows } = await db().query(
+        `select m.email,m.role,m.active,false as pending,d.name as department
+         from members m left join departments d on d.workspace_id=m.workspace_id and d.code=m.department_code
+         where m.workspace_id=$1
+         union all
+         select i.email,i.role,false,true,d.name
+         from member_invitations i left join departments d on d.workspace_id=i.workspace_id and d.code=i.department_code
+         where i.workspace_id=$1 order by email`, [member.workspace_id]);
       return response(rows);
     }
     return response({ message: "Page unavailable." }, 404);
@@ -139,7 +146,7 @@ export function POST(request: Request, context: Context) {
       throw new Problem(415, "Send the form as JSON.");
     }
     const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : 32768);
-    if (action === "sign-in") return response(await signIn(body, expected.startsWith("https:")));
+    if (action === "sign-in") throw new Problem(401, "Sign in with a link sent to your email.");
     if (action === "send-setup-link" || action === "send-sign-in-link") {
       return response(await requestEmailLink(body, expected, action === "send-setup-link"));
     }
@@ -161,7 +168,8 @@ export function POST(request: Request, context: Context) {
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member-access") return response(await setMemberAccess(member,body));
-    if (action === "member") return response(await addMember(member, body), 201);
+    if (action === "member") return response(await inviteMember(member, body, expected), 201);
+    if (action === "member-invitation-cancel") return response(await cancelInvitation(member, body));
     if (action === "draft") return response(await draft(member, body), 201);
     if (action === "post") return response(await post(member, body.id));
     if (action === "reject") return response(await reject(member, body.id));

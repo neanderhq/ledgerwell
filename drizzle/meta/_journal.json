@@ -99,6 +99,13 @@
       "when": 1796908300000,
       "tag": "0013_bank_rules",
       "breakpoints": false
+    },
+    {
+      "idx": 14,
+      "version": "7",
+      "when": 1796908400000,
+      "tag": "0014_member_invitations",
+      "breakpoints": false
     }
   ]
 }

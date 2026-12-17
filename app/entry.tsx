@@ -5,14 +5,14 @@ import { BookOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Field, WorkspaceForm } from "./forms";
 
-type Mode = "password" | "link" | "setup";
+type Mode = "link" | "setup";
 
 export function Entry({ ready, load, onSignedIn }: {
   ready: boolean | null;
   load: (action: string, data: Record<string, unknown>) => Promise<unknown>;
   onSignedIn: () => Promise<void>;
 }) {
-  const [mode, setMode] = useState<Mode>("password");
+  const [mode, setMode] = useState<Mode>("link");
   const [link, setLink] = useState<{ code: string; setup: boolean }>();
   const heading = useRef<HTMLHeadingElement>(null);
   const moveFocus = useRef(false);
@@ -36,15 +36,14 @@ export function Entry({ ready, load, onSignedIn }: {
   }
 
   const setup = link?.setup ?? mode === "setup";
-  const password = !link && mode === "password";
   const action = link ? (setup ? "setup" : "redeem-sign-in-link")
-    : password ? "sign-in" : setup ? "send-setup-link" : "send-sign-in-link";
+    : setup ? "send-setup-link" : "send-sign-in-link";
   const title = setup ? "Set up your workspace" : "Sign in";
   const label = link ? (setup ? "Create workspace" : "Sign in")
-    : password ? "Sign in" : "Send sign-in link";
+    : "Send sign-in link";
   const description = link ? "Enter the email address where you received the link."
     : setup ? "Use the email address you published with in Neander."
-      : password ? "Access your accounting workspace." : "Sign in with a link sent to your email.";
+      : "Sign in with a link sent to your email.";
 
   useEffect(() => {
     if (moveFocus.current) {
@@ -59,21 +58,18 @@ export function Entry({ ready, load, onSignedIn }: {
       <h1 ref={heading} tabIndex={-1} className="mb-2 text-3xl">{title}</h1>
       <p className="mb-7 text-sm text-muted-foreground">{description}</p>
       <WorkspaceForm key={action} label={label}
-        onSuccess={!link && !password ? "If this address has access, check your email for a sign-in link." : undefined}
+        onSuccess={!link ? "If this address has access, check your email for a sign-in link." : undefined}
         onSubmit={async data => {
           const input = Object.fromEntries(data);
           await load(action, { ...input, ...(link && { code: link.code }) });
-          if (password || link) await onSignedIn();
+          if (link) await onSignedIn();
         }}>
         {link?.setup && <Field id="name" label="Workspace name" autoComplete="organization" />}
         <Field id="email" label="Email" type="email" autoComplete="username" />
-        {password && <Field id="password" label="Password" type="password" autoComplete="current-password" />}
       </WorkspaceForm>
       <div className="mt-4 grid gap-2 sm:flex sm:flex-wrap">
-        {(link || mode !== "password") && <Button className="min-h-11" variant="outline"
-          onClick={() => switchMode("password")}>Back to sign in</Button>}
-        {!link && mode === "password" && <Button className="min-h-11" variant="outline"
-          onClick={() => switchMode("link")}>Use an email link</Button>}
+        {(link || mode === "setup") && <Button className="min-h-11" variant="outline"
+          onClick={() => switchMode("link")}>Back to sign in</Button>}
         {!link && ready && mode !== "setup" && <Button className="min-h-11" variant="outline"
           onClick={() => switchMode("setup")}>Set up workspace</Button>}
       </div>

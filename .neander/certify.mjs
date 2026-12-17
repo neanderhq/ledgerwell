@@ -288,12 +288,10 @@ async function certify() {
   const accounts = ["controller", "preparer", "reviewer"].map(role => ({
     role,
     email: `${role}-${suffix}@ledgerwell.example`,
-    password: randomUUID() + "aD9#",
     cookie: undefined,
   }));
   const [controller, preparer, reviewer] = accounts;
   controller.email = publisher;
-  const credentials = ({ email, password }) => ({ email, password });
 
   async function request(action, { actor, data, status = 200 } = {}) {
     const response = await fetch(new URL(`/api/ledger/${action}`, origin), {
@@ -305,14 +303,38 @@ async function certify() {
     });
     assert.equal(response.status, status, `${data ? "POST" : "GET"} /api/ledger/${action}`);
     const body = await response.json();
-    if (["sign-in", "setup"].includes(action) && actor && response.ok) {
-      actor.cookie = response.headers.getSetCookie().find(value => value.startsWith("ledgerwell_session="))?.split(";")[0];
-      assert.ok(actor.cookie, "Expected an authenticated session");
+    const session = response.headers.getSetCookie().find(value => /^ledgerwell_session=[^;]/.test(value))?.split(";")[0];
+    if (["redeem-sign-in-link", "setup"].includes(action) && response.ok) {
+      assert.ok(actor && session, "Expected a session after verified redemption");
+      actor.cookie = session;
+    } else {
+      assert.equal(session, undefined, "This request must not issue a session");
     }
     return body;
   }
 
-  async function controllerLink() {
+  async function mailRequest(path, { token, body, method = body ? "POST" : "GET", status = 200 } = {}) {
+    const response = await fetch(new URL(path, "https://api.mail.tm"), {
+      method, redirect: "error", signal: AbortSignal.timeout(10000),
+      headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { "content-type": "application/json" }) },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+    assert.equal(response.status, status, "Disposable certification inbox request");
+    return status === 204 ? undefined : response.json();
+  }
+
+  async function createInbox(actor) {
+    const domains = await mailRequest("/domains");
+    const domain = domains["hydra:member"].find(item => item.isActive && !item.isPrivate)?.domain;
+    assert.ok(domain, "A disposable mail domain is available");
+    actor.email = `ledgerwell-${actor.role}-${suffix}@${domain}`;
+    const body = { address: actor.email, password: randomUUID() + "aD9#" };
+    const account = await mailRequest("/accounts", { body, status: 201 });
+    actor.inboxId = account.id;
+    ({ token: actor.mailToken } = await mailRequest("/token", { body }));
+  }
+
+  async function emailLink(actor, entry) {
     if (local) {
       const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
       const project = process.env.NEANDER_AUTH_PROJECT_ID;
@@ -324,32 +346,26 @@ async function certify() {
       );
       assert.equal(response.status, 200);
       const messages = (await response.json()).oobCodes;
-      return messages.findLast(message => message.email === publisher && message.requestType === "EMAIL_SIGNIN")?.oobCode;
+      return messages.findLast(message => message.email === actor.email && message.requestType === "EMAIL_SIGNIN")?.oobCode;
     }
-    const token = process.env.NEANDER_CERTIFICATION_MAIL_TOKEN;
-    assert.ok(token, "Require the verified staging publisher's dedicated mailbox token");
+    const token = actor.mailToken;
+    assert.ok(token, "Require the recipient's dedicated mailbox token");
     const seen = new Set();
     const deadline = Date.now() + 180_000;
-    async function mailbox(path) {
-      const response = await fetch(new URL(path, "https://api.mail.tm"), {
-        headers: { authorization: `Bearer ${token}` }, redirect: "error", signal: AbortSignal.timeout(10000),
-      });
-      assert.equal(response.status, 200, "Read the dedicated staging mailbox");
-      return response.json();
-    }
     while (Date.now() < deadline) {
-      for (const row of (await mailbox("/messages"))["hydra:member"]) {
+      for (const row of (await mailRequest("/messages", { token }))["hydra:member"]) {
         if (seen.has(row.id)) continue;
         seen.add(row.id);
-        const message = await mailbox("/messages/" + encodeURIComponent(row.id));
-        if (!message.to.some(item => item.address === publisher)) continue;
+        const message = await mailRequest("/messages/" + encodeURIComponent(row.id), { token });
+        if (!message.to.some(item => item.address === actor.email)) continue;
         for (const candidate of (message.text ?? "").match(/https:\/\/[^\s<>]+/g) ?? []) {
           const url = URL.parse(candidate);
           if (!url) continue;
           const link = URL.parse(url.searchParams.get("link") ?? candidate);
           const next = link && URL.parse(link.searchParams.get("continueUrl") ?? "");
-          if (next?.origin === origin && next.searchParams.get("entry") === "setup" && link.searchParams.has("oobCode")) {
-            return link.searchParams.get("oobCode");
+          const code = link?.searchParams.get("oobCode");
+          if (next?.origin === origin && next.searchParams.get("entry") === entry && code) {
+            return code;
           }
         }
       }
@@ -361,14 +377,30 @@ async function certify() {
   await request("journals", { status: 401 });
   await request("setup", { data: { email: preparer.email, name: "Other company", code: "invalid" }, status: 403 });
   await request("send-setup-link", { data: { email: controller.email } });
-  const code = await controllerLink();
+  controller.mailToken = process.env.NEANDER_CERTIFICATION_MAIL_TOKEN;
+  const code = await emailLink(controller, "setup");
   assert.ok(code, "The first publisher received the normal verification link");
   await request("setup", { actor: controller, data: { email: controller.email, code, name: "Northline Systems" }, status: 201 });
   await request("setup", { data: { email: controller.email, code, name: "Another workspace" }, status: 409 });
   for (const actor of [preparer, reviewer]) {
-    await request("member", { actor: controller, data: { ...credentials(actor), role: actor.role }, status: 201 });
-    await request("sign-in", { actor, data: credentials(actor) });
-    assert.equal((await request("workspace", { actor })).role, actor.role);
+    try {
+      if (!local) await createInbox(actor);
+      const data = { email: actor.email, role: actor.role };
+      assert.deepEqual(await request("member", { actor: controller, data, status: 201 }), { invited: true, linkSent: true });
+      const pending = (await request("team", { actor: controller })).find(row => row.email === actor.email);
+      assert.ok(pending?.pending && !pending.active);
+      await request("workspace", { actor, status: 401 });
+      await request("sign-in", { data: { email: actor.email, password: randomUUID() }, status: 401 });
+      const code = await emailLink(actor, "sign-in");
+      assert.ok(code, "The invited member received a sign-in link");
+      await request("redeem-sign-in-link", { actor, data: { email: actor.email, code } });
+      assert.equal((await request("workspace", { actor })).role, actor.role);
+    } finally {
+      if (actor.mailToken && actor.inboxId) {
+        await mailRequest("/accounts/" + encodeURIComponent(actor.inboxId), { token: actor.mailToken, method: "DELETE", status: 204 })
+          .catch(() => console.warn("Could not delete the disposable certification inbox."));
+      }
+    }
   }
 
   const date = "2026-09-15";
@@ -400,9 +432,6 @@ async function certify() {
   const postedFile = await fetch(origin + attachmentPath, { headers: { cookie: reviewer.cookie }, signal: AbortSignal.timeout(15000) });
   assert.equal(postedFile.status, 200, `GET ${attachmentPath} after posting`);
   assert.equal(await postedFile.text(), content);
-  await request("sign-out", { actor: reviewer, data: {} });
-  reviewer.cookie = undefined;
-  await request("sign-in", { actor: reviewer, data: credentials(reviewer) });
   const entries = await request("journals", { actor: reviewer });
   assert.equal(entries.filter(entry => entry.id === journal.id && entry.posted_at).length, 1);
   const balances = await request(`trial-balance?date=${date}`, { actor: reviewer });
@@ -445,8 +474,11 @@ async function certify() {
   const close = await checkSavedReconciliation(request, actors);
   ach ??= await runAch();
 
+  await request("sign-out", { actor: reviewer, data: {} });
+  await request("workspace", { actor: reviewer, status: 401 });
+
   await writeFile(process.argv[2], JSON.stringify({
-    auth: { status: "passed", reference: "Separate managed controller, preparer and reviewer sign-ins and access checks" },
+    auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
     database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links" },
   }));
