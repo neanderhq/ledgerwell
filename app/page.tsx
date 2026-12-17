@@ -62,7 +62,9 @@ function amount(value: string) {
 
 type DraftFormProps = { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> };
 
-function DraftForm({ accounts, departments, refresh, openingBalance = false }: DraftFormProps & { openingBalance?: boolean }) {
+function DraftForm({ accounts, departments, refresh, openingBalance = false, onPendingChange }: DraftFormProps & {
+  openingBalance?: boolean; onPendingChange?: (pending: boolean) => void;
+}) {
   const [rows, setRows] = useState([0, 1]);
   const [next, setNext] = useState(2);
   const [savedId, setSavedId] = useState("");
@@ -78,14 +80,19 @@ function DraftForm({ accounts, departments, refresh, openingBalance = false }: D
   return <WorkspaceForm key={savedId} label={openingBalance ? "Save opening-balance draft" : "Save draft"} onSubmit={async data => {
     const journalId = id || crypto.randomUUID();
     setId(journalId);
-    await load(openingBalance ? "opening-balance" : "draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
-      lines: rows.map(row => ({ account: data.get(`account-${row}`), amount: data.get(`amount-${row}`),
-        department: data.get(`department-${row}`) === "all" ? null : data.get(`department-${row}`) })) });
-    await refresh();
-    setId("");
-    setRows([0, 1]);
-    setNext(2);
-    setSavedId(journalId);
+    onPendingChange?.(true);
+    try {
+      await load(openingBalance ? "opening-balance" : "draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
+        lines: rows.map(row => ({ account: data.get(`account-${row}`), amount: data.get(`amount-${row}`),
+          department: data.get(`department-${row}`) === "all" ? null : data.get(`department-${row}`) })) });
+      await refresh();
+      setId("");
+      setRows([0, 1]);
+      setNext(2);
+      setSavedId(journalId);
+    } finally {
+      onPendingChange?.(false);
+    }
   }}>
     {savedId && <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>}
     <Field id="date" label={openingBalance ? "Opening date" : "Journal date"} type="date" initial={openingBalance ? undefined : today()} />
@@ -113,17 +120,22 @@ function DraftForm({ accounts, departments, refresh, openingBalance = false }: D
 }
 
 function OpeningBalanceAction({ accounts, departments, refresh }: DraftFormProps) {
+  const [pending, setPending] = useState(false);
+  const guardDismissal = (event: { preventDefault: () => void }) => {
+    if (pending) event.preventDefault();
+  };
   return <Dialog>
     <DialogTrigger asChild>
       <Button className="min-h-11">Opening balances</Button>
     </DialogTrigger>
-    <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
+    <DialogContent showCloseButton={false} onEscapeKeyDown={guardDismissal} onInteractOutside={guardDismissal}
+      className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
       <DialogTitle>Draft opening balances</DialogTitle>
       <DialogDescription>Enter balances as of your migration date. They appear in reports after a different reviewer posts the draft.</DialogDescription>
       <DraftForm accounts={accounts.filter(account => !CONTROL_ACCOUNTS.includes(account.code))}
-        departments={departments} refresh={refresh} openingBalance />
+        departments={departments} refresh={refresh} openingBalance onPendingChange={setPending} />
       <DialogClose asChild>
-        <Button type="button" variant="outline" className="min-h-11 w-fit">Close</Button>
+        <Button type="button" variant="outline" className="min-h-11 w-fit" disabled={pending}>Close</Button>
       </DialogClose>
     </DialogContent>
   </Dialog>;

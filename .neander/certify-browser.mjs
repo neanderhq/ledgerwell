@@ -100,7 +100,28 @@ export async function openingBalanceJourney(page, check, { entry, accounts }, co
     await page.getByRole("option", { name: `${account.code} · ${account.name}`, exact: true }).click();
     await dialog.getByLabel(`Amount ${index + 1}`, { exact: true }).fill(entry.lines[index].amount);
   }
-  await dialog.getByRole("button", { name: "Save opening-balance draft" }).click();
+  const pending = Promise.withResolvers();
+  const endpoint = "**/api/ledger/opening-balance";
+  const delaySave = async route => {
+    await pending.promise;
+    await route.fallback();
+  };
+  await page.route(endpoint, delaySave, { times: 1 });
+  try {
+    await Promise.all([
+      page.waitForRequest(request => request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/ledger/opening-balance"),
+      dialog.getByRole("button", { name: "Save opening-balance draft" }).click(),
+    ]);
+    assert.ok(await dialog.getByRole("button", { name: "Close", exact: true }).isDisabled());
+    await page.keyboard.press("Escape");
+    assert.ok(await dialog.isVisible(), "Escape keeps the dialog open while the save is pending");
+    await page.mouse.click(4, 4);
+    assert.ok(await dialog.isVisible(), "Clicking outside keeps the dialog open while the save is pending");
+  } finally {
+    pending.resolve();
+    await page.unroute(endpoint, delaySave);
+  }
   await dialog.getByText("Draft saved. Ask a reviewer to post it.", { exact: true }).waitFor();
   const link = dialog.getByRole("link", { name: "View opening-balance draft" });
   const id = (await link.getAttribute("href")).split("/").at(-1);

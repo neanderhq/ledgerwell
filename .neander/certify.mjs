@@ -14,10 +14,13 @@ export async function checkOpeningBalances(request, { controller, preparer, revi
     const results = await request("trial-balance?date=" + date, { actor: reviewer });
     return accounts.map(({ code }) => results.find(account => account.code === code)?.cents);
   };
+  const journalIds = async () => (await request("journals", { actor: reviewer })).map(({ id }) => id).sort();
   const date = "2030-01-02";
   const zero = ["0", "0", "0"];
+  const before = await journalIds();
   await request("account", { actor: preparer, data: accounts[0], status: 403 });
   for (const data of accounts) await request("account", { actor: controller, data, status: 201 });
+  assert.deepEqual(await journalIds(), before, "Account creation adds no journal, including drafts");
   assert.deepEqual(await balances(date), zero, "Account creation leaves opening balances at zero");
   const entry = {
     id: randomUUID(), date, memo: "Fictional migration opening balances",
@@ -34,6 +37,10 @@ export async function checkOpeningBalances(request, { controller, preparer, revi
 
   const id = saveInBrowser ? await saveInBrowser({ entry, accounts }) : entry.id;
   const data = { ...entry, id };
+  if (saveInBrowser) {
+    assert.deepEqual((await journalIds()).filter(journal => !before.includes(journal)), [id],
+      "The browser saved exactly one opening-balance draft");
+  }
   assert.deepEqual(await request("opening-balance", { actor: controller, data, status: 201 }), { id });
   assert.deepEqual(await request("opening-balance", { actor: controller, data, status: 201 }), { id });
   await request("draft", { actor: controller, data, status: 409 });
