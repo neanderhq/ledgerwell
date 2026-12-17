@@ -52,7 +52,7 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
-export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+async function importJuneStatement(page, fixture, preparerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
   const importStatement = page.getByRole("button", { name: "Import bank CSV", exact: true });
@@ -70,19 +70,24 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   });
   await page.getByRole("button", { name: "Import statement", exact: true }).click();
   await page.getByText(/Statement imported/).waitFor();
+}
+
+async function matchStatementLine(page, line, memo, alternate) {
+  await line.getByRole("button", { name: "Find match", exact: true }).click();
+  await line.getByRole("combobox", { name: "Posted journal line" }).click();
+  if (alternate) await page.getByRole("option", { name: alternate }).waitFor();
+  await page.getByRole("option", { name: memo }).click();
+  await line.getByRole("button", { name: "Match transaction", exact: true }).click();
+  await line.getByText(/Matched/).waitFor();
+}
+
+export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+  await importJuneStatement(page, fixture, preparerCookie);
   const { statement } = await fixture.state();
   const route = "/#statements/" + statement.id;
   await page.goto(route);
   const row = text => page.getByRole("listitem").filter({ hasText: text });
-  async function match(line, memo, alternate) {
-    await line.getByRole("button", { name: "Find match", exact: true }).click();
-    await line.getByRole("combobox", { name: "Posted journal line" }).click();
-    if (alternate) await page.getByRole("option", { name: alternate }).waitFor();
-    await page.getByRole("option", { name: memo }).click();
-    await line.getByRole("button", { name: "Match transaction", exact: true }).click();
-    await line.getByText(/Matched/).waitFor();
-  }
-  await match(row("Supported CSV match"), fixture.candidate, fixture.alternate);
+  await matchStatementLine(page, row("Supported CSV match"), fixture.candidate, fixture.alternate);
   const exception = row("Unposted fee exception");
   await exception.getByRole("button", { name: "Find match" }).click();
   await exception.getByText("No available posted lines have this amount.").waitFor();
@@ -96,7 +101,7 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
 
   const fee = await fixture.postFee();
   await asActor(page, preparerCookie, route);
-  await match(exception, fixture.feeMemo);
+  await matchStatementLine(page, exception, fixture.feeMemo);
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
@@ -110,6 +115,96 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByRole("region", { name: "Record details" }).getByText(fixture.feeMemo, { exact: true }).waitFor();
   assert.equal((await fixture.report(statement.id)).unexplained, "0");
   check(fixture.kind + "-saved-close-and-journal-drilldown", true);
+}
+
+export async function suggestedMatchJourney(page, check, fixture, preparerCookie, reviewerCookie, auditCount) {
+  await importJuneStatement(page, fixture, preparerCookie);
+  const statement = (await fixture.statements()).find(row => row.name === fixture.name);
+  assert.ok(statement, "The fictional suggestions statement was imported");
+  const { id } = statement;
+  const route = "/#statements/" + id;
+  await page.goto(route);
+  const region = page.getByRole("region", { name: "Suggested statement matches" });
+  const preview = region.getByRole("button", { name: "Preview suggested matches" });
+  const confirm = region.getByRole("button", { name: "Confirm suggested matches" });
+  const original = await fixture.detail(id);
+  const originalAudit = await auditCount?.(id);
+  assert.equal(original.matchRevision, 0);
+  assert.ok(original.lines.every(line => line.journal_id === null));
+  const previewResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/bank-match-preview");
+  await preview.click();
+  const response = await previewResponse;
+  assert.equal(response.request().method(), "GET");
+  assert.equal(response.status(), 200);
+  await region.getByText("1 suggested match · 3 for manual review").waitFor();
+  await preview.and(page.locator(":focus")).waitFor();
+  const suggestion = region.getByRole("link", { name: "Same-day receipt journal", exact: true });
+  assert.equal(await suggestion.getAttribute("href"), "#journals/" + fixture.unique);
+  assert.equal(await region.getByRole("link").count(), 1);
+  await region.getByText(/ambiguous .*Ambiguous match/).waitFor();
+  for (const reference of ["different-day", "fee"]) {
+    await region.getByText(new RegExp(reference + " .*No available same-date match")).waitFor();
+  }
+  assert.deepEqual(await fixture.detail(id), original);
+  assert.equal(await auditCount?.(id), originalAudit);
+  check("statement-preview-unique-only-and-read-only", true);
+
+  const reviewed = { id, matchRevision: original.matchRevision, matches: [{ reference: "unique", journal: fixture.unique, line: 1 }] };
+  const clearElsewhere = await fixture.useElsewhere();
+  await confirm.click();
+  await region.getByRole("alert").filter({ hasText: "Suggested matches changed. Preview the statement again." }).waitFor();
+  assert.deepEqual(await fixture.detail(id), original);
+  await preview.click();
+  await region.getByText("0 suggested matches · 4 for manual review").waitFor();
+  await region.getByText(/unique .*The journal line is already used/).waitFor();
+  assert.equal(await confirm.count(), 0);
+  check("statement-used-journal-rejected-at-confirmation-and-preview", true);
+
+  await clearElsewhere();
+  await preview.click();
+  await confirm.click();
+  await region.getByText("1 suggested match saved.", { exact: true }).waitFor();
+  await preview.and(page.locator(":focus")).waitFor();
+  const confirmed = await fixture.detail(id);
+  assert.equal(confirmed.matchRevision, 1);
+  assert.equal(confirmed.lines.find(line => line.reference === "unique").journal_id, fixture.unique);
+  await fixture.confirm(reviewed, 409);
+  assert.deepEqual(await fixture.detail(id), confirmed);
+  assert.equal(await auditCount?.(id), originalAudit === undefined ? undefined : originalAudit + 1);
+
+  const lineList = page.getByRole("list", { name: "Statement transactions" });
+  await matchStatementLine(page, lineList.getByRole("listitem").filter({ hasText: "Ambiguous deposit" }), fixture.manualMemo);
+  await page.reload();
+  await lineList.getByText("Matched · " + fixture.manualMemo, { exact: true }).waitFor();
+  await lineList.getByText("Matched · Same-day receipt journal", { exact: true }).waitFor();
+  const manual = await fixture.detail(id);
+  assert.equal(manual.matchRevision, 2);
+  assert.equal(manual.lines.find(line => line.reference === "ambiguous").journal_id, fixture.manual);
+  assert.deepEqual(manual.lines.filter(line => !line.journal_id).map(line => line.reference), ["different-day", "fee"]);
+  const overwrite = { reference: "ambiguous", journal: fixture.duplicate, line: 1 };
+  await fixture.confirm({ id, matchRevision: confirmed.matchRevision, matches: [overwrite] }, 409);
+  await fixture.earlyReconcile(id, manual.matchRevision);
+  await asActor(page, reviewerCookie, route);
+  await page.getByRole("button", { name: "Reconcile statement" }).click();
+  await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
+  check("statement-confirm-reload-manual-review-and-separate-close", true);
+
+  const remaining = await fixture.postRemaining();
+  await fixture.confirm({ id, matchRevision: manual.matchRevision, matches: [...remaining, overwrite] }, 409);
+  assert.deepEqual(await fixture.detail(id), manual);
+  assert.equal(await auditCount?.(id), originalAudit === undefined ? undefined : originalAudit + 2);
+  await asActor(page, preparerCookie, route);
+  await preview.click();
+  await region.getByText("2 suggested matches · 0 for manual review").waitFor();
+  await confirm.click();
+  await region.getByText("2 suggested matches saved.").waitFor();
+  const finished = await fixture.detail(id);
+  assert.equal(finished.matchRevision, 4);
+  for (const { reference, journal } of remaining) {
+    assert.equal(finished.lines.find(line => line.reference === reference).journal_id, journal);
+  }
+  assert.equal(finished.lines.find(line => line.reference === "ambiguous").journal_id, fixture.manual);
+  check("statement-batch-confirmation-atomic-and-retry-safe", true);
 }
 
 export async function bankRuleJourney(page, check, fixture, controllerCookie, preparerCookie) {
@@ -250,13 +345,14 @@ export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanF
   await runJournalCsv({ download, upload, check });
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runJournalCsv }) {
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
     await payoutBrowserJourney(page, check, fixture);
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
+    await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
     await achBatchJourney(page, check, runAch, cookie);
     await journalCsvBrowserJourney(page, check, runJournalCsv);
   });
