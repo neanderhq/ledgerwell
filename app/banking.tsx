@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import type { StatementImportReceipt } from "@/server/banking";
 import type { ReconciliationReport } from "@/server/reconciliation-report";
 import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
@@ -25,18 +26,32 @@ export type Statement = {
 
 export function ImportStatementForm({ accounts, load, refresh }: { accounts: Account[]; load: Load; refresh: () => Promise<void> }) {
   const [id, setId] = useState("");
-  return <WorkspaceForm label="Import statement" onSuccess="Statement imported. Open Bank statements to match its transactions." onSubmit={async data => {
+  const [receipt, setReceipt] = useState<StatementImportReceipt & { needsReload?: boolean }>();
+  const receiptRegion = useRef<HTMLDivElement>(null);
+  const statementHref = receipt ? "#statements/" + encodeURIComponent(receipt.id) : "";
+  useEffect(() => {
+    if (receipt) receiptRegion.current?.scrollIntoView({ block: "nearest" });
+  }, [receipt]);
+  async function submit(data: FormData) {
+    setReceipt(undefined);
     const file = data.get("statement-file");
     if (!(file instanceof File) || file.size < 1 || file.size > 240000) throw new Error("Choose a CSV file up to 240 KB.");
     const nextId = id || crypto.randomUUID();
     setId(nextId);
-    await load("bank-import", {
+    const imported = await load<StatementImportReceipt>("bank-import", {
       id: nextId, account: data.get("bank-account"), start: data.get("statement-start"), end: data.get("statement-end"),
       opening: data.get("opening"), closing: data.get("closing"), csv: await file.text(),
     });
     setId("");
-    await refresh();
-  }}>
+    try {
+      await refresh();
+      setReceipt(imported);
+    } catch {
+      // The import committed even if refreshing the workspace failed.
+      setReceipt({ ...imported, needsReload: true });
+    }
+  }
+  return <div onInvalid={() => setReceipt(undefined)}><WorkspaceForm label="Import statement" onSubmit={submit}>
     <div className="grid gap-2">
       <Label htmlFor="bank-account">Bank or card account</Label>
       <Select name="bank-account" required>
@@ -57,7 +72,29 @@ export function ImportStatementForm({ accounts, load, refresh }: { accounts: Acc
         Use reference, date, description and amount columns in that order. Use YYYY-MM-DD dates and signed amounts from the ledger account’s perspective.
       </p>
     </div>
-  </WorkspaceForm>;
+  </WorkspaceForm>
+    <div ref={receiptRegion} className={receipt ? "mt-4 grid w-full max-w-2xl gap-2 rounded-lg border bg-card p-4 text-card-foreground" : undefined}>
+      <p role="status" aria-atomic="true" className="text-sm wrap-anywhere">{receipt && <>
+        <strong className="font-medium">Statement imported.</strong>{" "}
+        {receipt.accountName} · {receipt.startsOn} to {receipt.endsOn} · {receipt.lineCount} {receipt.lineCount === 1 ? "line" : "lines"}
+      </>}</p>
+      {receipt && <Button asChild variant="outline" className="min-h-11 w-fit">
+        <a href={statementHref} onClick={event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          const sameStatement = window.location.hash === statementHref;
+          if (receipt.needsReload) {
+            event.preventDefault();
+            if (!sameStatement) window.history.pushState(window.history.state, "", statementHref);
+            window.location.reload();
+          } else if (sameStatement) {
+            // Reset Attio's hash selection before the link reopens the same record.
+            window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+            window.dispatchEvent(new HashChangeEvent("hashchange"));
+          }
+        }}>Open statement</a>
+      </Button>}
+    </div>
+  </div>;
 }
 
 export function StatementPanel({ statement, load, money, refresh, canReview, canReadReport }: {

@@ -48,18 +48,31 @@ function parseStatement(body: Record<string, unknown>) {
   return { ...payload, id, hash };
 }
 
-export async function importStatement(member: Member, body: Record<string, unknown>) {
+export type StatementImportReceipt = {
+  id: string;
+  accountName: string;
+  startsOn: string;
+  endsOn: string;
+  lineCount: number;
+};
+
+export async function importStatement(member: Member, body: Record<string, unknown>): Promise<StatementImportReceipt> {
   const data = parseStatement(body);
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const account = await client.query("select 1 from accounts where workspace_id=$1 and code=$2 and bank_account",
+    const account = await client.query<{ name: string }>("select name from accounts where workspace_id=$1 and code=$2 and bank_account",
       [member.workspace_id, data.account]);
     if (!account.rowCount) throw new Problem(404, "Choose a bank or card account.");
-    const prior = await client.query(
+    const receipt = {
+      id: data.id, accountName: account.rows[0].name,
+      startsOn: data.startsOn, endsOn: data.endsOn, lineCount: data.lines.length,
+    };
+    const prior = await client.query<{ id: string; source_hash: string }>(
       `select id,source_hash from bank_statements where workspace_id=$1
        and (id=$2 or (account_code=$3 and starts_on <= $5 and ends_on >= $4))`,
       [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn]);
-    if (prior.rows.some(row => row.source_hash === data.hash)) return { id: prior.rows.find(row => row.source_hash === data.hash).id };
+    const existing = prior.rows.find(row => row.source_hash === data.hash);
+    if (existing) return { ...receipt, id: existing.id };
     if (prior.rowCount) throw new Problem(409, "This account already has a statement covering those dates.");
     if (lock && data.startsOn <= lock) throw new Problem(409, "This statement overlaps a locked period.");
     if ((await client.query(
@@ -77,7 +90,7 @@ export async function importStatement(member: Member, body: Record<string, unkno
        from jsonb_to_recordset($4) as l(reference text,date date,label text,cents bigint)`,
       [member.workspace_id, data.id, data.account, JSON.stringify(data.lines)]);
     await audit(client, member, "statement.imported", data.id);
-    return { id: data.id };
+    return receipt;
   });
 }
 

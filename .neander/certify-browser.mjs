@@ -51,7 +51,7 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
-export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
   const importStatement = page.getByRole("button", { name: "Import bank CSV", exact: true });
@@ -67,11 +67,40 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByLabel("Bank CSV").setInputFiles({
     name: "fictional-statement.csv", mimeType: "text/csv", buffer: Buffer.from(fixture.csv),
   });
-  await page.getByRole("button", { name: "Import statement", exact: true }).click();
-  await page.getByText(/Statement imported/).waitFor();
+  const submit = page.getByRole("button", { name: "Import statement", exact: true });
+  const receipt = page.getByRole("status").filter({ hasText: "Statement imported." });
+  const openStatement = page.getByRole("link", { name: "Open statement", exact: true });
+  const receiptText = `Statement imported. ${fixture.name} · 2027-06-01 to 2027-06-30 · 2 lines`;
+  await submit.click();
+  await receipt.getByText(receiptText, { exact: true }).waitFor();
   const { statement } = await fixture.state();
   const route = "/#statements/" + statement.id;
-  await page.goto(route);
+  assert.equal(await openStatement.getAttribute("href"), route.slice(1));
+  const width = await page.evaluate(() => innerWidth);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Import receipt fits the viewport");
+  check(`${fixture.kind}-csv-import-receipt-${width}px`, true);
+
+  const closing = page.getByLabel("Closing balance");
+  await closing.fill("0");
+  await submit.click();
+  await page.getByRole("alert").getByText("The transactions do not tie to the opening and closing balances.").waitFor();
+  assert.equal(await receipt.count(), 0);
+  assert.equal(await openStatement.count(), 0);
+  check(`${fixture.kind}-csv-rejected-import-clears-receipt`, true);
+
+  await closing.fill(fixture.closing);
+  await submit.click();
+  await receipt.getByText(receiptText, { exact: true }).waitFor();
+  const retried = await fixture.state();
+  assert.equal(retried.statement.id, statement.id);
+  assert.equal(await openStatement.getAttribute("href"), route.slice(1));
+  await openStatement.press("Enter");
+  const record = page.getByRole("region", { name: "Record details" });
+  await record.getByText("Supported CSV match", { exact: true }).waitFor();
+  await record.getByText("Unposted fee exception", { exact: true }).waitFor();
+  assert.equal(new URL(page.url()).hash, route.slice(1));
+  check(`${fixture.kind}-csv-retry-opens-original-statement-${width}px`, true);
+
   const row = text => page.getByRole("listitem").filter({ hasText: text });
   async function match(line, memo, alternate) {
     await line.getByRole("button", { name: "Find match", exact: true }).click();
@@ -109,6 +138,20 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByRole("region", { name: "Record details" }).getByText(fixture.feeMemo, { exact: true }).waitFor();
   assert.equal((await fixture.report(statement.id)).unexplained, "0");
   check(fixture.kind + "-saved-close-and-journal-drilldown", true);
+}
+
+export async function manualStatementJourneys(page, check, fixtures, preparerCookie, reviewerCookie) {
+  const originalViewport = page.viewportSize();
+  try {
+    for (const [index, fixture] of fixtures.entries()) {
+      if (originalViewport && originalViewport.width >= 768) {
+        await page.setViewportSize(index === 0 ? { width: 1440, height: 900 } : { width: 375, height: 667 });
+      }
+      await manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie);
+    }
+  } finally {
+    if (originalViewport && originalViewport.width >= 768) await page.setViewportSize(originalViewport);
+  }
 }
 
 export async function bankRuleJourney(page, check, fixture, controllerCookie, preparerCookie) {
@@ -209,7 +252,7 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
     await payoutBrowserJourney(page, check, fixture);
-    for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+    await manualStatementJourneys(page, check, statements, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await achBatchJourney(page, check, runAch, cookie);
   });

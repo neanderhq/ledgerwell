@@ -169,8 +169,9 @@ export async function manualStatementFixtures(request, { controller, preparer, r
         + "\nfee,2027-06-16,Unposted fee exception," + fee,
       async state() {
         const rows = await request("statements", { actor: reviewer });
-        const statement = rows.find(row => row.name === name);
-        assert.ok(statement, "The browser imported this statement");
+        const imported = rows.filter(row => row.account_code === account);
+        assert.equal(imported.length, 1, "The browser imported exactly one statement for this account");
+        const [statement] = imported;
         return request("statement?id=" + statement.id, { actor: reviewer }).then(detail => ({ statement, detail }));
       },
       matchedJournal,
