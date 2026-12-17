@@ -798,8 +798,11 @@ try {
   await page.getByRole("link", { name: longReference, exact: true }).click();
   await expect(page.getByRole("region", { name: "Record details" }).getByTitle(new RegExp(longReference))).toBeVisible();
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
+  // Hosted bill review leaves the shared page signed in as the reviewer.
+  await context.addCookies([{ name: cookieName, value: reviewer.cookie.slice(cookieName.length + 1), url: origin }]);
+  await page.reload();
   await journalCsvBrowserJourney(page, (name, passed) => assert(passed, name),
-    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), async () => {
+    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), preparer.cookie, async () => {
       const { violations } = await new AxeBuilder({ page }).include("form:has(#journal-file)")
         .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
       assert.deepEqual(violations.map(violation => violation.id), [], "Journal CSV form accessibility");

@@ -541,8 +541,8 @@ export async function structuredBillJourney(page, check, runBills, preparerCooki
   check("structured-bill-credit-reduces-only-selected-department-expense", true);
 }
 
-export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanForm = async () => {}) {
-  await page.goto("/");
+export async function journalCsvBrowserJourney(page, check, runJournalCsv, preparerCookie, scanForm = async () => {}) {
+  await asActor(page, preparerCookie, "/");
   const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
   const importPage = page.getByRole("button", { name: "Import journal CSV", exact: true });
   await navigation.or(importPage).first().waitFor();
@@ -596,7 +596,7 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
     await achBatchJourney(page, check, runAch, cookie);
     await structuredBillJourney(page, check, runBills, cookie, reviewerCookie);
-    await journalCsvBrowserJourney(page, check, runJournalCsv);
+    await journalCsvBrowserJourney(page, check, runJournalCsv, cookie);
     await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
   });
 }
