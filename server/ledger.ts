@@ -2,11 +2,12 @@ import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
 import { requirePayoutReversalDate } from "./payouts";
 import { bookDate, field, Problem, uuid } from "./http";
+import { CONTROL_ACCOUNTS } from "../lib/ledger-accounts";
 
 export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
 export type Line = { account: string; cents: string; department: string | null };
-export type Entry = { id: string; book_date: string; memo: string; lines: Line[] };
+export type Entry = { id: string; book_date: string; memo: string; lines: Line[]; opening_balance?: boolean };
 const standaloneJournal = `j.reverses is null
   and not exists (select 1 from journal_batch_items b where b.workspace_id=j.workspace_id and b.journal_id=j.id)
   and not exists (select 1 from open_items i where i.workspace_id=j.workspace_id and i.id=j.id)
@@ -71,15 +72,17 @@ export async function audit(client: PoolClient, member: Member, action: string, 
 }
 
 export async function insertDraft(client: PoolClient, member: Member, entry: Entry, reverses: string | null = null) {
+  const openingBalance = entry.opening_balance ?? false;
   const { rows: [prior] } = await client.query(
-    "select book_date::text, memo, created_by, reverses, rejected_at from journals where workspace_id=$1 and id=$2",
+    "select book_date::text, memo, created_by, reverses, rejected_at, opening_balance from journals where workspace_id=$1 and id=$2",
     [member.workspace_id, entry.id]);
   if (prior) {
     if (prior.rejected_at) throw new Problem(409, "This journal has been rejected.");
     const previous = await client.query(
       `select account_code as account,amount_cents::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no`, [member.workspace_id, entry.id]);
     if (prior.created_by === member.uid && prior.book_date === entry.book_date && prior.memo === entry.memo &&
-      prior.reverses === reverses && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
+      prior.reverses === reverses && prior.opening_balance === openingBalance &&
+      JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
     throw new Problem(409, "That journal reference is already in use.");
   }
   const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [
@@ -93,18 +96,25 @@ export async function insertDraft(client: PoolClient, member: Member, entry: Ent
     if (found.rowCount !== departments.length) throw new Problem(400, "Select a department from this workspace.");
   }
   await client.query(
-    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses) values ($1,$2,$3,$4,$5,$6)",
-    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses]);
+    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses,opening_balance) values ($1,$2,$3,$4,$5,$6,$7)",
+    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses, openingBalance]);
   await client.query(
     `insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents,department_code)
      select $1,$2,line_number,account,cents,department from unnest($3::text[],$4::bigint[],$5::text[]) with ordinality as line(account,cents,department,line_number)`,
     [member.workspace_id, entry.id, entry.lines.map(line => line.account), entry.lines.map(line => line.cents), entry.lines.map(line => line.department)]);
-  await audit(client, member, reverses ? "journal.reversal_drafted" : "journal.drafted", entry.id);
+  const action = openingBalance ? "journal.opening_balance_drafted" : reverses ? "journal.reversal_drafted" : "journal.drafted";
+  await audit(client, member, action, entry.id);
 }
 
-export async function draft(member: Member, body: Record<string, unknown>) {
-  const entry = { id: uuid(body.id), book_date: bookDate(body.date), memo: field(body.memo, "memo", 180), lines: parseLines(body.lines) };
-  if (entry.lines.some(line => ["1100", "2000"].includes(line.account))) {
+export async function draft(member: Member, body: Record<string, unknown>, openingBalance = false) {
+  if (openingBalance && member.role !== "controller") {
+    throw new Problem(403, "Only a controller can draft opening balances.");
+  }
+  const entry = {
+    id: uuid(body.id), book_date: bookDate(body.date), memo: field(body.memo, "memo", 180),
+    lines: parseLines(body.lines), opening_balance: openingBalance,
+  };
+  if (entry.lines.some(line => CONTROL_ACCOUNTS.includes(line.account))) {
     throw new Problem(400, "Use a receivable or payable to post to a control account.");
   }
   await transaction(async (client) => {
@@ -216,7 +226,7 @@ export async function lockPeriod(member: Member, input: unknown) {
 
 export async function entries(member: Member, id: string | null = null) {
   const result = await db().query(
-    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,
+    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.opening_balance,b.batch_id,
       (${standaloneJournal}) as standalone,
       (select json_agg(json_build_object('id',i.id,'reference',i.reference,'cents',s.amount_cents::text) order by s.item_id)
          from item_settlements s join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
@@ -226,7 +236,7 @@ export async function entries(member: Member, id: string | null = null) {
            order by book_date desc,created_at desc,id limit 200) j
      join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
      left join journal_batch_items b on b.workspace_id=j.workspace_id and b.journal_id=j.id
-     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.created_at,b.batch_id
+     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.opening_balance,j.created_at,b.batch_id
      order by j.book_date desc,j.created_at desc,j.id`, [member.workspace_id, id]);
   return result.rows;
 }

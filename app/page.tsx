@@ -17,6 +17,7 @@ import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { spreadsheetText } from "./forms";
 import { Label } from "@/components/ui/label";
 import {
@@ -24,11 +25,12 @@ import {
 } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Line } from "@/server/ledger";
+import { ACCOUNT_CLASSIFICATIONS, CONTROL_ACCOUNTS } from "@/lib/ledger-accounts";
 import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "@/src/neander-design-pack/attio/2.0.0/AttioFramework";
 
-type Account = { code: string; name: string; kind: string; bank_account: boolean };
+type Account = { code: string; name: string; kind: keyof typeof ACCOUNT_CLASSIFICATIONS; bank_account: boolean };
 type PaymentAllocation = { id: string; reference: string; cents: string };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; allocations?: PaymentAllocation[] | null; lines: Line[] };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; opening_balance: boolean; allocations?: PaymentAllocation[] | null; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; pending: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -58,31 +60,41 @@ function amount(value: string) {
   return (cents < 0n ? "−" : "") + "$" + (absolute / 100n).toLocaleString("en-US") + "." + String(absolute % 100n).padStart(2, "0");
 }
 
-function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> }) {
+type DraftFormProps = { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> };
+
+function DraftForm({ accounts, departments, refresh, openingBalance = false }: DraftFormProps & { openingBalance?: boolean }) {
   const [rows, setRows] = useState([0, 1]);
   const [next, setNext] = useState(2);
-  const [version, setVersion] = useState(0);
+  const [savedId, setSavedId] = useState("");
   const [id, setId] = useState("");
-  return <WorkspaceForm key={version} label="Save draft" onSubmit={async data => {
+  const confirmation = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (openingBalance && savedId) confirmation.current?.focus();
+  }, [openingBalance, savedId]);
+  if (openingBalance && savedId) return <>
+    <p ref={confirmation} tabIndex={-1} role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>
+    <JournalLink id={savedId}>View opening-balance draft</JournalLink>
+  </>;
+  return <WorkspaceForm key={savedId} label={openingBalance ? "Save opening-balance draft" : "Save draft"} onSubmit={async data => {
     const journalId = id || crypto.randomUUID();
     setId(journalId);
-    await load("draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
+    await load(openingBalance ? "opening-balance" : "draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
       lines: rows.map(row => ({ account: data.get(`account-${row}`), amount: data.get(`amount-${row}`),
         department: data.get(`department-${row}`) === "all" ? null : data.get(`department-${row}`) })) });
     await refresh();
     setId("");
     setRows([0, 1]);
     setNext(2);
-    setVersion(value => value + 1);
+    setSavedId(journalId);
   }}>
-    {version > 0 && <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>}
-    <Field id="date" label="Journal date" type="date" initial={today()} />
+    {savedId && <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>}
+    <Field id="date" label={openingBalance ? "Opening date" : "Journal date"} type="date" initial={openingBalance ? undefined : today()} />
     <Field id="memo" label="Memo" />
     <fieldset className="grid gap-3">
       <legend className="mb-2 text-sm font-semibold">Journal lines</legend>
-      <p className="text-sm text-muted-foreground">Enter debits as positive amounts and credits as negative amounts.</p>
-      {rows.map((row, index) => <div key={row} className="grid gap-3 rounded-md border p-3 sm:grid-cols-[2fr_1fr_1fr_auto] sm:items-end">
-        <div className="grid gap-2">
+      <p className="text-sm text-muted-foreground">Enter debits as positive amounts and credits as negative amounts.{openingBalance && " Use receivables or payables for their control accounts."}</p>
+      {rows.map((row, index) => <div key={row} className="grid gap-3 rounded-md border p-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+        <div className="grid min-w-0 gap-2">
           <Label htmlFor={`account-${row}`}>Account {index + 1}</Label>
           <Select name={`account-${row}`} required>
             <SelectTrigger id={`account-${row}`} className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
@@ -98,6 +110,23 @@ function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; de
         onClick={() => { setRows([...rows, next]); setNext(next + 1); }}>Add line</Button>}
     </fieldset>
   </WorkspaceForm>;
+}
+
+function OpeningBalanceAction({ accounts, departments, refresh }: DraftFormProps) {
+  return <Dialog>
+    <DialogTrigger asChild>
+      <Button className="min-h-11">Opening balances</Button>
+    </DialogTrigger>
+    <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
+      <DialogTitle>Draft opening balances</DialogTitle>
+      <DialogDescription>Enter balances as of your migration date. They appear in reports after a different reviewer posts the draft.</DialogDescription>
+      <DraftForm accounts={accounts.filter(account => !CONTROL_ACCOUNTS.includes(account.code))}
+        departments={departments} refresh={refresh} openingBalance />
+      <DialogClose asChild>
+        <Button type="button" variant="outline" className="min-h-11 w-fit">Close</Button>
+      </DialogClose>
+    </DialogContent>
+  </Dialog>;
 }
 
 function Reports() {
@@ -343,7 +372,13 @@ export default function Page() {
       id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit },
       recordPage: {
         properties: [{ label: "Journal date", icon: "clock", value: entry.book_date }, { label: "Status", icon: "check", value: status }],
-        highlights: [{ label: "Status", icon: "check", value: status }],
+        highlights: [
+          { label: "Status", icon: "check", value: status },
+          ...(entry.opening_balance ? [
+            { label: "Journal type", icon: "note" as const, value: "Opening balance" },
+            { label: "Journal date", icon: "clock" as const, value: entry.book_date },
+          ] : []),
+        ],
         tabs: [{ id: "overview", label: "Journal", icon: "note" }],
         primaryAction: canReview && !entry.batch_id ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
@@ -385,6 +420,8 @@ export default function Page() {
       id: "accounts", label: "Chart of accounts", singular: "account", icon: "company", selectable: false, customColumns: false,
       columns: [{ key: "code", label: "Code", width: 100, sortable: true }, { key: "kind", label: "Type", width: 200, sortable: true }],
       records: accounts.map(account => ({ id: account.code, name: account.name, fields: { code: account.code, kind: account.kind } })),
+      groupBy: row => ACCOUNT_CLASSIFICATIONS[row.kind as Account["kind"]],
+      primaryAction: canClose ? <OpeningBalanceAction accounts={accounts} departments={departments} refresh={refresh} /> : undefined,
     }, {
       id: "statements", label: "Bank statements", singular: "statement", icon: "company", selectable: false, customColumns: false,
       columns: [

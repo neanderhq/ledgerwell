@@ -106,6 +106,13 @@
       "when": 1796908400000,
       "tag": "0014_member_invitations",
       "breakpoints": false
+    },
+    {
+      "idx": 15,
+      "version": "7",
+      "when": 1796908500000,
+      "tag": "0015_opening_balances",
+      "breakpoints": false
     }
   ]
 }
