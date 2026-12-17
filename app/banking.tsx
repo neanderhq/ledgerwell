@@ -140,7 +140,10 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
               <SelectContent>{options.choices.map(option => <SelectItem key={`${option.id}:${option.line_no}`} value={`${option.id}:${option.line_no}`}>{option.book_date} · {option.memo}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-        </WorkspaceForm> : <p className="text-sm text-muted-foreground">No available posted lines have this amount.</p>)}
+        </WorkspaceForm> : <div role="status" className="grid gap-1 text-sm text-muted-foreground wrap-anywhere">
+          <p>No available posted journal lines for {statement.name} match {money(line.amount_cents)}.</p>
+          <p>If the matching journal is pending review, ask a separate reviewer to post it. Then return to this statement and choose Find match again.</p>
+        </div>)}
         {!line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
           options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
             statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}

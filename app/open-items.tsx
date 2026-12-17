@@ -38,11 +38,11 @@ function AccountField({ id, choices }: { id: string; choices: Account[] }) {
 
 export function OpenItemEntry({ kind, accounts, departments, load, refresh }: { kind: Item["kind"]; accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void> }) {
   const [id, setId] = useState("");
-  const [saved, setSaved] = useState(0);
+  const [savedId, setSavedId] = useState("");
   const [includeTax, setIncludeTax] = useState(false);
   const receivable = kind === "receivable";
   const document = receivable ? "invoice" : "bill";
-  return <WorkspaceForm key={saved} label={`Save ${document} draft`} onSubmit={async data => {
+  return <WorkspaceForm key={savedId} label={`Save ${document} draft`} onSubmit={async data => {
     const itemId = id || crypto.randomUUID();
     setId(itemId);
     await load("open-item", {
@@ -57,9 +57,12 @@ export function OpenItemEntry({ kind, accounts, departments, load, refresh }: { 
     setId("");
     setIncludeTax(false);
     await refresh();
-    setSaved(index => index + 1);
+    setSavedId(itemId);
   }}>
-    {saved > 0 && <p role="status" className="text-sm">Draft saved. It will appear in aging after a reviewer posts the journal.</p>}
+    {savedId && <div>
+      <p role="status" className="text-sm">Draft saved and pending review. Ask a separate reviewer to post the journal.</p>
+      <JournalLink id={savedId}>Open {document} journal</JournalLink>
+    </div>}
     <Field id="counterparty" label={receivable ? "Customer" : "Supplier"} />
     <Field id="reference" label={receivable ? "Invoice reference" : "Bill reference"} />
     <div className="grid gap-4 sm:grid-cols-2">
@@ -206,7 +209,9 @@ export function Aging({ kind, accounts, load, refresh, money }: {
         <ul className="grid divide-y">{rows.map(row => <li key={row.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
           <div className="min-w-0">
             <p className="font-medium wrap-anywhere">{row.counterparty} · {row.reference}</p>
-            <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
+            <p className="text-sm text-muted-foreground">{row.posted ? `Posted · Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` :
+              "Pending review · A separate reviewer must post the journal."}</p>
+            <JournalLink id={row.id}>Open {kind === "payable" ? "bill" : "invoice"} journal</JournalLink>
           </div>
           {row.posted && <Button variant="outline" className="min-h-11" onClick={event => { trigger.current = event.currentTarget; setId(""); setSelected(row); }}>Record settlement</Button>}
         </li>)}</ul>}

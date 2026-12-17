@@ -51,13 +51,68 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
+async function openWorkspacePage(page, name) {
+  const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+  const destination = page.getByRole("button", { name, exact: true });
+  await navigation.or(destination).first().waitFor();
+  if (await navigation.isVisible()) await navigation.click();
+  await destination.click();
+}
+
+async function saveReviewBill(page, date) {
+  await openWorkspacePage(page, "New bill");
+  for (const [label, value] of [
+    ["Supplier", "Fictional Office Supplies"], ["Bill reference", "REVIEW-HANDOFF"],
+    ["Document date", date], ["Due date", date], ["Amount (USD)", "20.00"],
+  ]) await page.getByLabel(label, { exact: true }).fill(value);
+  await page.getByRole("combobox", { name: "Account", exact: true }).click();
+  await page.getByRole("option", { name: /^6100 ·/ }).click();
+  await page.getByRole("button", { name: "Save bill draft", exact: true }).click();
+  await page.getByText("Draft saved and pending review. Ask a separate reviewer to post the journal.", { exact: true }).waitFor();
+  const journal = page.getByRole("link", { name: "Open bill journal", exact: true });
+  const path = "/" + await journal.getAttribute("href");
+  await openWorkspacePage(page, "Payables");
+  await page.getByLabel("As of", { exact: true }).fill(date);
+  await page.getByRole("button", { name: "Show aging", exact: true }).click();
+  const bill = page.getByRole("listitem").filter({ hasText: "REVIEW-HANDOFF" });
+  await bill.getByText("Pending review · A separate reviewer must post the journal.").waitFor();
+  await bill.getByRole("link", { name: "Open bill journal", exact: true }).click();
+  await page.getByRole("region", { name: "Record details" }).getByText(/Ask a separate reviewer/).waitFor();
+  assert.equal(new URL(page.url()).hash, path.slice(1));
+  return path;
+}
+
+async function saveMatchingJournal(page, fixture, date) {
+  await openWorkspacePage(page, "New journal");
+  await page.getByLabel("Journal date", { exact: true }).fill(date);
+  await page.getByLabel("Memo", { exact: true }).fill(fixture.feeMemo);
+  for (const [number, account, amount] of [[1, fixture.account, fixture.fee], [2, "6107", fixture.fee.slice(1)]]) {
+    await page.getByRole("combobox", { name: "Account " + number, exact: true }).click();
+    await page.getByRole("option", { name: new RegExp("^" + account + " ·") }).click();
+    await page.getByLabel("Amount " + number, { exact: true }).fill(amount);
+  }
+  await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  const journal = page.getByRole("link", { name: "Open journal", exact: true });
+  const path = "/" + await journal.getAttribute("href");
+  await journal.click();
+  const details = page.getByRole("region", { name: "Record details" });
+  await details.getByText("Pending review", { exact: true }).first().waitFor();
+  await details.getByText("This draft is pending review. Ask a separate reviewer to open this journal and choose Post journal.").waitFor();
+  assert.equal(await details.getByRole("button", { name: "Post journal", exact: true }).count(), 0);
+  return path;
+}
+
+async function postJournalAsReviewer(page, reviewerCookie, path) {
+  await asActor(page, reviewerCookie, path);
+  const details = page.getByRole("region", { name: "Record details" });
+  await details.getByText("Review the draft below, then choose Post journal.").waitFor();
+  await details.getByRole("button", { name: "Post journal", exact: true }).click();
+  await details.getByText("Posted", { exact: true }).first().waitFor();
+}
+
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
   await asActor(page, preparerCookie, "/");
-  const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
-  const importStatement = page.getByRole("button", { name: "Import bank CSV", exact: true });
-  await openNavigation.or(importStatement).first().waitFor();
-  if (await openNavigation.isVisible()) await openNavigation.click();
-  await importStatement.click();
+  await openWorkspacePage(page, "Import bank CSV");
   await page.getByRole("combobox", { name: "Bank or card account" }).click();
   await page.getByRole("option", { name: fixture.name, exact: true }).click();
   for (const [label, value] of [
@@ -71,6 +126,17 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByText(/Statement imported/).waitFor();
   const { statement } = await fixture.state();
   const route = "/#statements/" + statement.id;
+  const date = "2027-06-16";
+  const bill = fixture.kind === "asset" ? await saveReviewBill(page, date) : undefined;
+  if (bill) {
+    check("bill-draft-links-to-journal-pending-review", true);
+    await page.goto("/");
+  }
+  const feePath = await saveMatchingJournal(page, fixture, date);
+  const fee = feePath.split("/").at(-1);
+  const otherMemo = "Unrelated pending journal " + fixture.kind;
+  await fixture.draftOther(otherMemo);
+  check(fixture.kind + "-reviewer-cannot-post-own-draft", true);
   await page.goto(route);
   const row = text => page.getByRole("listitem").filter({ hasText: text });
   async function match(line, memo, alternate) {
@@ -84,7 +150,15 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await match(row("Supported CSV match"), fixture.candidate, fixture.alternate);
   const exception = row("Unposted fee exception");
   await exception.getByRole("button", { name: "Find match" }).click();
-  await exception.getByText("No available posted lines have this amount.").waitFor();
+  const empty = exception.getByRole("status");
+  await empty.getByText(`No available posted journal lines for ${fixture.name} match −$${fixture.fee.slice(1)}.00.`).waitFor();
+  await empty.getByText(/ask a separate reviewer to post it.*Find match again/).waitFor();
+  assert.equal(await exception.getByRole("combobox", { name: "Posted journal line" }).count(), 0);
+  for (const memo of [fixture.feeMemo, otherMemo, "REVIEW-HANDOFF", "Other company cash fixture"]) {
+    assert.equal(await exception.getByText(memo, { exact: false }).count(), 0);
+  }
+  assert.deepEqual(await fixture.available(statement.id), []);
+  check(fixture.kind + "-pending-journal-handoff-and-posted-only-candidates", true);
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
@@ -93,9 +167,22 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   assert.equal(detail.lines.find(line => line.reference === "fee").journal_id, null);
   check(fixture.kind + "-csv-manual-match-and-open-exception", true);
 
-  const fee = await fixture.postFee();
+  if (bill) {
+    await postJournalAsReviewer(page, reviewerCookie, bill);
+    assert.deepEqual(await fixture.available(statement.id), [], "A posted bill does not create a bank line");
+    await asActor(page, preparerCookie, "/");
+    await openWorkspacePage(page, "Payables");
+    await page.getByLabel("As of", { exact: true }).fill(date);
+    await page.getByRole("button", { name: "Show aging", exact: true }).click();
+    await page.getByRole("listitem").filter({ hasText: "REVIEW-HANDOFF" }).getByText(/^Posted · Due/).waitFor();
+    check("bill-posted-by-separate-reviewer", true);
+  }
+  await postJournalAsReviewer(page, reviewerCookie, feePath);
   await asActor(page, preparerCookie, route);
+  assert.deepEqual((await fixture.available(statement.id)).map(candidate => candidate.id), [fee]);
   await match(exception, fixture.feeMemo);
+  assert.equal((await fixture.state()).detail.lines.find(line => line.reference === "fee").journal_id, fee);
+  check(fixture.kind + "-preparer-matches-same-line-after-reviewer-posts", true);
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
