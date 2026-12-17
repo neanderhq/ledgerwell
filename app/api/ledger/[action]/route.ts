@@ -3,7 +3,7 @@ import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setu
 import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewStatement, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
-import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
+import { createOpenItem, listOpenItems, listSuppliers, recordAchBatch, recordSettlement } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
@@ -77,6 +77,7 @@ export function GET(request: Request, context: Context) {
     }
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
     if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
+    if (action === "suppliers") return response(await listSuppliers(member));
     if (action === "batch-detail") return response(await batchDetail(member, new URL(request.url).searchParams.get("id")));
     if (action === "attachments") return response(await listAttachments(member,new URL(request.url).searchParams.get("journal")));
     if (action === "journal-batches") return response(await listBatches(member));

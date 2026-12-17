@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkStructuredBills, checkJournalCsvImport } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, structuredBillJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -663,6 +663,14 @@ try {
   }
   await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
     save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
+  await structuredBillJourney(page, (name, result) => assert.equal(result, true, name),
+    save => checkStructuredBills(call, { controller, preparer, reviewer }, save), preparer.cookie, reviewer.cookie);
+  if (!manualPhone) {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await structuredBillJourney(page, (name, result) => assert.equal(result, true, name),
+      save => checkStructuredBills(call, { controller, preparer, reviewer }, save), preparer.cookie, reviewer.cookie);
+  }
+  console.log("Structured bills reused a supplier, balanced two expense lines, required independent posting, and aged from invoice terms.");
   for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
     await page.setViewportSize(viewport);
     await manualJournalJourney(page, (name, result) => assert.equal(result, true, name),
@@ -790,8 +798,11 @@ try {
   await page.getByRole("link", { name: longReference, exact: true }).click();
   await expect(page.getByRole("region", { name: "Record details" }).getByTitle(new RegExp(longReference))).toBeVisible();
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
+  // Hosted bill review leaves the shared page signed in as the reviewer.
+  await context.addCookies([{ name: cookieName, value: reviewer.cookie.slice(cookieName.length + 1), url: origin }]);
+  await page.reload();
   await journalCsvBrowserJourney(page, (name, passed) => assert(passed, name),
-    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), async () => {
+    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), preparer.cookie, async () => {
       const { violations } = await new AxeBuilder({ page }).include("form:has(#journal-file)")
         .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
       assert.deepEqual(violations.map(violation => violation.id), [], "Journal CSV form accessibility");

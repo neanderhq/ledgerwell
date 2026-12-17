@@ -462,8 +462,87 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanForm = async () => {}) {
-  await page.goto("/");
+export async function structuredBillJourney(page, check, runBills, preparerCookie, reviewerCookie) {
+  async function openSection(name) {
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    const section = page.getByRole("button", { name, exact: true });
+    await navigation.or(section).first().waitFor();
+    if (await navigation.isVisible()) await navigation.click();
+    await section.click();
+  }
+  async function choose(scope, name, option) {
+    await scope.getByRole("combobox", { name, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: typeof option === "string" }).click();
+  }
+  async function expense(index, { account, amount, department }) {
+    const row = page.getByRole("group", { name: "Line " + index, exact: true });
+    await choose(row, "Account", new RegExp("^" + account + " · "));
+    await row.getByLabel("Amount (USD)", { exact: true }).fill(amount);
+    if (department) await choose(row, "Department", department === "FIN" ? "Finance" : "Operations");
+    else assert.match(await row.getByRole("combobox", { name: "Department" }).innerText(), /Unassigned/);
+  }
+
+  await asActor(page, preparerCookie, "/");
+  async function saveInBrowser({ supplier, first, secondReference }) {
+    await openSection("New bill");
+    await choose(page, "Supplier", "Add new supplier");
+    await page.getByLabel("New supplier name", { exact: true }).fill(supplier);
+    await page.getByLabel("Bill reference", { exact: true }).fill(first.reference);
+    await page.getByLabel("Invoice date", { exact: true }).fill(first.invoiceDate);
+    await page.getByLabel("GL posting date", { exact: true }).fill(first.postingDate);
+    await choose(page, "Due date method", "Use payment terms");
+    await page.getByLabel("Days after invoice date", { exact: true }).fill(String(first.termsDays));
+    for (const [index, line] of first.lines.entries()) {
+      if (index > 0) await page.getByRole("button", { name: "Add expense line" }).click();
+      await expense(index + 1, line);
+    }
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    check("structured-bill-lines-fit-viewport", true);
+    const save = page.getByRole("button", { name: "Save bill draft" });
+    await save.click();
+    await page.getByText(/Draft saved\. It will appear in aging/).waitFor();
+    await choose(page, "Supplier", supplier);
+    await page.getByLabel("Bill reference", { exact: true }).fill(secondReference);
+    await page.getByLabel("Invoice date", { exact: true }).fill(first.invoiceDate);
+    await page.getByLabel("GL posting date", { exact: true }).fill(first.postingDate);
+    await page.getByLabel("Due date", { exact: true }).fill("2026-11-25");
+    await expense(1, first.lines.at(-1));
+    await save.click();
+    await page.waitForFunction(() => document.querySelector("#bill-reference")?.value === "");
+  }
+  async function creditInBrowser({ reference, asOf, account, amount }) {
+    await asActor(page, reviewerCookie, "/");
+    await openSection("Payables");
+    await page.getByLabel("As of", { exact: true }).fill(asOf);
+    await page.getByRole("button", { name: "Show aging", exact: true }).click();
+    const row = page.getByRole("listitem").filter({ has: page.getByText(new RegExp(" · " + reference + "$")) });
+    await row.getByText(/Invoice 2026-09-15 · GL date 2026-11-02 · Age 62 days/).waitFor();
+    await row.getByText("Due 2026-11-14 · $35.10 outstanding", { exact: true }).waitFor();
+    check("structured-bills-reuse-supplier-and-age-from-invoice-date", true);
+    await row.getByRole("button", { name: "Record settlement" }).click();
+    await choose(page, "Settlement type", "Credit");
+    await page.getByLabel("Settlement date", { exact: true }).fill(asOf);
+    await page.getByLabel("Amount (USD)", { exact: true }).fill(amount);
+    await choose(page, "Account", new RegExp("^" + account + " · "));
+    await page.getByRole("combobox", { name: "Credit department", exact: true }).click();
+    const finance = page.getByRole("option", { name: "Finance (FIN)", exact: true });
+    await finance.waitFor();
+    assert.deepEqual(await page.getByRole("option").allTextContents(), ["Finance (FIN)", "Operations (OPS)"]);
+    await finance.click();
+    const saved = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/settlement"
+      && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Save settlement draft" }).click();
+    const response = await saved;
+    assert.equal(response.status(), 201, "POST /api/ledger/settlement");
+    await page.getByRole("button", { name: "Save settlement draft" }).waitFor({ state: "hidden" });
+    return response.json();
+  }
+  await runBills({ saveInBrowser, creditInBrowser });
+  check("structured-bill-credit-reduces-only-selected-department-expense", true);
+}
+
+export async function journalCsvBrowserJourney(page, check, runJournalCsv, preparerCookie, scanForm = async () => {}) {
+  await asActor(page, preparerCookie, "/");
   const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
   const importPage = page.getByRole("button", { name: "Import journal CSV", exact: true });
   await navigation.or(importPage).first().waitFor();
@@ -507,7 +586,7 @@ export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanF
   await runJournalCsv({ download, upload, check });
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv }) {
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runBills, runJournalCsv }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
@@ -516,7 +595,8 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
     await achBatchJourney(page, check, runAch, cookie);
-    await journalCsvBrowserJourney(page, check, runJournalCsv);
+    await structuredBillJourney(page, check, runBills, cookie, reviewerCookie);
+    await journalCsvBrowserJourney(page, check, runJournalCsv, cookie);
     await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
   });
 }
