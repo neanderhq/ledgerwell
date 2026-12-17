@@ -171,6 +171,7 @@ export function POST(request: Request, context: Context) {
     if (action === "member") return response(await inviteMember(member, body, expected), 201);
     if (action === "member-invitation-cancel") return response(await cancelInvitation(member, body));
     if (action === "draft") return response(await draft(member, body), 201);
+    if (action === "opening-balance") return response(await draft(member, body, true), 201);
     if (action === "post") return response(await post(member, body.id));
     if (action === "reject") return response(await reject(member, body.id));
     if (action === "reverse") return response(await reverse(member, body), 201);

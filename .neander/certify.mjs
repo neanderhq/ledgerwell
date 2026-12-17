@@ -4,6 +4,56 @@ import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 
+export async function checkOpeningBalances(request, { controller, preparer, reviewer }, saveInBrowser) {
+  const accounts = [
+    { code: "1061", name: "Migration operating cash", kind: "asset", bankAccount: true },
+    { code: "2161", name: "Migration card payable", kind: "liability", bankAccount: true },
+    { code: "3061", name: "Migration capital", kind: "equity" },
+  ];
+  const balances = async date => {
+    const results = await request("trial-balance?date=" + date, { actor: reviewer });
+    return accounts.map(({ code }) => results.find(account => account.code === code)?.cents);
+  };
+  const date = "2030-01-02";
+  const zero = ["0", "0", "0"];
+  await request("account", { actor: preparer, data: accounts[0], status: 403 });
+  for (const data of accounts) await request("account", { actor: controller, data, status: 201 });
+  assert.deepEqual(await balances(date), zero, "Account creation leaves opening balances at zero");
+  const entry = {
+    id: randomUUID(), date, memo: "Fictional migration opening balances",
+    lines: accounts.map(({ code }, index) => ({ account: code, amount: ["120.00", "-20.00", "-100.00"][index] })),
+  };
+  for (const actor of [preparer, reviewer]) {
+    await request("opening-balance", { actor, data: entry, status: 403 });
+  }
+  await request("opening-balance", { actor: controller, data: { ...entry, lines: entry.lines.slice(0, 2) }, status: 400 });
+  await request("opening-balance", { actor: controller, data: { ...entry, date: "2030-02-30" }, status: 400 });
+  const controlLines = [{ account: "1100", amount: "100" }, { account: "2000", amount: "-100" }];
+  await request("opening-balance", { actor: controller, data: { ...entry, lines: controlLines }, status: 400 });
+  await request("journal?id=" + entry.id, { actor: reviewer, status: 404 });
+
+  const id = saveInBrowser ? await saveInBrowser({ entry, accounts }) : entry.id;
+  const data = { ...entry, id };
+  assert.deepEqual(await request("opening-balance", { actor: controller, data, status: 201 }), { id });
+  assert.deepEqual(await request("opening-balance", { actor: controller, data, status: 201 }), { id });
+  await request("draft", { actor: controller, data, status: 409 });
+  const read = () => request("journal?id=" + id, { actor: reviewer });
+  const saved = await read();
+  const owner = await request("workspace", { actor: controller });
+  assert.equal(saved.created_by, owner.uid);
+  assert.equal(saved.book_date, date);
+  assert.equal(saved.opening_balance, true);
+  assert.equal(saved.posted_at, null);
+  assert.deepEqual(await balances(date), zero, "Draft opening balances stay out of reports");
+  await request("post", { actor: controller, data: { id }, status: 403 });
+  await request("post", { actor: preparer, data: { id }, status: 403 });
+  await request("post", { actor: reviewer, data: { id } });
+  assert.ok((await read()).posted_at);
+  assert.deepEqual(await balances("2030-01-01"), zero, "Posted balances respect the report date");
+  assert.deepEqual(await balances(date), ["12000", "-2000", "-10000"]);
+  return { id, ownerId: owner.uid };
+}
+
 export async function checkPayoutAndReceivables(request, { controller, preparer, reviewer }, reviewBrowser) {
   const reportDate = "2027-04-30";
   const payoutDate = "2027-04-15";
@@ -463,16 +513,19 @@ async function certify() {
     ? (await import(browserPath)).checkHostedPayout : undefined;
   const actors = { controller, preparer, reviewer };
   let ach;
+  let opening;
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
+  const runOpening = async saveInBrowser => opening = await checkOpeningBalances(request, actors, saveInBrowser);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch });
+      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch, runOpening });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
   ach ??= await runAch();
+  opening ??= await runOpening();
 
   await request("sign-out", { actor: reviewer, data: {} });
   await request("workspace", { actor: reviewer, status: 401 });
@@ -480,7 +533,7 @@ async function certify() {
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links" },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. Opening balance " + opening.id + " required a controller draft and separate reviewer posting, then appeared on the correct report date." },
   }));
 }
 

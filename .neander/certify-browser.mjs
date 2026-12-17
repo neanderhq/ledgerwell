@@ -51,6 +51,68 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
+export async function openingBalanceJourney(page, check, { entry, accounts }, controllerCookie, preparerCookie, inspect) {
+  async function openChart(cookie) {
+    await asActor(page, cookie, "/");
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    const chart = page.getByRole("button", { name: "Chart of accounts", exact: true });
+    await navigation.or(chart).first().waitFor();
+    if (await navigation.isVisible()) await navigation.click();
+    await chart.click();
+    await page.getByRole("cell", { name: accounts[0].name, exact: true }).waitFor();
+  }
+  const action = page.getByRole("button", { name: "Opening balances", exact: true });
+  await openChart(preparerCookie);
+  assert.equal(await action.count(), 0);
+  check("opening-balance-preparer-hidden", true);
+  await openChart(controllerCookie);
+  const rows = page.getByRole("table").locator("tbody tr");
+  const grouped = await rows.evaluateAll(items => {
+    let group = "";
+    return items.flatMap(row => {
+      if (row.classList.contains("at-data-table__group")) {
+        group = row.querySelector("strong")?.textContent ?? "";
+        return [];
+      }
+      return [[row.cells[0].textContent?.trim(), group]];
+    });
+  });
+  const groups = new Map(grouped);
+  assert.equal(groups.get(accounts[0].name), "Assets");
+  assert.equal(groups.get(accounts[1].name), "Liabilities");
+  check("chart-groups-cash-and-liabilities", true);
+  await inspect?.();
+
+  await action.focus();
+  await action.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Draft opening balances" });
+  await dialog.waitFor();
+  await inspect?.('[role="dialog"]');
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await action.and(page.locator(":focus")).waitFor();
+  await action.click();
+  await dialog.getByLabel("Opening date").fill(entry.date);
+  await dialog.getByLabel("Memo").fill(entry.memo);
+  await dialog.getByRole("button", { name: "Add line", exact: true }).click();
+  for (const [index, account] of accounts.entries()) {
+    await dialog.getByRole("combobox", { name: `Account ${index + 1}`, exact: true }).click();
+    await page.getByRole("option", { name: `${account.code} · ${account.name}`, exact: true }).click();
+    await dialog.getByLabel(`Amount ${index + 1}`, { exact: true }).fill(entry.lines[index].amount);
+  }
+  await dialog.getByRole("button", { name: "Save opening-balance draft" }).click();
+  await dialog.getByText("Draft saved. Ask a reviewer to post it.", { exact: true }).waitFor();
+  const link = dialog.getByRole("link", { name: "View opening-balance draft" });
+  const id = (await link.getAttribute("href")).split("/").at(-1);
+  await link.click();
+  const journal = page.getByRole("region", { name: "Record details" });
+  await journal.getByText("Opening balance", { exact: true }).waitFor();
+  await journal.getByText(entry.date, { exact: true }).first().waitFor();
+  assert.equal(await journal.getByRole("button", { name: "Post journal" }).count(), 0);
+  check("opening-balance-controller-draft", true);
+  return id;
+}
+
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
@@ -204,7 +266,7 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch }) {
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runOpening }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
@@ -212,5 +274,7 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await achBatchJourney(page, check, runAch, cookie);
+    await runOpening(opening => openingBalanceJourney(page, check, opening, controllerCookie, cookie));
+    check("opening-balance-approval-and-report-date", true);
   });
 }

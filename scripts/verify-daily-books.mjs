@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch, checkOpeningBalances } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney, openingBalanceJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -595,6 +595,41 @@ try {
   console.log("Saved Bank Rule reused across two CSV statement periods with visible discrepancies, ambiguity and separate approval.");
   await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
     save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
+  const check = (name, result) => assert.equal(result, true, name);
+  const { id, ownerId } = await checkOpeningBalances(call, { controller, preparer, reviewer }, fixture =>
+    openingBalanceJourney(page, check, fixture, controller.cookie, preparer.cookie, async dialog => {
+      const original = page.viewportSize();
+      for (const viewport of [{ width: 375, height: 812 }, { width: 1440, height: 900 }]) {
+        await page.setViewportSize(viewport);
+        const target = page.locator(dialog ?? ".at-framework__object-collection");
+        const fits = await target.evaluate(element => element.scrollWidth <= element.clientWidth + 1
+          && document.documentElement.scrollWidth <= innerWidth + 1);
+        assert.ok(fits, "Opening balances fit viewport " + viewport.width);
+        for (const dark of [false, true]) {
+          await page.evaluate(dark => document.documentElement.classList.toggle("dark", dark), dark);
+          const { violations } = await new AxeBuilder({ page }).include(dialog ?? ".at-framework__object-collection")
+            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+          assert.deepEqual(violations.map(({ id, nodes }) => [id, nodes.map(node => node.target)]), [], "Opening balances accessibility");
+        }
+        await page.evaluate(() => document.documentElement.classList.remove("dark"));
+      }
+      if (original) await page.setViewportSize(original);
+    }));
+  const auditDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await auditDb.connect();
+  try {
+    const { rows } = await auditDb.query(
+      "select action,actor from audit_events where workspace_id=$1 and target=$2 order by id",
+      [workspaceId, id],
+    );
+    assert.deepEqual(rows, [
+      { action: "journal.opening_balance_drafted", actor: ownerId },
+      { action: "journal.posted", actor: reviewerId },
+    ]);
+  } finally {
+    await auditDb.end();
+  }
+  console.log("Grouped chart and dated opening balances passed controller authorization, independent posting, audit and reporting checks.");
 } finally {
   await manualBrowser.close();
 }
