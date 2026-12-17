@@ -1,0 +1,3 @@
+reference,date,memo,account,amount
+EXAMPLE-1,2027-01-15,Fictional payroll example,5000,125.00
+EXAMPLE-1,2027-01-15,Fictional payroll example,1000,-125.00
