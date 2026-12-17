@@ -51,6 +51,86 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
+export async function manualJournalJourney(page, check, memo, preparerCookie, reviewerCookie) {
+  await asActor(page, preparerCookie, "/");
+  const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+  const create = page.getByRole("button", { name: "New journal", exact: true });
+  await navigation.or(create).first().waitFor();
+  if (await navigation.isVisible()) await navigation.click();
+  await create.click();
+  await page.getByLabel("Journal date").fill("2027-12-01");
+  await page.getByLabel("Memo").fill(memo);
+  for (const [line, account] of [[1, "1000 · Operating cash"], [2, "3000 · Contributed capital"]]) {
+    await page.getByRole("combobox", { name: "Account " + line, exact: true }).click();
+    await page.getByRole("option", { name: account, exact: true }).click();
+  }
+
+  const debit = page.getByLabel("Debit 1", { exact: true });
+  const credit = page.getByLabel("Credit 2", { exact: true });
+  const otherCredit = page.getByLabel("Credit 1", { exact: true });
+  const save = page.getByRole("button", { name: "Save draft", exact: true });
+  const totals = page.getByRole("region", { name: "Journal totals" });
+  const expectTotal = (region, label, value) =>
+    region.getByText(label, { exact: true }).locator("..").getByText(value, { exact: true }).waitFor();
+
+  await save.click();
+  await page.getByText("Line 1. Enter a debit or credit on this line.", { exact: true }).waitFor();
+  await debit.fill("25.00");
+  await otherCredit.fill("1.00");
+  await page.getByText("Line 1. Enter either a debit or a credit on this line.", { exact: true }).waitFor();
+  await otherCredit.clear();
+  for (const invalid of ["-25.00", "24.001"]) {
+    await credit.fill(invalid);
+    await page.getByText(/^Line 2\. Enter a positive amount/).waitFor();
+    assert.equal(await credit.getAttribute("aria-invalid"), "true");
+  }
+  await credit.fill("0.00");
+  await page.getByText("Line 2. Enter an amount greater than zero.", { exact: true }).waitFor();
+  check("manual-journal-invalid-lines-identified", true);
+
+  await credit.fill("24.00");
+  await expectTotal(totals, "Total debits", "$25.00");
+  await expectTotal(totals, "Total credits", "$24.00");
+  await expectTotal(totals, "Difference", "$1.00");
+  await save.click();
+  await page.getByRole("alert").filter({ hasText: "Debits and credits must balance." }).waitFor();
+  await credit.fill("25.00");
+  await expectTotal(totals, "Difference", "$0.00");
+  await totals.getByText("Debits and credits balance.", { exact: true }).waitFor();
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Journal form fits the viewport");
+  check("manual-journal-live-totals-and-zero-difference", true);
+
+  const postResponse = action => page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/api/ledger/" + action && response.request().method() === "POST"
+  );
+  const [saved] = await Promise.all([postResponse("draft"), save.click()]);
+  assert.equal(saved.status(), 201);
+  const { id } = await saved.json();
+  await page.getByText("Draft saved. Ask a reviewer to post it.", { exact: true }).waitFor();
+  const recordPath = "/#journals/" + id;
+  await asActor(page, preparerCookie, recordPath);
+  const details = page.getByRole("region", { name: memo + " record panel" });
+  await details.getByText("Draft", { exact: true }).first().waitFor();
+  const post = details.getByRole("button", { name: "Post journal", exact: true });
+  assert.equal(await post.count(), 0);
+  await details.getByRole("columnheader", { name: "Debit", exact: true }).waitFor();
+  await details.getByRole("columnheader", { name: "Credit", exact: true }).waitFor();
+  const debitRow = details.getByRole("row").filter({ hasText: "Operating cash" });
+  const creditRow = details.getByRole("row").filter({ hasText: "Contributed capital" });
+  assert.deepEqual((await debitRow.getByRole("cell").allTextContents()).slice(-2), ["$25.00", "—"]);
+  assert.deepEqual((await creditRow.getByRole("cell").allTextContents()).slice(-2), ["—", "$25.00"]);
+  await expectTotal(details.getByRole("region", { name: "Journal totals" }), "Difference", "$0.00");
+  check("manual-journal-draft-persists-with-separate-columns", true);
+
+  await asActor(page, reviewerCookie, recordPath);
+  const [posted] = await Promise.all([postResponse("post"), post.click()]);
+  assert.equal(posted.status(), 200);
+  await details.getByText("Posted", { exact: true }).first().waitFor();
+  await page.reload();
+  await details.getByText("Posted", { exact: true }).first().waitFor();
+  check("manual-journal-separate-reviewer-posts", true);
+}
+
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
@@ -212,5 +292,6 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await achBatchJourney(page, check, runAch, cookie);
+    await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
   });
 }

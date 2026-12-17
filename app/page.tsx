@@ -13,6 +13,7 @@ import { TaxHandoff } from "./tax-handoff";
 import { AccountForm } from "./account-form";
 import { ImportStatementForm, StatementPanel, type Statement } from "./banking";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
@@ -58,21 +59,79 @@ function amount(value: string) {
   return (cents < 0n ? "−" : "") + "$" + (absolute / 100n).toLocaleString("en-US") + "." + String(absolute % 100n).padStart(2, "0");
 }
 
+type DraftLine = { id: number; debit: string; credit: string };
+
+function draftLine(id: number): DraftLine {
+  return { id, debit: "", credit: "" };
+}
+
+function readDraftAmount(row: DraftLine) {
+  const debit = row.debit.trim();
+  const credit = row.credit.trim();
+  if (debit && credit) return { error: "Enter either a debit or a credit on this line." };
+  const value = debit || credit;
+  if (!value) return { error: "Enter a debit or credit on this line." };
+  if (!/^\d{1,12}(\.\d{1,2})?$/.test(value)) {
+    return { error: "Enter a positive amount with up to 12 digits before the decimal and up to two decimal places." };
+  }
+  const [whole, fraction = ""] = value.split(".");
+  const cents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
+  if (cents === 0n) return { error: "Enter an amount greater than zero." };
+  return { cents: debit ? cents : -cents, signedAmount: debit ? debit : "-" + credit };
+}
+
+function journalTotals(lines: bigint[]) {
+  let debit = 0n;
+  let credit = 0n;
+  for (const cents of lines) {
+    if (cents > 0n) debit += cents;
+    else credit -= cents;
+  }
+  return { debit, credit, difference: debit - credit };
+}
+
+function JournalTotals({ totals, feedback }: { totals: ReturnType<typeof journalTotals>; feedback?: string }) {
+  const { debit, credit, difference } = totals;
+  return <section aria-label="Journal totals" className="grid gap-2 rounded-md border p-3">
+    <dl className="grid gap-2 sm:grid-cols-3">
+      {[
+        { label: "Total debits", cents: debit },
+        { label: "Total credits", cents: credit },
+        { label: "Difference", cents: difference < 0n ? -difference : difference },
+      ].map(({ label, cents }) => <div key={label} className="min-w-0">
+        <dt className="text-sm text-muted-foreground">{label}</dt>
+        <dd className="wrap-anywhere text-sm font-medium tabular-nums">{amount(String(cents))}</dd>
+      </div>)}
+    </dl>
+    {feedback && <p role="status" className="text-sm">{feedback}</p>}
+  </section>;
+}
+
 function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> }) {
-  const [rows, setRows] = useState([0, 1]);
+  const [rows, setRows] = useState(() => [draftLine(0), draftLine(1)]);
   const [next, setNext] = useState(2);
   const [version, setVersion] = useState(0);
   const [id, setId] = useState("");
+  const [showErrors, setShowErrors] = useState(false);
+  const amounts = rows.map(readDraftAmount);
+  const incomplete = amounts.some(entry => entry.error);
+  const totals = journalTotals(amounts.map(entry => entry.cents ?? 0n));
+  const feedback = incomplete ? "Totals include valid amounts only." :
+    totals.difference > 0n ? "Debits exceed credits." :
+      totals.difference < 0n ? "Credits exceed debits." : "Debits and credits balance.";
   return <WorkspaceForm key={version} label="Save draft" onSubmit={async data => {
+    setShowErrors(true);
+    if (incomplete || totals.difference !== 0n) return;
     const journalId = id || crypto.randomUUID();
     setId(journalId);
     await load("draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
-      lines: rows.map(row => ({ account: data.get(`account-${row}`), amount: data.get(`amount-${row}`),
-        department: data.get(`department-${row}`) === "all" ? null : data.get(`department-${row}`) })) });
+      lines: rows.map((row, index) => ({ account: data.get(`account-${row.id}`), amount: amounts[index].signedAmount,
+        department: data.get(`department-${row.id}`) === "all" ? null : data.get(`department-${row.id}`) })) });
     await refresh();
     setId("");
-    setRows([0, 1]);
+    setRows([draftLine(0), draftLine(1)]);
     setNext(2);
+    setShowErrors(false);
     setVersion(value => value + 1);
   }}>
     {version > 0 && <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>}
@@ -80,23 +139,47 @@ function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; de
     <Field id="memo" label="Memo" />
     <fieldset className="grid gap-3">
       <legend className="mb-2 text-sm font-semibold">Journal lines</legend>
-      <p className="text-sm text-muted-foreground">Enter debits as positive amounts and credits as negative amounts.</p>
-      {rows.map((row, index) => <div key={row} className="grid gap-3 rounded-md border p-3 sm:grid-cols-[2fr_1fr_1fr_auto] sm:items-end">
-        <div className="grid gap-2">
-          <Label htmlFor={`account-${row}`}>Account {index + 1}</Label>
-          <Select name={`account-${row}`} required>
-            <SelectTrigger id={`account-${row}`} className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
-            <SelectContent>{accounts.map(account => <SelectItem key={account.code} value={account.code}>{account.code} · {account.name}</SelectItem>)}</SelectContent>
-          </Select>
-        </div>
-        <Field id={`amount-${row}`} label={`Amount ${index + 1}`} />
-        <DepartmentField id={`department-${row}`} departments={departments} />
-        {rows.length > 2 && <Button variant="outline" className="min-h-11" type="button"
-          aria-label={`Remove line ${index + 1}`} onClick={() => setRows(rows.filter(candidate => row !== candidate))}>Remove</Button>}
-      </div>)}
+      <p className="text-sm text-muted-foreground">Enter a positive amount in one column per line.</p>
+      {rows.map((row, index) => {
+        const error = showErrors ? amounts[index].error : undefined;
+        const errorId = `journal-line-${row.id}-error`;
+        return <div key={row.id} className="grid gap-3 rounded-md border p-3">
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid min-w-0 gap-2">
+              <Label htmlFor={`account-${row.id}`}>Account {index + 1}</Label>
+              <Select name={`account-${row.id}`} required>
+                <SelectTrigger id={`account-${row.id}`} className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
+                <SelectContent>{accounts.map(account => <SelectItem key={account.code} value={account.code}>{account.code} · {account.name}</SelectItem>)}</SelectContent>
+              </Select>
+            </div>
+            <DepartmentField id={`department-${row.id}`} departments={departments} />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            {(["debit", "credit"] as const).map(side => {
+              const fieldId = `${side}-${row.id}`;
+              return <div key={side} className="grid min-w-0 gap-2">
+                <Label htmlFor={fieldId}>{side === "debit" ? "Debit" : "Credit"} {index + 1}</Label>
+                <Input id={fieldId} className="min-h-11 tabular-nums" inputMode="decimal" value={row[side]}
+                  aria-invalid={error ? true : undefined} aria-describedby={error ? errorId : undefined}
+                  onChange={event => {
+                    const value = event.target.value;
+                    setRows(current => current.map(line => line.id === row.id ? { ...line, [side]: value } : line));
+                  }} />
+              </div>;
+            })}
+          </div>
+          {error && <p id={errorId} className="text-sm text-destructive">Line {index + 1}. {error}</p>}
+          {rows.length > 2 && <Button variant="outline" className="min-h-11 w-fit" type="button"
+            aria-label={`Remove line ${index + 1}`} onClick={() => setRows(rows.filter(candidate => candidate.id !== row.id))}>Remove</Button>}
+        </div>;
+      })}
       {rows.length < 100 && <Button type="button" variant="outline" className="w-fit min-h-11"
-        onClick={() => { setRows([...rows, next]); setNext(next + 1); }}>Add line</Button>}
+        onClick={() => { setRows([...rows, draftLine(next)]); setNext(next + 1); }}>Add line</Button>}
     </fieldset>
+    <JournalTotals totals={totals} feedback={feedback} />
+    {showErrors && (incomplete || totals.difference !== 0n) && <p role="alert" className="text-sm text-destructive">
+      {incomplete ? "Correct the journal lines marked above." : "Debits and credits must balance."}
+    </p>}
   </WorkspaceForm>;
 }
 
@@ -338,9 +421,11 @@ export default function Page() {
     const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
     const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
     const canReject = canReview && (entry.standalone || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
-    const debit = amount(String(entry.lines.reduce((total, line) => total + (BigInt(line.cents) > 0n ? BigInt(line.cents) : 0n), 0n)));
+    const totals = journalTotals(entry.lines.map(line => BigInt(line.cents)));
+    const debit = amount(String(totals.debit));
+    const credit = amount(String(totals.credit));
     return {
-      id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit },
+      id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit, credit },
       recordPage: {
         properties: [{ label: "Journal date", icon: "clock", value: entry.book_date }, { label: "Status", icon: "check", value: status }],
         highlights: [{ label: "Status", icon: "check", value: status }],
@@ -356,14 +441,24 @@ export default function Page() {
               <span className="whitespace-nowrap tabular-nums">{amount(item.cents)}</span>
             </li>)}</ul>,
           }] : []),
-          { id: "lines", title: "Journal lines", content: <Table>
-          <TableHeader><TableRow><TableHead>Account</TableHead><TableHead>Department</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
-          <TableBody>{entry.lines.map((line, index) => <TableRow key={index}>
-            <TableCell>{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>
-            <TableCell className="whitespace-normal wrap-anywhere">{departmentLabel(line.department, departments)}</TableCell>
-            <TableCell className="text-right tabular-nums">{amount(line.cents)}</TableCell>
-          </TableRow>)}</TableBody>
-        </Table> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
+          { id: "lines", title: "Journal lines", content: <div className="grid min-w-0 gap-3">
+            <Table>
+              <TableHeader><TableRow>
+                <TableHead>Account</TableHead><TableHead>Department</TableHead>
+                <TableHead className="text-right">Debit</TableHead><TableHead className="text-right">Credit</TableHead>
+              </TableRow></TableHeader>
+              <TableBody>{entry.lines.map((line, index) => {
+                const cents = BigInt(line.cents);
+                return <TableRow key={index}>
+                  <TableCell className="whitespace-normal wrap-anywhere">{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>
+                  <TableCell className="whitespace-normal wrap-anywhere">{departmentLabel(line.department, departments)}</TableCell>
+                  <TableCell className="text-right tabular-nums">{cents > 0n ? amount(line.cents) : "—"}</TableCell>
+                  <TableCell className="text-right tabular-nums">{cents < 0n ? amount(String(-cents)) : "—"}</TableCell>
+                </TableRow>;
+              })}</TableBody>
+            </Table>
+            <JournalTotals totals={totals} />
+          </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
           allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
         ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
@@ -379,6 +474,7 @@ export default function Page() {
         { key: "date", label: "Date", kind: "date", sortable: true, width: 155 },
         { key: "status", label: "Status", sortable: true, width: 120 },
         { key: "debit", label: "Total debits", align: "right", width: 155 },
+        { key: "credit", label: "Total credits", align: "right", width: 155 },
       ],
       records, views: ["table"], emptyState: { title: "No journals", description: "Create a draft to start recording transactions." },
     }, {

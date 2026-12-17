@@ -52,11 +52,11 @@ try {
       await page.getByRole("option", { name: /Operating cash/ }).click();
       await page.getByRole("combobox", { name: "Account 2" }).click();
       await page.getByRole("option", { name: /Contributed capital/ }).click();
-      await page.getByLabel("Amount 1").fill("25.00");
-      await page.getByLabel("Amount 2").fill("-24.00");
+      await page.getByLabel("Debit 1").fill("25.00");
+      await page.getByLabel("Credit 2").fill("24.00");
       await page.getByRole("button", { name: "Save draft" }).click();
-      await page.getByRole("alert").getByText("Debits and credits must balance.").waitFor();
-      await page.getByLabel("Amount 2").fill("-25.00");
+      await page.getByRole("alert").filter({ hasText: "Debits and credits must balance." }).waitFor();
+      await page.getByLabel("Credit 2").fill("25.00");
       await page.getByRole("button", { name: "Save draft" }).click();
       await page.getByText("Draft saved. Ask a reviewer to post it.").waitFor();
       await audit("new journal");
