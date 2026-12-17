@@ -155,7 +155,7 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   check("manual-journal-separate-reviewer-posts", true);
 }
 
-async function importJuneStatement(page, fixture, preparerCookie) {
+async function importJuneStatement(page, check, fixture, preparerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
   const importStatement = page.getByRole("button", { name: "Import bank CSV", exact: true });
@@ -164,14 +164,70 @@ async function importJuneStatement(page, fixture, preparerCookie) {
   await importStatement.click();
   await page.getByRole("combobox", { name: "Bank or card account" }).click();
   await page.getByRole("option", { name: fixture.name, exact: true }).click();
-  for (const [label, value] of [
-    ["Opening date", "2027-06-01"], ["Closing date", "2027-06-30"],
-    ["Opening balance", "0"], ["Closing balance", fixture.closing],
-  ]) await page.getByLabel(label).fill(value);
-  await page.getByLabel("Bank CSV").setInputFiles({
-    name: "fictional-statement.csv", mimeType: "text/csv", buffer: Buffer.from(fixture.csv),
+
+  const preview = page.getByRole("region", { name: "Statement preview" });
+  async function previewCsv({ start, end, opening, closing, name, buffer }) {
+    for (const [label, value] of [
+      ["Opening date", start], ["Closing date", end],
+      ["Opening balance", opening], ["Closing balance", closing],
+    ]) await page.getByLabel(label).fill(value);
+    await page.getByLabel("Bank CSV").setInputFiles({ name, mimeType: "text/csv", buffer });
+    await page.getByRole("button", { name: "Preview statement", exact: true }).click();
+    await preview.waitFor();
+  }
+  async function assertTotals(opening, movement, closing) {
+    for (const [label, amount] of [["Opening balance", opening], ["Net movement", movement], ["Closing balance", closing]]) {
+      await preview.getByText(label, { exact: true }).locator("..").getByText(amount, { exact: true }).waitFor();
+    }
+  }
+
+  if (fixture.split) {
+    const downloaded = page.waitForEvent("download");
+    await page.getByRole("link", { name: "Download sample CSV" }).click();
+    const sample = await downloaded;
+    assert.equal(sample.suggestedFilename(), "ledgerwell-statement-sample.csv");
+    const chunks = [];
+    for await (const chunk of await sample.createReadStream()) chunks.push(chunk);
+    const buffer = Buffer.concat(chunks);
+    assert.match(buffer.toString(), /^reference,date,description,amount\r?\n/);
+    check("statement-sample-csv-download", true);
+    await previewCsv({
+      start: "2027-01-01", end: "2027-01-31", opening: "100.00", closing: "115.00",
+      name: sample.suggestedFilename(), buffer,
+    });
+    await assertTotals("$100.00", "$15.00", "$115.00");
+    await preview.getByText("Validated transactions: 2", { exact: true }).waitFor();
+    assert.equal(await preview.getByRole("list", { name: "Normalized transactions" }).getByRole("listitem").count(), 2);
+    assert.deepEqual(await fixture.statements(), [], "Previewing the downloaded sample did not import a statement");
+    check("downloaded-statement-sample-previews-and-ties", true);
+    await page.getByRole("button", { name: "Edit statement details", exact: true }).click();
+    await page.getByRole("combobox", { name: "Amount convention" }).click();
+    await page.getByRole("option", { name: "Debit negative, credit positive" }).click();
+  }
+  await previewCsv({
+    start: "2027-06-01", end: "2027-06-30", opening: "0", closing: fixture.closing,
+    name: "fictional-statement.csv", buffer: Buffer.from(fixture.csv),
   });
-  await page.getByRole("button", { name: "Import statement", exact: true }).click();
+  const dollars = value => (Number(value) < 0 ? "−" : "") + "$" + Math.abs(Number(value)).toFixed(2);
+  await assertTotals("$0.00", dollars(fixture.closing), dollars(fixture.closing));
+  const mapping = preview.locator('[aria-label="Column mapping"]');
+  if (fixture.split) {
+    await mapping.getByText("← Debit Amount", { exact: true }).waitFor();
+    await mapping.getByText("← Credit Amount", { exact: true }).waitFor();
+    await mapping.getByText("← Posted Date", { exact: true }).waitFor();
+  } else {
+    await mapping.getByText("← amount", { exact: true }).waitFor();
+  }
+  const normalized = preview.getByRole("list", { name: "Normalized transactions" });
+  for (const [reference, date, amount] of fixture.expectedLines) {
+    const row = normalized.getByRole("listitem").filter({ has: page.getByText(`${date} · ${reference}`, { exact: true }) });
+    await row.getByText(dollars(amount), { exact: true }).waitFor();
+  }
+  assert.equal(await normalized.getByRole("listitem").count(), fixture.expectedLines.length);
+  assert.deepEqual(await fixture.statements(), [], "Preview did not import any statement");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement preview fits the viewport");
+  check(fixture.kind + "-csv-normalized-preview-without-writes", true);
+  await page.getByRole("button", { name: "Confirm import", exact: true }).click();
   await page.getByText(/Statement imported/).waitFor();
 }
 
@@ -185,8 +241,11 @@ async function matchStatementLine(page, line, memo, alternate) {
 }
 
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
-  await importJuneStatement(page, fixture, preparerCookie);
-  const { statement } = await fixture.state();
+  await importJuneStatement(page, check, fixture, preparerCookie);
+  const { statement, detail: imported } = await fixture.state();
+  assert.deepEqual(imported.lines.map(line => line.amount_cents).sort(),
+    fixture.expectedLines.map(([, , amount]) => String(Number(amount) * 100)).sort());
+  check(fixture.kind + "-csv-confirmed-once", true);
   const route = "/#statements/" + statement.id;
   await page.goto(route);
   const row = text => page.getByRole("listitem").filter({ hasText: text });
@@ -221,7 +280,7 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
 }
 
 export async function suggestedMatchJourney(page, check, fixture, preparerCookie, reviewerCookie, auditCount) {
-  await importJuneStatement(page, fixture, preparerCookie);
+  await importJuneStatement(page, check, fixture, preparerCookie);
   const statement = (await fixture.statements()).find(row => row.name === fixture.name);
   assert.ok(statement, "The fictional suggestions statement was imported");
   const { id } = statement;

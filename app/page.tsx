@@ -528,7 +528,7 @@ export default function Page() {
       { id: "import-journals", label: "Import journal CSV", title: "Import journal CSV", icon: "download",
         content: <BatchImport load={load} refresh={refresh} /> },
       { id: "import-statement", label: "Import bank CSV", title: "Import bank CSV", icon: "download",
-        content: <ImportStatementForm accounts={accounts.filter(account => account.bank_account)} load={load} refresh={refresh} /> },
+        content: <ImportStatementForm accounts={accounts.filter(account => account.bank_account)} load={load} refresh={refresh} money={amount} /> },
       { id: "receivables", label: "Receivables", title: "Receivables aging", icon: "chart",
         content: <Aging kind="receivable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
       { id: "payables", label: "Payables", title: "Payables aging", icon: "chart",

@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import type { MatchPreview } from "@/server/banking";
+import type { MatchPreview, previewStatement } from "@/server/banking";
 import type { ReconciliationReport } from "@/server/reconciliation-report";
 import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
@@ -24,40 +24,128 @@ export type Statement = {
   opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null;
 };
 
-export function ImportStatementForm({ accounts, load, refresh }: { accounts: Account[]; load: Load; refresh: () => Promise<void> }) {
-  const [id, setId] = useState("");
-  return <WorkspaceForm label="Import statement" onSuccess="Statement imported. Open Bank statements to match its transactions." onSubmit={async data => {
-    const file = data.get("statement-file");
-    if (!(file instanceof File) || file.size < 1 || file.size > 240000) throw new Error("Choose a CSV file up to 240 KB.");
-    const nextId = id || crypto.randomUUID();
-    setId(nextId);
-    await load("bank-import", {
-      id: nextId, account: data.get("bank-account"), start: data.get("statement-start"), end: data.get("statement-end"),
-      opening: data.get("opening"), closing: data.get("closing"), csv: await file.text(),
-    });
-    setId("");
-    await refresh();
-  }}>
-    <div className="grid gap-2">
-      <Label htmlFor="bank-account">Bank or card account</Label>
-      <Select name="bank-account" required>
-        <SelectTrigger id="bank-account" className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
-        <SelectContent>{accounts.map(account => <SelectItem key={account.code} value={account.code}>{account.name}</SelectItem>)}</SelectContent>
-      </Select>
-    </div>
-    <div className="grid gap-4 sm:grid-cols-2">
-      <Field id="statement-start" label="Opening date" type="date" />
-      <Field id="statement-end" label="Closing date" type="date" />
-      <Field id="opening" label="Opening balance" />
-      <Field id="closing" label="Closing balance" />
-    </div>
-    <div className="grid gap-2">
-      <Label htmlFor="statement-file">Bank CSV</Label>
-      <Input id="statement-file" name="statement-file" type="file" accept=".csv,text/csv" required className="min-h-11" aria-describedby="statement-format" />
-      <p id="statement-format" className="text-sm text-muted-foreground">
-        Use reference, date, description and amount columns in that order. Use YYYY-MM-DD dates and signed amounts from the ledger account’s perspective.
-      </p>
-    </div>
+const sampleStatement = "reference,date,description,amount\r\nexample-deposit,2027-01-05,Fictional deposit,20.00\r\nexample-fee,2027-01-12,Fictional fee,-5.00\r\n";
+
+export function ImportStatementForm({ accounts, load, refresh, money }: {
+  accounts: Account[]; load: Load; refresh: () => Promise<void>; money: (value: string) => string;
+}) {
+  const [preview, setPreview] = useState<{
+    input: Record<string, unknown>; account: string; result: Awaited<ReturnType<typeof previewStatement>>;
+  }>();
+  const [pending, setPending] = useState(false);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const submitButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (preview) previewHeading.current?.focus();
+  }, [preview]);
+
+  return <WorkspaceForm label={preview ? "Confirm import" : "Preview statement"} buttonRef={submitButton}
+    onSuccess={preview ? "Statement imported. Open Bank statements to match its transactions." : undefined}
+    onSubmit={async data => {
+      setPending(true);
+      try {
+        if (preview) {
+          await load("bank-import", { ...preview.input, previewHash: preview.result.hash });
+          await refresh();
+          setPreview(undefined);
+          return;
+        }
+        const file = data.get("statement-file");
+        if (!(file instanceof File) || file.size < 1 || file.size > 240000) throw new Error("Choose a CSV file up to 240 KB.");
+        const account = String(data.get("bank-account"));
+        const input = {
+          id: crypto.randomUUID(), account, start: data.get("statement-start"), end: data.get("statement-end"),
+          opening: data.get("opening"), closing: data.get("closing"), csv: await file.text(), csvFormat: data.get("csv-format"),
+        };
+        const result = await load<Awaited<ReturnType<typeof previewStatement>>>("bank-import-preview", input);
+        setPreview({ input, account: accounts.find(item => item.code === account)?.name ?? account, result });
+      } finally {
+        setPending(false);
+      }
+    }}>
+    <fieldset disabled={pending || !!preview} className={preview ? "hidden" : "grid min-w-0 gap-5"}>
+      <div className="grid gap-2">
+        <Label htmlFor="bank-account">Bank or card account</Label>
+        <Select name="bank-account" required>
+          <SelectTrigger id="bank-account" className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
+          <SelectContent>{accounts.map(account => <SelectItem key={account.code} value={account.code}>{account.name}</SelectItem>)}</SelectContent>
+        </Select>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field id="statement-start" label="Opening date" type="date" />
+        <Field id="statement-end" label="Closing date" type="date" />
+        <Field id="opening" label="Opening balance" />
+        <Field id="closing" label="Closing balance" />
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="statement-file">Bank CSV</Label>
+        <Input id="statement-file" name="statement-file" type="file" accept=".csv,text/csv" required className="min-h-11" aria-describedby="statement-format" />
+        <p id="statement-format" className="text-sm text-muted-foreground">
+          Use YYYY-MM-DD, YYYY/MM/DD, or slash dates where only one date order is possible. For example, 6/18/2027 works; 6/7/2027 needs YYYY-MM-DD.
+        </p>
+        <Button asChild variant="outline" className="w-fit min-h-11">
+          <a href={"data:text/csv;charset=utf-8," + encodeURIComponent(sampleStatement)} download="ledgerwell-statement-sample.csv">Download sample CSV</a>
+        </Button>
+        <p className="text-sm text-muted-foreground">The fictional sample uses January 2027, an opening balance of $100.00 and a closing balance of $115.00.</p>
+        <details className="text-sm text-muted-foreground">
+          <summary className="min-h-11 cursor-pointer py-3">Accepted column names</summary>
+          <p>Use one name for each needed column. Order and capitalization can vary.</p>
+          <ul className="list-disc space-y-1 pl-5">
+            <li>Reference, Ref, or Transaction ID</li>
+            <li>Date, Transaction Date, or Posted Date</li>
+            <li>Description, Memo, or Details</li>
+            <li>Amount or Transaction Amount for signed amounts</li>
+            <li>Debit or Debit Amount, and Credit or Credit Amount for separate columns</li>
+          </ul>
+        </details>
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor="csv-format">Amount convention</Label>
+        <Select name="csv-format" defaultValue="signed" required>
+          <SelectTrigger id="csv-format" aria-describedby="csv-format-hint" className="min-h-11 w-full"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="signed">Signed amount</SelectItem>
+            <SelectItem value="signed-reversed">Signed amount, reverse signs</SelectItem>
+            <SelectItem value="debit-negative">Debit negative, credit positive</SelectItem>
+            <SelectItem value="debit-positive">Debit positive, credit negative</SelectItem>
+          </SelectContent>
+        </Select>
+        <p id="csv-format-hint" className="text-sm text-muted-foreground">
+          Choose the signs that match your ledger account. For separate columns, enter a positive value in one and leave the other blank or zero.
+        </p>
+      </div>
+    </fieldset>
+    {preview && <section aria-labelledby="statement-preview-title" className="grid min-w-0 gap-4">
+      <h3 id="statement-preview-title" tabIndex={-1} ref={previewHeading} className="font-semibold">Statement preview</h3>
+      <p className="break-words text-sm">{preview.account} · {preview.result.startsOn} to {preview.result.endsOn}</p>
+      {preview.result.alreadyImported && <p className="text-sm">This statement is already imported. Confirming will reuse it.</p>}
+      <dl className="grid gap-3 text-sm sm:grid-cols-3">
+        {[["Opening balance", preview.result.opening], ["Net movement", preview.result.movement], ["Closing balance", preview.result.closing]].map(([label, value]) =>
+          <div key={label}><dt className="text-muted-foreground">{label}</dt><dd>{money(value)}</dd></div>)}
+      </dl>
+      <div className="grid gap-2 text-sm">
+        <p>{preview.result.amountRule} Dates are shown as YYYY-MM-DD.</p>
+        <dl aria-label="Column mapping" className="grid gap-1">
+          {preview.result.mapping.map(({ field, header }) =>
+            <div className="break-words" key={field}><dt className="inline capitalize">{field}</dt>{" "}<dd className="inline text-muted-foreground">← {header}</dd></div>)}
+        </dl>
+      </div>
+      <div className="grid gap-2 text-sm">
+        <p>{preview.result.count > preview.result.lines.length
+          ? `Showing the first ${preview.result.lines.length} of ${preview.result.count} validated transactions.`
+          : `Validated transactions: ${preview.result.count}`}</p>
+        <ul aria-label="Normalized transactions" className="grid divide-y rounded-md border">
+          {preview.result.lines.map(line => <li className="grid min-w-0 gap-1 p-3 sm:grid-cols-[minmax(0,1fr)_auto]" key={line.reference}>
+            <div className="break-words">{line.label}<div className="text-muted-foreground">{line.date} · {line.reference}</div></div>
+            <div className="tabular-nums">{money(line.cents)}</div>
+          </li>)}
+        </ul>
+      </div>
+      <Button type="button" variant="outline" className="w-fit min-h-11" disabled={pending} onClick={() => {
+        setPreview(undefined);
+        requestAnimationFrame(() => submitButton.current?.focus());
+      }}>Edit statement details</Button>
+    </section>}
   </WorkspaceForm>;
 }
 
