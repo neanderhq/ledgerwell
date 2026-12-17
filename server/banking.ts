@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { PoolClient } from "pg";
 import { csvRows } from "./csv";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
@@ -17,6 +18,72 @@ function cents(value: unknown) {
   return amount.startsWith("-") ? -magnitude : magnitude;
 }
 
+const bankHeaders = {
+  reference: ["reference", "ref", "transaction id"],
+  date: ["date", "transaction date", "posted date"],
+  description: ["description", "memo", "details"],
+  amount: ["amount", "transaction amount"],
+  debit: ["debit", "debit amount"],
+  credit: ["credit", "credit amount"],
+};
+type BankColumn = keyof typeof bankHeaders;
+
+const amountFormats = {
+  signed: "Use the sign in the Amount column.",
+  "signed-reversed": "Reverse the sign in the Amount column.",
+  "debit-negative": "Debits are negative and credits are positive.",
+  "debit-positive": "Debits are positive and credits are negative.",
+} as const;
+type AmountFormat = keyof typeof amountFormats;
+
+function csvAmountFormat(value: unknown): AmountFormat | undefined {
+  if (value === undefined) return;
+  if (typeof value !== "string" || !Object.hasOwn(amountFormats, value)) {
+    throw new Problem(400, "Choose how to interpret the CSV amounts.");
+  }
+  return value as AmountFormat;
+}
+
+function statementColumns(header: string[], format: AmountFormat) {
+  const keys: BankColumn[] = ["reference", "date", "description"];
+  if (format === "signed" || format === "signed-reversed") keys.push("amount");
+  else keys.push("debit", "credit");
+  const names = header.map(name => name.trim().toLowerCase().replace(/[\s_-]+/g, " "));
+  const positions = new Map<BankColumn, number>();
+  for (const key of keys) {
+    const matches = names.flatMap((name, index) => bankHeaders[key].includes(name) ? [index] : []);
+    if (matches.length !== 1) throw new Problem(400, `Use exactly one column for ${key}.`);
+    positions.set(key, matches[0]);
+  }
+  return positions;
+}
+
+function statementDate(value: string, row: number) {
+  const date = value.trim();
+  if (/^\d{4}\/\d{2}\/\d{2}$/.test(date)) return bookDate(date.replaceAll("/", "-"));
+  const slash = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(date);
+  if (!slash) return bookDate(date);
+  const [, first, second, year] = slash;
+  if (Number(first) <= 12 && Number(second) <= 12) {
+    throw new Problem(400, `The date on row ${row} is ambiguous. Use YYYY-MM-DD.`);
+  }
+  const [month, day] = Number(first) > 12 ? [second, first] : [first, second];
+  return bookDate(`${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`);
+}
+
+function statementAmount(read: (key: BankColumn) => string, format: AmountFormat, row: number) {
+  if (format === "signed" || format === "signed-reversed") {
+    const amount = cents(read("amount").trim().replace(/^\+(?=\d)/, ""));
+    return format === "signed" ? amount : -amount;
+  }
+  const debit = cents(read("debit").trim() || "0");
+  const credit = cents(read("credit").trim() || "0");
+  if (debit < 0n || credit < 0n || (debit > 0n) === (credit > 0n)) {
+    throw new Problem(400, `Enter one positive debit or credit on row ${row} and leave the other blank or zero.`);
+  }
+  return format === "debit-positive" ? debit - credit : credit - debit;
+}
+
 function parseStatement(body: Record<string, unknown>) {
   const id = uuid(body.id);
   const account = field(body.account, "account", 20);
@@ -26,47 +93,78 @@ function parseStatement(body: Record<string, unknown>) {
   const opening = cents(body.opening);
   const closing = cents(body.closing);
   const csv = field(body.csv, "bank CSV", 240000);
-  const [header, ...rows] = csvRows(csv);
-  if (header?.join(",") !== "reference,date,description,amount" || rows.length === 0 || rows.length > 2500) {
-    throw new Problem(400, "Use the required four columns and 1 to 2,500 transactions.");
-  }
+  const [header = [], ...rows] = csvRows(csv);
+  const format = csvAmountFormat(body.csvFormat);
+  const strictHeader = "reference,date,description,amount";
+  if (rows.length === 0 || rows.length > 2500) throw new Problem(400, "Use 1 to 2,500 transactions.");
+  if (!format && header.join(",") !== strictHeader) throw new Problem(400, "Use the required four columns.");
+  const columns = statementColumns(header, format ?? "signed");
   const lines = rows.map((row, index) => {
-    if (row.length !== 4) throw new Problem(400, `Check the columns on row ${index + 2}.`);
-    const date = bookDate(row[1]);
-    const amount = cents(row[3]);
+    const number = index + 2;
+    if (row.length !== header.length) throw new Problem(400, `Check the columns on row ${number}.`);
+    const read = (key: BankColumn) => row[columns.get(key)!];
+    const date = format ? statementDate(read("date"), number) : bookDate(row[1]);
+    const amount = format ? statementAmount(read, format, number) : cents(row[3]);
     if (date < startsOn || date > endsOn || amount === 0n) {
       throw new Problem(400, `Check the date and amount on row ${index + 2}.`);
     }
-    return { reference: field(row[0], "bank reference", 100), date, label: field(row[2], "description", 300), cents: String(amount) };
+    return {
+      reference: field(read("reference"), "bank reference", 100), date,
+      label: field(read("description"), "description", 300), cents: String(amount),
+    };
   });
   if (new Set(lines.map(line => line.reference)).size !== lines.length) throw new Problem(400, "Bank references must be unique within a statement.");
-  if (opening + lines.reduce((total, line) => total + BigInt(line.cents), 0n) !== closing) {
+  const movement = lines.reduce((total, line) => total + BigInt(line.cents), 0n);
+  if (opening + movement !== closing) {
     throw new Problem(409, "The transactions do not tie to the opening and closing balances.");
   }
   const payload = { account, startsOn, endsOn, opening: String(opening), closing: String(closing), lines };
   const hash = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
-  return { ...payload, id, hash };
+  return { ...payload, id, hash, movement: String(movement), format,
+    mapping: Array.from(columns, ([field, index]) => ({ field, header: header[index].trim() })) };
+}
+
+async function checkStatement(client: Pick<PoolClient, "query">, member: Member, data: ReturnType<typeof parseStatement>, lock: string | null) {
+  const account = await client.query("select 1 from accounts where workspace_id=$1 and code=$2 and bank_account",
+    [member.workspace_id, data.account]);
+  if (!account.rowCount) throw new Problem(404, "Choose a bank or card account.");
+  const prior = await client.query<{ id: string; source_hash: string }>(
+    `select id,source_hash from bank_statements where workspace_id=$1
+     and (id=$2 or (account_code=$3 and starts_on <= $5 and ends_on >= $4))`,
+    [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn]);
+  const existing = prior.rows.find(row => row.source_hash === data.hash);
+  if (existing) return existing.id;
+  if (prior.rowCount) throw new Problem(409, "This account already has a statement covering those dates.");
+  if (lock && data.startsOn <= lock) throw new Problem(409, "This statement overlaps a locked period.");
+  if ((await client.query(
+    "select 1 from statement_lines where workspace_id=$1 and account_code=$2 and reference=any($3) limit 1",
+    [member.workspace_id, data.account, data.lines.map(line => line.reference)])).rowCount) {
+    throw new Problem(409, "A bank reference is already present on another statement.");
+  }
+}
+
+export async function previewStatement(member: Member, body: Record<string, unknown>) {
+  const data = parseStatement(body);
+  const client = db();
+  const { rows } = await client.query<{ locked_through: string | null }>(
+    "select locked_through::text from workspaces where id=$1", [member.workspace_id]);
+  const existing = await checkStatement(client, member, data, rows[0].locked_through);
+  return {
+    startsOn: data.startsOn, endsOn: data.endsOn, opening: data.opening, closing: data.closing, movement: data.movement,
+    mapping: data.mapping, amountRule: data.format ? amountFormats[data.format] : amountFormats.signed,
+    lines: data.lines.slice(0, 10), count: data.lines.length, hash: data.hash, alreadyImported: Boolean(existing),
+  };
 }
 
 export async function importStatement(member: Member, body: Record<string, unknown>) {
   const data = parseStatement(body);
+  if ((data.format || body.previewHash !== undefined) && body.previewHash !== data.hash) {
+    throw new Problem(409, "Preview the current statement before confirming the import.");
+  }
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const account = await client.query("select 1 from accounts where workspace_id=$1 and code=$2 and bank_account",
-      [member.workspace_id, data.account]);
-    if (!account.rowCount) throw new Problem(404, "Choose a bank or card account.");
-    const prior = await client.query(
-      `select id,source_hash from bank_statements where workspace_id=$1
-       and (id=$2 or (account_code=$3 and starts_on <= $5 and ends_on >= $4))`,
-      [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn]);
-    if (prior.rows.some(row => row.source_hash === data.hash)) return { id: prior.rows.find(row => row.source_hash === data.hash).id };
-    if (prior.rowCount) throw new Problem(409, "This account already has a statement covering those dates.");
-    if (lock && data.startsOn <= lock) throw new Problem(409, "This statement overlaps a locked period.");
-    if ((await client.query(
-      "select 1 from statement_lines where workspace_id=$1 and account_code=$2 and reference=any($3) limit 1",
-      [member.workspace_id, data.account, data.lines.map(line => line.reference)])).rowCount) {
-      throw new Problem(409, "A bank reference is already present on another statement.");
-    }
+    const existing = await checkStatement(client, member, data, lock);
+    if (existing) return { id: existing };
     await client.query(
       `insert into bank_statements (workspace_id,id,account_code,starts_on,ends_on,opening_cents,closing_cents,source_hash,imported_by)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
@@ -129,14 +227,141 @@ export async function candidates(member: Member, input: unknown, ref: unknown) {
   return rows;
 }
 
+const suggestionLimit = 100;
+
+type SuggestionLine = { reference: string; description: string; date: string; amount: string };
+type Match = { reference: string; journal: string; line: number };
+export type MatchPreview = {
+  matchRevision: number;
+  truncated: boolean;
+  suggestions: (SuggestionLine & Match & { memo: string })[];
+  exceptions: (SuggestionLine & { reason: "ambiguous" | "used" | "unavailable" })[];
+};
+
+export async function previewMatches(member: Member, input: unknown, client?: PoolClient): Promise<MatchPreview> {
+  const id = uuid(input);
+  // Count competing bank rows across the statement before limiting the preview.
+  const { rows: [preview] } = await (client ?? db()).query<MatchPreview>(
+    `with statement as (
+       select id,workspace_id,match_revision from bank_statements
+       where workspace_id=$1 and id=$2 and reconciled_at is null
+     ), unmatched as (
+       select sl.workspace_id,sl.account_code,sl.reference,sl.description,sl.bank_date,sl.amount_cents,
+         count(*) over (partition by sl.bank_date,sl.amount_cents) as bank_count
+       from statement s join statement_lines sl on sl.workspace_id=s.workspace_id and sl.statement_id=s.id
+       where sl.journal_id is null order by sl.bank_date,sl.reference limit $3
+     ), bounded as (
+       select * from unmatched order by bank_date,reference limit ($3-1)
+     ), choices as (
+       select b.reference,b.description,b.bank_date::text as date,b.amount_cents::text as amount,b.bank_count,
+         candidate.journal,candidate.line,candidate.memo,candidate.available,
+         count(candidate.journal) over (partition by b.reference) as journal_count
+       from bounded b
+       left join lateral (
+         select j.id as journal,l.line_no as line,j.memo,
+           not exists (select 1 from statement_lines used where used.workspace_id=l.workspace_id
+             and used.journal_id=l.journal_id and used.journal_line_no=l.line_no)
+           and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
+             and used.journal_id=l.journal_id and used.line_no=l.line_no) as available
+         from journal_lines l join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id
+         where b.bank_count=1 and l.workspace_id=b.workspace_id and l.account_code=b.account_code
+           and l.amount_cents=b.amount_cents and j.posted_at is not null and j.book_date=b.bank_date
+         limit 2
+       ) candidate on true
+     ), exceptions as (
+       select distinct reference,description,date,amount,
+         case when bank_count>1 or journal_count>1 then 'ambiguous'
+              when journal_count=1 then 'used' else 'unavailable' end as reason
+       from choices where journal_count<>1 or not available
+     )
+     select s.match_revision as "matchRevision", (select count(*)=$3 from unmatched) as truncated,
+       coalesce((select json_agg(json_build_object('reference',reference,'description',description,'date',date,
+         'amount',amount,'journal',journal,'line',line,'memo',memo) order by date,reference)
+         from choices where journal_count=1 and available), '[]'::json) as suggestions,
+       coalesce((select json_agg(e order by e.date,e.reference) from exceptions e), '[]'::json) as exceptions
+     from statement s`, [member.workspace_id, id, suggestionLimit + 1]);
+  if (!preview) throw new Problem(404, "Open statement unavailable.");
+  return preview;
+}
+
+async function openStatementForMatch(client: PoolClient, member: Member, id: string) {
+  const lock = await requireOpen(client, member);
+  const { rows: [statement] } = await client.query(
+    "select account_code, ends_on::text, reconciled_at, match_revision from bank_statements where workspace_id=$1 and id=$2",
+    [member.workspace_id, id]);
+  if (!statement) throw new Problem(404, "Statement unavailable.");
+  if (statement.reconciled_at || (lock && statement.ends_on <= lock)) throw new Problem(409, "This statement is closed.");
+  return statement;
+}
+
+function matchLine(value: unknown) {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 100) {
+    throw new Problem(400, "Select a journal line.");
+  }
+  return value;
+}
+
+async function validateMatch(client: PoolClient, member: Member, id: string, endsOn: string, match: Match) {
+  const valid = await client.query(
+    `select 1 from statement_lines sl
+     join journal_lines l on l.workspace_id=sl.workspace_id and l.journal_id=$4 and l.line_no=$5
+       and l.account_code=sl.account_code and l.amount_cents=sl.amount_cents
+     join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id and j.posted_at is not null and j.book_date <= $6
+     where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3
+       and not exists (select 1 from statement_lines other where other.workspace_id=l.workspace_id and other.journal_id=l.journal_id
+         and other.journal_line_no=l.line_no and (other.statement_id,other.reference)<>(sl.statement_id,sl.reference))`,
+    [member.workspace_id, id, match.reference, match.journal, match.line, endsOn]);
+  if (!valid.rowCount) throw new Problem(409, "Choose an available posted line with the same amount.");
+}
+
+async function saveMatch(client: PoolClient, member: Member, id: string, reference: string, journal: string | null, line: number | null, payout: boolean) {
+  const result = await client.query(
+    "update statement_lines set journal_id=$4,journal_line_no=$5 where workspace_id=$1 and statement_id=$2 and reference=$3",
+    [member.workspace_id, id, reference, journal, line]);
+  if (!result.rowCount) throw new Problem(404, "Bank transaction unavailable.");
+  await client.query("update bank_statements set match_revision=match_revision+1 where workspace_id=$1 and id=$2",
+    [member.workspace_id, id]);
+  await audit(client, member, payout ? "statement.payout-matched" : journal ? "statement.matched" : "statement.unmatched", id + "/" + reference);
+}
+
+export async function confirmMatches(member: Member, input: Record<string, unknown>) {
+  const id = uuid(input.id);
+  const { matches, matchRevision } = input;
+  if (!Number.isSafeInteger(matchRevision) || !Array.isArray(matches) || matches.length < 1 || matches.length > suggestionLimit) {
+    throw new Problem(400, "Review the suggested matches before confirming.");
+  }
+  const selected: Match[] = matches.map((item: unknown) => {
+    if (!item || typeof item !== "object") throw new Problem(400, "Choose valid suggested matches.");
+    const { reference, journal, line } = item as Record<string, unknown>;
+    return { reference: field(reference, "bank reference", 100), journal: uuid(journal), line: matchLine(line) };
+  });
+  if (new Set(selected.map(match => match.reference)).size !== selected.length) {
+    throw new Problem(400, "Select each suggested match only once.");
+  }
+  return transaction(async client => {
+    const statement = await openStatementForMatch(client, member, id);
+    if (matchRevision !== statement.match_revision) {
+      throw new Problem(409, "Matches changed. Reload the statement and review them again.");
+    }
+    const preview = await previewMatches(member, id, client);
+    const available = new Map(preview.suggestions.map(match => [match.reference, match]));
+    for (const match of selected) {
+      const candidate = available.get(match.reference);
+      if (candidate?.journal !== match.journal || candidate.line !== match.line) {
+        throw new Problem(409, "Suggested matches changed. Preview the statement again.");
+      }
+      await validateMatch(client, member, id, statement.ends_on, match);
+      await saveMatch(client, member, id, match.reference, match.journal, match.line, false);
+    }
+    return { matched: selected.length };
+  });
+}
+
 export async function updateMatch(member: Member, input: Record<string, unknown>, fromRule = false) {
   const id = uuid(input.id);
   const reference = field(input.reference, "bank reference", 100);
   const match = input.journal === null ? null : uuid(input.journal);
-  const line = input.line;
-  if (match && (!Number.isInteger(line) || Number(line) < 1 || Number(line) > 100)) {
-    throw new Problem(400, "Select a journal line.");
-  }
+  const line = match ? matchLine(input.line) : null;
   const payout = input.payoutSources === undefined ? null : parsePayoutSources(input.payoutSources);
   if (fromRule && (!match || payout || !Number.isSafeInteger(input.matchRevision))) {
     throw new Problem(400, "Review the saved rule suggestion before confirming its match.");
@@ -145,13 +370,7 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
     throw new Problem(400, "Choose a posted deposit and reload the statement before matching.");
   }
   return transaction(async client => {
-    const lock = await requireOpen(client, member);
-    const { rows: statements } = await client.query(
-      "select account_code, ends_on::text, reconciled_at, match_revision from bank_statements where workspace_id=$1 and id=$2",
-      [member.workspace_id, id]);
-    const statement = statements[0];
-    if (!statement) throw new Problem(404, "Statement unavailable.");
-    if (statement.reconciled_at || (lock && statement.ends_on <= lock)) throw new Problem(409, "This statement is closed.");
+    const statement = await openStatementForMatch(client, member, id);
     const current = await client.query<{ id: string; line_no: number }>(`
       select source.journal_id as id,source.line_no
       from statement_payout_sources source
@@ -178,36 +397,19 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
         throw new Problem(409, "The bank rule suggestion changed. Review suggestions again.");
       }
     }
-    if (match) {
-      const valid = await client.query(
-        `select 1 from statement_lines sl
-         join journal_lines l on l.workspace_id=sl.workspace_id and l.journal_id=$4 and l.line_no=$5
-           and l.account_code=sl.account_code and l.amount_cents=sl.amount_cents
-         join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id and j.posted_at is not null and j.book_date <= $6
-         where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3
-           and not exists (select 1 from statement_lines other where other.workspace_id=l.workspace_id and other.journal_id=l.journal_id
-             and other.journal_line_no=l.line_no and (other.statement_id,other.reference)<>(sl.statement_id,sl.reference))`,
-        [member.workspace_id, id, reference, match, line, statement.ends_on]);
-      if (!valid.rowCount) throw new Problem(409, "Choose an available posted line with the same amount.");
-    }
-    if (payout && match) {
+    if (match && line !== null) await validateMatch(client, member, id, statement.ends_on, { reference, journal: match, line });
+    if (payout && match && line !== null) {
       const unmatched = await client.query(
         "select 1 from statement_lines where workspace_id=$1 and statement_id=$2 and reference=$3 and journal_id is null",
         [member.workspace_id, id, reference]);
       if (!unmatched.rowCount) throw new Problem(409, "Clear the existing bank match before grouping this payout.");
-      await addPayoutSources(client, member, { id, reference, cash: { id: match, line_no: Number(line) } }, payout);
+      await addPayoutSources(client, member, { id, reference, cash: { id: match, line_no: line } }, payout);
     }
     if (!match && current.rowCount) {
       await client.query("delete from statement_payout_sources where workspace_id=$1 and account_code=$2 and reference=$3",
         [member.workspace_id, statement.account_code, reference]);
     }
-    const result = await client.query(
-      "update statement_lines set journal_id=$4,journal_line_no=$5 where workspace_id=$1 and statement_id=$2 and reference=$3",
-      [member.workspace_id, id, reference, match, match ? line : null]);
-    if (!result.rowCount) throw new Problem(404, "Bank transaction unavailable.");
-    await client.query("update bank_statements set match_revision=match_revision+1 where workspace_id=$1 and id=$2",
-      [member.workspace_id, id]);
-    await audit(client, member, payout ? "statement.payout-matched" : match ? "statement.matched" : "statement.unmatched", id + "/" + reference);
+    await saveMatch(client, member, id, reference, match, line, Boolean(payout));
     return { matched: Boolean(match) };
   });
 }
