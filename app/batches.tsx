@@ -30,9 +30,14 @@ export function BatchImport({ load, refresh }: { load: Load; refresh: () => Prom
     <div className="grid gap-2">
       <Label htmlFor="journal-file">Journal CSV</Label>
       <Input id="journal-file" name="journal-file" type="file" accept=".csv,text/csv" required className="min-h-11" aria-describedby="batch-format" />
-      <p id="batch-format" className="text-sm text-muted-foreground">
-        Use reference, date, memo, account and amount columns in that order. Journal lines sharing a reference must balance.
-      </p>
+      <div id="batch-format" className="grid gap-2 text-sm text-muted-foreground">
+        <p>Use the columns reference, date, memo, account and amount in that order. An optional department column can follow amount.</p>
+        <p>Rows with the same reference form one journal. Give them the same date (YYYY-MM-DD) and memo. Use positive amounts for debits and negative amounts for credits. The amounts for each reference must add up to zero.</p>
+        <p>The fictional example uses account codes 5000 and 1000. For your own imports, use existing account codes from your workspace.</p>
+      </div>
+      <Button asChild variant="outline" className="w-fit min-h-11">
+        <a href="/journal-batch-example.csv" download>Download example CSV</a>
+      </Button>
     </div>
   </WorkspaceForm>;
 }

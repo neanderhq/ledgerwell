@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import type { StatementImportReceipt } from "@/server/banking";
+import type { MatchPreview, StatementImportReceipt } from "@/server/banking";
 import type { ReconciliationReport } from "@/server/reconciliation-report";
 import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
@@ -24,11 +24,25 @@ export type Statement = {
   opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null;
 };
 
-export function ImportStatementForm({ accounts, load, refresh }: { accounts: Account[]; load: Load; refresh: () => Promise<void> }) {
+export function ImportStatementForm({ accounts, load, refreshStatement }: {
+  accounts: Account[]; load: Load; refreshStatement: (id: string) => Promise<void>;
+}) {
   const [id, setId] = useState("");
-  const [receipt, setReceipt] = useState<StatementImportReceipt & { needsReload?: boolean }>();
+  const [receipt, setReceipt] = useState<StatementImportReceipt & { statementUnavailable: boolean }>();
+  const [retryingStatement, setRetryingStatement] = useState(false);
   const receiptRegion = useRef<HTMLDivElement>(null);
   const statementHref = receipt ? "#statements/" + encodeURIComponent(receipt.id) : "";
+  function openSavedStatement() {
+    if (window.location.hash !== statementHref) {
+      window.location.hash = statementHref;
+      return;
+    }
+    // Let the record router clear its previous selection before reopening the same hash.
+    window.addEventListener("hashchange", () => {
+      requestAnimationFrame(() => { window.location.hash = statementHref; });
+    }, { once: true });
+    window.location.replace("#");
+  }
   useEffect(() => {
     if (receipt) receiptRegion.current?.scrollIntoView({ block: "nearest" });
   }, [receipt]);
@@ -44,14 +58,14 @@ export function ImportStatementForm({ accounts, load, refresh }: { accounts: Acc
     });
     setId("");
     try {
-      await refresh();
-      setReceipt(imported);
+      await refreshStatement(imported.id);
+      setReceipt({ ...imported, statementUnavailable: false });
     } catch {
       // The import committed even if refreshing the workspace failed.
-      setReceipt({ ...imported, needsReload: true });
+      setReceipt({ ...imported, statementUnavailable: true });
     }
   }
-  return <div onInvalid={() => setReceipt(undefined)}><WorkspaceForm label="Import statement" onSubmit={submit}>
+  return <div onInvalid={() => setReceipt(undefined)}><WorkspaceForm label="Import statement" onSubmit={submit} disabled={retryingStatement}>
     <div className="grid gap-2">
       <Label htmlFor="bank-account">Bank or card account</Label>
       <Select name="bank-account" required>
@@ -78,19 +92,26 @@ export function ImportStatementForm({ accounts, load, refresh }: { accounts: Acc
         <strong className="font-medium">Statement imported.</strong>{" "}
         {receipt.accountName} · {receipt.startsOn} to {receipt.endsOn} · {receipt.lineCount} {receipt.lineCount === 1 ? "line" : "lines"}
       </>}</p>
-      {receipt && <Button asChild variant="outline" className="min-h-11 w-fit">
+      {receipt?.statementUnavailable && <>
+        <p role="alert" className="text-sm text-destructive">The statement was saved, but Bank statements could not be loaded.</p>
+        <WorkspaceForm label="Retry opening statement" variant="outline" onSubmit={async () => {
+          setRetryingStatement(true);
+          try {
+            await refreshStatement(receipt.id);
+          } catch {
+            throw new Error("Bank statements are still unavailable. Try opening the saved statement again.");
+          } finally {
+            setRetryingStatement(false);
+          }
+          openSavedStatement();
+        }} />
+      </>}
+      {receipt && !receipt.statementUnavailable && <Button asChild variant="outline" className="min-h-11 w-fit">
         <a href={statementHref} onClick={event => {
           if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-          const sameStatement = window.location.hash === statementHref;
-          if (receipt.needsReload) {
-            event.preventDefault();
-            if (!sameStatement) window.history.pushState(window.history.state, "", statementHref);
-            window.location.reload();
-          } else if (sameStatement) {
-            // Reset Attio's hash selection before the link reopens the same record.
-            window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
-            window.dispatchEvent(new HashChangeEvent("hashchange"));
-          }
+          if (window.location.hash !== statementHref) return;
+          event.preventDefault();
+          openSavedStatement();
         }}>Open statement</a>
       </Button>}
     </div>
@@ -133,12 +154,14 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
     {lines && !statement.reconciled_at && <>
       <p className="text-sm">Unmatched transaction total {money(String(lines.filter(line => !line.journal_id)
         .reduce((sum, line) => sum + BigInt(line.amount_cents), 0n)))}</p>
+      <SuggestedMatches statement={statement.id} matchRevision={details.matchRevision} load={load} money={money}
+        readStatement={read} refresh={refresh} />
       <BankRuleReview statement={statement.id} matchRevision={details.matchRevision} load={load} money={money} readStatement={read}
         refresh={async () => { await Promise.all([read(), refresh()]); }} />
     </>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!lines && !error && <p role="status" className="text-sm">Loading statement transactions…</p>}
-    <ul className="grid divide-y">
+    <ul className="grid divide-y" aria-label="Statement transactions">
       {lines?.slice(start, start + 25).map(line => <li key={line.reference} className="grid gap-3 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div><p className="font-medium">{line.description}</p><p className="text-sm text-muted-foreground">{line.bank_date} · {money(line.amount_cents)}</p></div>
@@ -200,6 +223,71 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       await refresh();
     }} />}
   </div>;
+}
+
+function SuggestedMatches({ statement, matchRevision, load, money, readStatement, refresh }: {
+  statement: string; matchRevision: number; load: Load; money: (value: string) => string;
+  readStatement: () => Promise<void>; refresh: () => Promise<void>;
+}) {
+  const [preview, setPreview] = useState<MatchPreview>();
+  const [confirming, setConfirming] = useState(false);
+  const [notice, setNotice] = useState<{ error?: boolean; text: string }>();
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const stale = preview && preview.matchRevision !== matchRevision;
+  const exceptionText = {
+    ambiguous: "Ambiguous match",
+    used: "The journal line is already used",
+    unavailable: "No available same-date match",
+  };
+  return <section className="grid gap-3" aria-label="Suggested statement matches">
+    <WorkspaceForm label="Preview suggested matches" variant="outline" disabled={confirming} buttonRef={previewButton} onSubmit={async () => {
+      setNotice(undefined);
+      setPreview(undefined);
+      try {
+        await readStatement();
+        setPreview(await load<MatchPreview>("bank-match-preview?id=" + encodeURIComponent(statement)));
+      } finally {
+        requestAnimationFrame(() => previewButton.current?.focus());
+      }
+    }} />
+    {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-sm text-destructive" : "text-sm"}>{notice.text}</p>}
+    {preview && (stale ? <p role="status">Statement matches changed. Preview the statement again.</p>
+      : !preview.suggestions.length && !preview.exceptions.length ? <p role="status">No unmatched transactions.</p>
+      : <>
+        <p role="status" className="text-sm">{preview.suggestions.length} suggested {preview.suggestions.length === 1 ? "match" : "matches"} · {preview.exceptions.length} for manual review</p>
+        {preview.truncated && <p className="text-sm text-muted-foreground">Showing the first 100 unmatched transactions.</p>}
+        <p className="text-sm text-muted-foreground">Suggestions use the same account, signed amount and date.</p>
+        <ul className="grid divide-y">
+          {preview.suggestions.map(row => <li key={row.reference} className="grid gap-1 py-3">
+            <p className="font-medium wrap-anywhere">{row.description} · {money(row.amount)}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">{row.reference} · {row.date} · <a className="underline"
+              href={"#journals/" + row.journal}>{row.memo}</a></p>
+          </li>)}
+          {preview.exceptions.map(row => <li key={row.reference} className="grid gap-1 py-3">
+            <p className="font-medium wrap-anywhere">{row.description} · {money(row.amount)}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">{row.reference} · {row.date} · {exceptionText[row.reason]}. Review manually.</p>
+          </li>)}
+        </ul>
+        {preview.suggestions.length > 0 && <WorkspaceForm label="Confirm suggested matches" onSubmit={async () => {
+          setConfirming(true);
+          setNotice(undefined);
+          try {
+            const matches = preview.suggestions.map(({ reference, journal, line }) => ({ reference, journal, line }));
+            const { matched } = await load<{ matched: number }>("bank-match-confirm", { id: statement, matchRevision: preview.matchRevision, matches });
+            setNotice({ text: matched === 1 ? "1 suggested match saved." : `${matched} suggested matches saved.` });
+            await Promise.all([readStatement(), refresh()]).catch(() => {
+              setNotice({ error: true, text: "Matches were saved. Reload the statement to see them." });
+            });
+          } catch (cause) {
+            setNotice({ error: true, text: cause instanceof Error ? cause.message : "Preview the statement again." });
+          } finally {
+            setPreview(undefined);
+            setConfirming(false);
+            requestAnimationFrame(() => previewButton.current?.focus());
+          }
+        }} />}
+      </>)}
+  </section>;
 }
 
 function SavedReport({ id, load, money }: { id: string; load: Load; money: (value: string) => string }) {

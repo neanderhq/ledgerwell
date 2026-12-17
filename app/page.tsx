@@ -250,6 +250,11 @@ export default function Page() {
   const [ready, setReady] = useState<boolean | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const refreshImportedStatement = useCallback(async (id: string) => {
+    const statements = await load<Statement[]>("statements");
+    if (!statements.some(statement => statement.id === id)) throw new Error("Imported statement unavailable.");
+    setSnapshot(current => current && { ...current, statements });
+  }, []);
   const refresh = useCallback(async () => {
     const member = await load<Member>("workspace");
     if (member.role === "department-reader") {
@@ -432,7 +437,8 @@ export default function Page() {
       { id: "import-journals", label: "Import journal CSV", title: "Import journal CSV", icon: "download",
         content: <BatchImport load={load} refresh={refresh} /> },
       { id: "import-statement", label: "Import bank CSV", title: "Import bank CSV", icon: "download",
-        content: <ImportStatementForm accounts={accounts.filter(account => account.bank_account)} load={load} refresh={refresh} /> },
+        content: <ImportStatementForm accounts={accounts.filter(account => account.bank_account)} load={load}
+          refreshStatement={refreshImportedStatement} /> },
       { id: "receivables", label: "Receivables", title: "Receivables aging", icon: "chart",
         content: <Aging kind="receivable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
       { id: "payables", label: "Payables", title: "Payables aging", icon: "chart",
