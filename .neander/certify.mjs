@@ -301,6 +301,59 @@ export async function manualStatementFixtures(request, { controller, preparer, r
   return fixtures;
 }
 
+export async function suggestedMatchFixture(request, { controller, preparer, reviewer }) {
+  const account = "1053", name = "Fictional suggestion review";
+  await request("account", { actor: controller, status: 201, data: { code: account, name, kind: "asset", bankAccount: true } });
+  async function post(date, memo, amount) {
+    const id = randomUUID();
+    await request("draft", { actor: preparer, status: 201, data: {
+      id, date, memo, lines: [{ account, amount }, { account: "3000", amount: String(-Number(amount)) }],
+    } });
+    await request("post", { actor: reviewer, data: { id } });
+    return id;
+  }
+  const unique = await post("2027-06-10", "Same-day receipt journal", "60");
+  const manualMemo = "First same-day duplicate journal";
+  const manual = await post("2027-06-12", manualMemo, "25");
+  const duplicate = await post("2027-06-12", "Second same-day duplicate journal", "25");
+  await post("2027-06-14", "Different-day journal", "12");
+  const closing = "89";
+  const csv = [
+    "reference,date,description,amount",
+    "unique,2027-06-10,Same-day receipt,60",
+    "ambiguous,2027-06-12,Ambiguous deposit,25",
+    "different-day,2027-06-15,Different-day deposit,12",
+    "fee,2027-06-16,Missing fee,-8",
+  ].join("\n");
+  const detail = id => request("statement?id=" + id, { actor: reviewer });
+  const statements = () => request("statements", { actor: reviewer });
+  const confirm = (data, status) => request("bank-match-confirm", { actor: preparer, data, status });
+  const close = (id, matchRevision, actor, status) => request("bank-reconcile", { actor, data: { id, matchRevision }, status });
+  async function useElsewhere() {
+    const id = randomUUID();
+    await request("bank-import", { actor: preparer, status: 201, data: { id, account,
+      start: "2027-07-01", end: "2027-07-31", opening: closing, closing: "149",
+      csv: "reference,date,description,amount\nother-period,2027-07-08,Later receipt,60",
+    } });
+    const data = { id, reference: "other-period", journal: unique, line: 1, matchRevision: 0 };
+    await request("bank-match", { actor: preparer, data });
+    return () => request("bank-match", { actor: preparer, data: { ...data, journal: null, matchRevision: 1 } });
+  }
+  return {
+    name, closing, csv, unique, manual, manualMemo, duplicate, detail, statements, confirm, useElsewhere,
+    earlyReconcile: async (id, revision) => {
+      await close(id, revision, preparer, 403);
+      const failure = await close(id, revision, reviewer, 409);
+      assert.equal(failure.message, "Match every bank transaction and resolve the statement difference.");
+    },
+    async postRemaining() {
+      const differentDay = await post("2027-06-15", "Same-day correction", "12");
+      const fee = await post("2027-06-16", "Posted bank fee", "-8");
+      return [{ reference: "different-day", journal: differentDay, line: 1 }, { reference: "fee", journal: fee, line: 1 }];
+    },
+  };
+}
+
 const account = "1051";
 const accountName = "Fictional recurring deposits";
 const memo = "Fictional monthly deposit";
@@ -394,6 +447,64 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   const saved = await request("reconciliation-report?id=" + statement, { actor: reviewer });
   assert.equal(saved.unexplained, "0");
   return { id, invoices };
+}
+
+export async function checkJournalCsvImport(request, { preparer, reviewer }, { origin, download, upload, check = () => {} }) {
+  let csv;
+  if (download) {
+    csv = await download();
+  } else {
+    const response = await fetch(new URL("/journal-batch-example.csv", origin), { signal: AbortSignal.timeout(15000) });
+    assert.equal(response.status, 200, "GET /journal-batch-example.csv");
+    csv = await response.text();
+  }
+  const [header, debit, credit, ...extra] = csv.trimEnd().split(/\r?\n/);
+  assert.equal(header, "reference,date,memo,account,amount");
+  assert.equal(debit, "EXAMPLE-1,2027-01-15,Fictional payroll example,5000,125.00");
+  assert.equal(credit, "EXAMPLE-1,2027-01-15,Fictional payroll example,1000,-125.00");
+  assert.equal(extra.length, 0);
+  check("journal-csv-download-has-native-headers-and-balanced-example", true);
+
+  const source = "Fictional journal CSV example " + randomUUID();
+  const read = action => request(action, { actor: reviewer });
+  const submit = upload ?? ((source, csv, status) => request("batch-import", {
+    actor: preparer, data: { id: randomUUID(), source, csv }, status,
+  }));
+  const batches = () => read("journal-batches");
+  const balance = () => read("trial-balance?date=2027-01-15");
+  const accounts = await read("accounts");
+  assert(accounts.some(account => account.code === "5000"));
+  assert(accounts.some(account => account.code === "1000"));
+  const before = await batches();
+  const beforeJournals = await read("journals");
+  const beforeBalance = await balance();
+  const invalid = await submit(source, csv.replace("-125.00", "-124.00"), 400);
+  assert.equal(invalid.message, "Debits and credits must balance.");
+  assert.deepEqual(await batches(), before, "The rejected file must not create a batch");
+  assert.deepEqual(await read("journals"), beforeJournals, "The rejected file must not create a journal");
+  assert.deepEqual(await balance(), beforeBalance, "The rejected file must not post to the ledger");
+  check("journal-csv-unbalanced-upload-shows-validation-without-writing", true);
+
+  const { id } = await submit(source, csv, 201);
+  const draft = (await batches()).find(batch => batch.id === id);
+  const { uid, role } = await request("workspace", { actor: preparer });
+  assert.equal(role, "preparer");
+  assert.equal(draft.created_by, uid);
+  assert.equal(draft.journals, 1);
+  assert.equal(draft.posted_at, null);
+  const [journal] = await read("batch-detail?id=" + id);
+  assert.equal(journal.memo, "Fictional payroll example");
+  assert.deepEqual(journal.lines.map(line => [line.account, line.cents]), [["5000", "12500"], ["1000", "-12500"]]);
+  const readJournal = () => read("journal?id=" + journal.id);
+  const post = (actor, status = 200) => request("batch-post", { actor, data: { id }, status });
+  assert.equal((await post(preparer, 403)).message, "A reviewer must post the batch.");
+  assert.equal((await readJournal()).posted_at, null);
+  assert.deepEqual(await balance(), beforeBalance, "The draft must not post to the ledger");
+  check("journal-csv-preparer-saves-one-draft-and-cannot-post", true);
+  await post(reviewer);
+  assert.ok((await batches()).find(batch => batch.id === id)?.posted_at);
+  assert.ok((await readJournal()).posted_at);
+  check("journal-csv-separate-reviewer-posts-the-batch", true);
 }
 
 async function certify() {
@@ -587,17 +698,20 @@ async function certify() {
 
   let ach;
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
+  const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     Object.assign(fixture, { runReceipts });
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
+    const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch });
+      controllerCookie: controller.cookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv });
   }));
 
   receipts ??= await runReceipts();
   const close = await checkSavedReconciliation(request, actors);
   ach ??= await runAch();
+  if (!runBrowser) await runJournalCsv();
 
   await request("sign-out", { actor: reviewer, data: {} });
   await request("workspace", { actor: reviewer, status: 401 });
@@ -610,7 +724,7 @@ async function certify() {
   await writeFile(process.argv[2], encodeEvidence({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links" },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch." },
   }));
 }
 

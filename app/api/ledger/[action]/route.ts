@@ -1,6 +1,6 @@
 import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
 import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signInWithLink, signOut } from "@/server/auth";
-import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
+import { candidates, confirmMatches, importStatement, listStatements, previewMatches, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
@@ -84,6 +84,7 @@ export function GET(request: Request, context: Context) {
     if (action === "journal-batches") return response(await listBatches(member));
     if (action === "bank-rules") return response(await bankRules(member));
     if (action === "bank-rule-preview") return response(await bankRulePreview(member, new URL(request.url).searchParams.get("id")));
+    if (action === "bank-match-preview") return response(await previewMatches(member, new URL(request.url).searchParams.get("id")));
     if (action === "statements") return response(await listStatements(member));
     if (action === "reconciliation-report" || action === "reconciliation-export") {
       const report = await reconciliationReport(member, new URL(request.url).searchParams.get("id"));
@@ -147,7 +148,8 @@ export function POST(request: Request, context: Context) {
     if (!request.headers.get("content-type")?.startsWith("application/json")) {
       throw new Problem(415, "Send the form as JSON.");
     }
-    const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : 32768);
+    const bodyLimit = action === "bank-match-confirm" ? 72000 : 32768;
+    const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : bodyLimit);
     if (action === "sign-in") throw new Problem(401, "Sign in with a link sent to your email.");
     if (action === "send-setup-link" || action === "send-sign-in-link") {
       return response(await requestEmailLink(body, expected, action === "send-setup-link"));
@@ -167,6 +169,7 @@ export function POST(request: Request, context: Context) {
     if (action === "bank-rule") return response(await saveBankRule(member, body));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
+    if (action === "bank-match-confirm") return response(await confirmMatches(member, body));
     if (action === "bank-rule-match") return response(await updateMatch(member, body, true));
     if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
     if (action === "department") return response(await addDepartment(member, body), 201);
