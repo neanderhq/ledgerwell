@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -732,6 +732,13 @@ try {
   await page.getByRole("link", { name: longReference, exact: true }).click();
   await expect(page.getByRole("region", { name: "Record details" }).getByTitle(new RegExp(longReference))).toBeVisible();
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
+  await journalCsvBrowserJourney(page, (name, passed) => assert(passed, name),
+    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), async () => {
+      const { violations } = await new AxeBuilder({ page }).include("form:has(#journal-file)")
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+      assert.deepEqual(violations.map(violation => violation.id), [], "Journal CSV form accessibility");
+    });
+  console.log("Journal CSV download round-tripped as a Preparer draft, unbalanced rows were rejected, and a separate Reviewer posted the valid batch.");
 } finally {
   await achBrowser.close();
 }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { text } from "node:stream/consumers";
 
 export async function payoutBrowserJourney(page, check, { statement, first, second, fee, cash }) {
   const ok = (name, condition) => {
@@ -299,7 +300,52 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch }) {
+export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanForm = async () => {}) {
+  await page.goto("/");
+  const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+  const importPage = page.getByRole("button", { name: "Import journal CSV", exact: true });
+  await navigation.or(importPage).first().waitFor();
+  if (await navigation.isVisible()) await navigation.click();
+  await importPage.click();
+
+  const file = page.getByLabel("Journal CSV", { exact: true });
+  const form = page.locator("form").filter({ has: file });
+  const example = form.getByRole("link", { name: "Download example CSV", exact: true });
+  await form.getByText(/Rows with the same reference form one journal.*positive amounts for debits.*negative amounts for credits.*add up to zero/).waitFor();
+  await form.getByText(/fictional example uses account codes 5000 and 1000.*existing account codes/).waitFor();
+  assert(await example.evaluate(link => {
+    const bounds = link.getBoundingClientRect();
+    return bounds.height >= 44 && bounds.left >= 0 && bounds.right <= innerWidth
+      && document.documentElement.scrollWidth <= innerWidth;
+  }), "The CSV example link fits the viewport and has a 44px touch target");
+  await scanForm();
+  const download = async () => {
+    const received = page.waitForEvent("download");
+    await example.click();
+    const file = await received;
+    assert.equal(file.suggestedFilename(), "journal-batch-example.csv");
+    return text(await file.createReadStream());
+  };
+  const upload = async (source, csv, status) => {
+    await form.getByLabel("Source name", { exact: true }).fill(source);
+    await file.setInputFiles({ name: "journal-batch-example.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+    const submitted = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/batch-import"
+      && response.request().method() === "POST");
+    await form.getByRole("button", { name: "Create batch", exact: true }).click();
+    const response = await submitted;
+    assert.equal(response.status(), status, "POST /api/ledger/batch-import");
+    if (status === 400) {
+      await form.getByRole("alert").filter({ hasText: "Debits and credits must balance." }).waitFor();
+      await scanForm();
+    } else {
+      await form.getByRole("status").filter({ hasText: "Batch saved for independent review." }).waitFor();
+    }
+    return response.json();
+  };
+  await runJournalCsv({ download, upload, check });
+}
+
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
@@ -308,5 +354,6 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
     await achBatchJourney(page, check, runAch, cookie);
+    await journalCsvBrowserJourney(page, check, runJournalCsv);
   });
 }
