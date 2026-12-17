@@ -204,7 +204,85 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch }) {
+export async function receiptsJourney(page, check, runReceipts, preparerCookie, reviewerCookie) {
+  async function openReceivables(cookie) {
+    await asActor(page, cookie, "/");
+    const nav = page.getByRole("button", { name: "Open navigation", exact: true });
+    const receivables = page.getByRole("button", { name: "Receivables", exact: true });
+    await nav.or(receivables).first().waitFor();
+    if (await nav.isVisible()) await nav.click();
+    await receivables.click();
+  }
+  const report = page.getByRole("region", { name: "Receivables tie-out" });
+  const invoiceRow = page.getByRole("region", { name: "Aging results" }).getByRole("listitem")
+    .filter({ hasText: "Fictional Indigo Workshop · INDIGO-120" });
+  async function show(date) {
+    await page.getByLabel("As of", { exact: true }).fill(date);
+    await page.getByRole("button", { name: "Show aging", exact: true }).click();
+    await report.getByText("As of " + date, { exact: true }).waitFor();
+  }
+  async function draftId(name) {
+    const link = page.getByRole("link", { name, exact: true });
+    await link.waitFor();
+    return (await link.getAttribute("href")).split("/").at(-1);
+  }
+  const fixture = await runReceipts({
+    async saveReceipt(receipt) {
+      await openReceivables(preparerCookie);
+      await page.getByText("Record customer receipt", { exact: true }).click();
+      await page.getByLabel("Customer name", { exact: true }).fill(receipt.counterparty);
+      await page.getByLabel("Receipt reference", { exact: true }).fill(receipt.reference);
+      await page.getByLabel("Receipt date", { exact: true }).fill(receipt.date);
+      await page.getByLabel("Amount (USD)", { exact: true }).fill(receipt.amount);
+      await page.getByRole("combobox", { name: "Account", exact: true }).click();
+      await page.getByRole("option", { name: /Fictional receipts cash/ }).click();
+      await page.getByRole("button", { name: "Save receipt draft", exact: true }).click();
+      return draftId("Open receipt draft");
+    },
+    async saveAllocation(allocation) {
+      await show(allocation.early);
+      const receipts = report.getByRole("list", { name: "Unapplied customer receipts" });
+      await receipts.getByText("$50.00 unapplied", { exact: true }).waitFor();
+      await receipts.getByText("Apply receipt", { exact: true }).click();
+      await receipts.getByRole("combobox", { name: "Invoice", exact: true }).click();
+      await page.getByRole("option", { name: /INDIGO-120.*120\.00 open/ }).click();
+      await receipts.getByLabel("Allocation date", { exact: true }).fill(allocation.date);
+      await receipts.getByLabel("Amount (USD)", { exact: true }).fill(allocation.amount);
+      await receipts.getByRole("button", { name: "Save allocation draft", exact: true }).click();
+      return draftId("Open allocation draft");
+    },
+  });
+  await openReceivables(reviewerCookie);
+  await show(fixture.late);
+  await report.getByText("$20.00 unapplied", { exact: true }).waitFor();
+  await invoiceRow.getByText(/\$90\.00 outstanding/).waitFor();
+  await report.getByText("Both balances match their ledger accounts.", { exact: true }).waitFor();
+  await report.getByText("Ledger activity", { exact: true }).click();
+  const activity = report.getByRole("link", { name: "Apply receipt INDIGO-50 to invoice INDIGO-120", exact: true });
+  await activity.first().waitFor();
+  assert.equal(await activity.first().getAttribute("href"), "#journals/" + fixture.allocation.id);
+  assert.equal(await report.getByRole("link", { name: /Invoice INDIGO-120/ }).last().getAttribute("href"), "#journals/" + fixture.invoice.id);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Receivables tie-out fits the viewport");
+  await activity.first().click();
+  const detail = page.getByRole("region", { name: "Record details" });
+  const sourceReceipt = detail.getByRole("link", { name: "Receipt INDIGO-50", exact: true });
+  await sourceReceipt.waitFor();
+  assert.equal(await sourceReceipt.getAttribute("href"), "#journals/" + fixture.receipt.id);
+  assert.equal(await detail.getByRole("link", { name: "Invoice INDIGO-120", exact: true }).getAttribute("href"), "#journals/" + fixture.invoice.id);
+  await openReceivables(reviewerCookie);
+  await show(fixture.exceptionDate);
+  await report.getByText("Unresolved posting differences", { exact: true }).waitFor();
+  const unmatched = report.getByRole("link", { name: fixture.adjustment.memo, exact: true });
+  await unmatched.waitFor();
+  assert.equal(await unmatched.getAttribute("href"), "#journals/" + fixture.adjustment.id);
+  await show(fixture.early);
+  await report.getByText("$50.00 unapplied", { exact: true }).waitFor();
+  await invoiceRow.getByText(/\$120\.00 outstanding/).waitFor();
+  check("receipts-two-period-tie-out-and-journal-links", true);
+  return fixture;
+}
+
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runReceipts }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
@@ -212,5 +290,6 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await achBatchJourney(page, check, runAch, cookie);
+    await receiptsJourney(page, check, runReceipts, cookie, reviewerCookie);
   });
 }

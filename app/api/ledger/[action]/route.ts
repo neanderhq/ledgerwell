@@ -4,6 +4,7 @@ import { candidates, importStatement, listStatements, reconcile, statementDetail
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
+import { allocateCustomerReceipt, createCustomerReceipt, receivablesTieOut } from "@/server/customer-receipts";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
@@ -76,6 +77,7 @@ export function GET(request: Request, context: Context) {
       return response(await financialStatements(member, params.get("from"), params.get("through"), params.get("department")));
     }
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
+    if (action === "receivables-tie-out") return response(await receivablesTieOut(member, new URL(request.url).searchParams.get("date")));
     if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
     if (action === "batch-detail") return response(await batchDetail(member, new URL(request.url).searchParams.get("id")));
     if (action === "attachments") return response(await listAttachments(member,new URL(request.url).searchParams.get("journal")));
@@ -157,6 +159,8 @@ export function POST(request: Request, context: Context) {
     if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     if (action === "open-item") return response(await createOpenItem(member, body), 201);
     if (action === "batch-ach") return response(await recordAchBatch(member, body), 201);
+    if (action === "customer-receipt") return response(await createCustomerReceipt(member, body), 201);
+    if (action === "receipt-allocation") return response(await allocateCustomerReceipt(member, body), 201);
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
     if (action === "batch-post") return response(await postBatch(member, body.id));

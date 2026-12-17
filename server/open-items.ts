@@ -3,7 +3,7 @@ import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
 import { insertDraft, parseLines, requireOpen, type Member } from "./ledger";
 
-function positiveAmount(input: unknown) {
+export function positiveAmount(input: unknown) {
   const amount = field(input, "amount", 15);
   if (!/^\d{1,12}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) {
     throw new Problem(400, "Enter a positive amount in dollars and cents.");
@@ -126,7 +126,7 @@ export async function recordSettlement(member: Member, body: Record<string, unkn
     }
     await insertDraft(client, member, { id, book_date: date, memo: `${kind === "payment" ? "Payment" : "Credit"} for ${open.reference}`, lines });
     if (!existing.rowCount) {
-      await client.query("insert into item_settlements values ($1,$2,$3,$4,$5,$6)", [member.workspace_id, id, item, kind, String(cents), method]);
+      await client.query("insert into item_settlements (workspace_id,id,item_id,kind,amount_cents,payment_method) values ($1,$2,$3,$4,$5,$6)", [member.workspace_id, id, item, kind, String(cents), method]);
     }
     return { id };
   });

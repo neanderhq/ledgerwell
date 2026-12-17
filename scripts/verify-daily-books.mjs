@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch, checkUnappliedReceipts } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney, receiptsJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -718,4 +718,25 @@ try {
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
 } finally {
   await achBrowser.close();
+}
+
+const receiptsBrowser = await (manualPhone ? webkit : chromium).launch();
+try {
+  const page = await receiptsBrowser.newPage({ baseURL: origin, viewport: { width: 1440, height: 900 },
+    ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  await page.goto("/");
+  await receiptsJourney(page, (name, result) => assert.equal(result, true, name),
+    callbacks => checkUnappliedReceipts(call, { controller, preparer, reviewer }, {
+      first: "2028-01-31", second: "2028-02-29", lockedThrough: oct, ...callbacks,
+    }), preparer.cookie, reviewer.cookie);
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+    await page.setViewportSize(viewport);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Receivables fits the viewport");
+    const scan = await new AxeBuilder({ page }).include('[aria-labelledby="receivables-tie-out-heading"]')
+      .withTags(["wcag2a", "wcag2aa"]).analyze();
+    assert.deepEqual(scan.violations.map(violation => violation.id), [], "Receivables tie-out accessibility");
+  }
+  console.log("Reviewed customer receipt, two-period receivables tie-out, idempotent allocation, locked period, and unmatched ledger adjustment passed.");
+} finally {
+  await receiptsBrowser.close();
 }
