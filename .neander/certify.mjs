@@ -276,14 +276,15 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   return { id, invoices };
 }
 
-export async function checkStructuredBills(request, { controller, preparer, reviewer }, saveInBrowser) {
+export async function checkStructuredBills(request, { controller, preparer, reviewer }, { saveInBrowser, creditInBrowser } = {}) {
   const suffix = randomUUID().slice(0, 8);
   const supplier = "Fictional office supplier " + suffix;
   const invoiceDate = "2026-09-15", postingDate = "2026-11-02", asOf = "2026-11-16";
   const reference = "BILL-" + suffix, secondReference = reference + "-2";
   const lines = [
     { account: "6100", amount: "20.01", department: "OPS" },
-    { account: "5000", amount: "15.09", department: null },
+    { account: "6100", amount: "10.09", department: "FIN" },
+    { account: "5000", amount: "5.00", department: null },
   ];
   const first = { id: randomUUID(), kind: "payable", counterparty: supplier, reference, invoiceDate, postingDate, termsDays: 60, lines };
   const read = action => request(action, { actor: reviewer });
@@ -308,7 +309,7 @@ export async function checkStructuredBills(request, { controller, preparer, revi
     await create(first, 201, reviewer);
     const savedSupplier = await findSupplier();
     await create({ ...first, id: randomUUID(), reference: secondReference, counterparty: undefined,
-      supplierId: savedSupplier.id, termsDays: undefined, due: "2026-11-25", lines: [lines[1]] });
+      supplierId: savedSupplier.id, termsDays: undefined, due: "2026-11-25", lines: [lines[2]] });
   }
   const savedSupplier = await findSupplier();
   const drafts = await aging(asOf);
@@ -332,7 +333,8 @@ export async function checkStructuredBills(request, { controller, preparer, revi
   assert.deepEqual(journal.lines, [
     { account: "2000", cents: "-3510", department: null },
     { account: "6100", cents: "2001", department: "OPS" },
-    { account: "5000", cents: "1509", department: null },
+    { account: "6100", cents: "1009", department: "FIN" },
+    { account: "5000", cents: "500", department: null },
   ]);
   const data = { id: saved.id };
   await request("post", { actor: author, data, status: 403 });
@@ -347,10 +349,32 @@ export async function checkStructuredBills(request, { controller, preparer, revi
     [true, invoiceDate, postingDate, "2026-11-14", 60, 62, -2, "3510"],
   );
   assert(!(await aging("2026-11-01")).some(row => row.id === saved.id), "Posted bill is excluded before its GL date");
-  const credit = { id: randomUUID(), item: saved.id, kind: "credit", date: asOf, account: "5000", amount: "5" };
-  await request("settlement", { actor: reviewer, data: credit, status: 201 });
-  assert.equal((await read("journal?id=" + credit.id)).lines[1].department, null);
-  await request("post", { actor: reviewer, data: { id: credit.id }, status: 403 });
+  assert.deepEqual(posted.credit_departments, { "6100": ["FIN", "OPS"], "5000": [null] });
+  const credit = { id: randomUUID(), item: saved.id, kind: "credit", date: asOf, account: "6100", amount: "5" };
+  const settle = (data, status = 201) => request("settlement", { actor: reviewer, data, status });
+  await settle(credit, 400);
+  await settle({ ...credit, department: "ENG" }, 400);
+  await settle({ ...credit, department: null }, 400);
+  const expense = async department => {
+    const report = await read(`financial-statements?from=${postingDate}&through=${asOf}&department=${department}`);
+    return BigInt(report.profitLoss.find(row => row.code === credit.account).cents);
+  };
+  const financeBefore = await expense("FIN"), operationsBefore = await expense("OPS");
+  const { id: creditId } = creditInBrowser
+    ? await creditInBrowser({ reference, asOf, account: credit.account, amount: credit.amount })
+    : await settle({ ...credit, department: "FIN" });
+  await settle({ ...credit, id: creditId, department: "FIN" });
+  await settle({ ...credit, id: creditId, department: "OPS" }, 409);
+  assert.equal((await read("journal?id=" + creditId)).lines[1].department, "FIN");
+  await request("post", { actor: reviewer, data: { id: creditId }, status: 403 });
+  await request("post", { actor: controller, data: { id: creditId } });
+  assert.equal(await expense("FIN"), financeBefore - 500n, "Credit reduces the selected department's expense");
+  assert.equal(await expense("OPS"), operationsBefore, "Other department's expense stays intact");
+  assert.equal((await aging(asOf)).find(row => row.id === saved.id).outstanding_cents, "3010");
+
+  const unassignedCredit = { ...credit, id: randomUUID(), account: "5000" };
+  await settle(unassignedCredit);
+  assert.equal((await read("journal?id=" + unassignedCredit.id)).lines[1].department, null);
   return { reference, asOf };
 }
 
@@ -542,7 +566,7 @@ async function certify() {
   const actors = { controller, preparer, reviewer };
   let ach, bills;
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
-  const runBills = async saveInBrowser => bills = await checkStructuredBills(request, actors, saveInBrowser);
+  const runBills = async browser => bills = await checkStructuredBills(request, actors, browser);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);

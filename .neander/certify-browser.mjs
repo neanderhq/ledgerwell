@@ -220,12 +220,12 @@ export async function structuredBillJourney(page, check, runBills, preparerCooki
     const row = page.getByRole("group", { name: "Line " + index, exact: true });
     await choose(row, "Account", new RegExp("^" + account + " · "));
     await row.getByLabel("Amount (USD)", { exact: true }).fill(amount);
-    if (department) await choose(row, "Department", "Operations");
+    if (department) await choose(row, "Department", department === "FIN" ? "Finance" : "Operations");
     else assert.match(await row.getByRole("combobox", { name: "Department" }).innerText(), /Unassigned/);
   }
 
   await asActor(page, preparerCookie, "/");
-  const { reference, asOf } = await runBills(async ({ supplier, first, secondReference }) => {
+  async function saveInBrowser({ supplier, first, secondReference }) {
     await openSection("New bill");
     await choose(page, "Supplier", "Add new supplier");
     await page.getByLabel("New supplier name", { exact: true }).fill(supplier);
@@ -234,9 +234,10 @@ export async function structuredBillJourney(page, check, runBills, preparerCooki
     await page.getByLabel("GL posting date", { exact: true }).fill(first.postingDate);
     await choose(page, "Due date method", "Use payment terms");
     await page.getByLabel("Days after invoice date", { exact: true }).fill(String(first.termsDays));
-    await expense(1, first.lines[0]);
-    await page.getByRole("button", { name: "Add expense line" }).click();
-    await expense(2, first.lines[1]);
+    for (const [index, line] of first.lines.entries()) {
+      if (index > 0) await page.getByRole("button", { name: "Add expense line" }).click();
+      await expense(index + 1, line);
+    }
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     check("structured-bill-lines-fit-viewport", true);
     const save = page.getByRole("button", { name: "Save bill draft" });
@@ -247,18 +248,39 @@ export async function structuredBillJourney(page, check, runBills, preparerCooki
     await page.getByLabel("Invoice date", { exact: true }).fill(first.invoiceDate);
     await page.getByLabel("GL posting date", { exact: true }).fill(first.postingDate);
     await page.getByLabel("Due date", { exact: true }).fill("2026-11-25");
-    await expense(1, first.lines[1]);
+    await expense(1, first.lines.at(-1));
     await save.click();
     await page.waitForFunction(() => document.querySelector("#bill-reference")?.value === "");
-  });
-  await asActor(page, reviewerCookie, "/");
-  await openSection("Payables");
-  await page.getByLabel("As of", { exact: true }).fill(asOf);
-  await page.getByRole("button", { name: "Show aging", exact: true }).click();
-  const row = page.getByRole("listitem").filter({ has: page.getByText(new RegExp(" · " + reference + "$")) });
-  await row.getByText(/Invoice 2026-09-15 · GL date 2026-11-02 · Age 62 days/).waitFor();
-  await row.getByText("Due 2026-11-14 · $35.10 outstanding", { exact: true }).waitFor();
-  check("structured-bills-reuse-supplier-and-age-from-invoice-date", true);
+  }
+  async function creditInBrowser({ reference, asOf, account, amount }) {
+    await asActor(page, reviewerCookie, "/");
+    await openSection("Payables");
+    await page.getByLabel("As of", { exact: true }).fill(asOf);
+    await page.getByRole("button", { name: "Show aging", exact: true }).click();
+    const row = page.getByRole("listitem").filter({ has: page.getByText(new RegExp(" · " + reference + "$")) });
+    await row.getByText(/Invoice 2026-09-15 · GL date 2026-11-02 · Age 62 days/).waitFor();
+    await row.getByText("Due 2026-11-14 · $35.10 outstanding", { exact: true }).waitFor();
+    check("structured-bills-reuse-supplier-and-age-from-invoice-date", true);
+    await row.getByRole("button", { name: "Record settlement" }).click();
+    await choose(page, "Settlement type", "Credit");
+    await page.getByLabel("Settlement date", { exact: true }).fill(asOf);
+    await page.getByLabel("Amount (USD)", { exact: true }).fill(amount);
+    await choose(page, "Account", new RegExp("^" + account + " · "));
+    await page.getByRole("combobox", { name: "Credit department", exact: true }).click();
+    const finance = page.getByRole("option", { name: "Finance (FIN)", exact: true });
+    await finance.waitFor();
+    assert.deepEqual(await page.getByRole("option").allTextContents(), ["Finance (FIN)", "Operations (OPS)"]);
+    await finance.click();
+    const saved = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/settlement"
+      && response.request().method() === "POST");
+    await page.getByRole("button", { name: "Save settlement draft" }).click();
+    const response = await saved;
+    assert.equal(response.status(), 201, "POST /api/ledger/settlement");
+    await page.getByRole("button", { name: "Save settlement draft" }).waitFor({ state: "hidden" });
+    return response.json();
+  }
+  await runBills({ saveInBrowser, creditInBrowser });
+  check("structured-bill-credit-reduces-only-selected-department-expense", true);
 }
 
 export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runBills }) {

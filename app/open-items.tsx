@@ -3,7 +3,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
-import { DepartmentField, type Department } from "./departments";
+import { DepartmentField, departmentLabel, type Department } from "./departments";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -16,6 +16,7 @@ type Item = {
   id: string; kind: "receivable" | "payable"; counterparty: string; reference: string;
   due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean;
   invoice_on: string | null; posting_on: string; age_days: number | null;
+  credit_departments: Record<string, (string | null)[]> | null;
 };
 type EntryProps = { accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void> };
 const today = () => new Date().toISOString().slice(0, 10);
@@ -29,10 +30,10 @@ export function JournalLink({ id, children }: { id: string; children: ReactNode 
   }}>{children}</a>;
 }
 
-function AccountField({ id, choices }: { id: string; choices: Account[] }) {
+function AccountField({ id, choices, onValueChange }: { id: string; choices: Account[]; onValueChange?: (value: string) => void }) {
   return <div className="grid gap-2">
     <Label htmlFor={id}>Account</Label>
-    <Select name={id} required>
+    <Select name={id} required onValueChange={onValueChange}>
       <SelectTrigger id={id} className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
       <SelectContent>{choices.map(account => <SelectItem key={account.code} value={account.code} className="min-h-11">{account.code} · {account.name}</SelectItem>)}</SelectContent>
     </Select>
@@ -245,8 +246,8 @@ function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
   </details>;
 }
 
-export function Aging({ kind, accounts, load, refresh, money }: {
-  kind: Item["kind"]; accounts: Account[]; load: Load; refresh: () => Promise<void>; money: (cents: string) => string;
+export function Aging({ kind, accounts, departments, load, refresh, money }: EntryProps & {
+  kind: Item["kind"]; money: (cents: string) => string;
 }) {
   const [rows, setRows] = useState<Item[]>();
   const [date, setDate] = useState("");
@@ -261,6 +262,9 @@ export function Aging({ kind, accounts, load, refresh, money }: {
     requestAnimationFrame(() => trigger.current?.focus());
   }
   const [mode, setMode] = useState<"payment" | "credit">("payment");
+  const [settlementAccount, setSettlementAccount] = useState("");
+  const creditDepartments = mode === "credit" && kind === "payable"
+    ? selected?.credit_departments?.[settlementAccount] ?? [] : [];
   const [id, setId] = useState("");
   async function read(asOf: string) {
     const all = await load<Item[]>("open-items?date=" + encodeURIComponent(asOf));
@@ -290,7 +294,12 @@ export function Aging({ kind, accounts, load, refresh, money }: {
             </p>}
             <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
           </div>
-          {row.posted && <Button variant="outline" className="min-h-11" onClick={event => { trigger.current = event.currentTarget; setId(""); setSelected(row); }}>Record settlement</Button>}
+          {row.posted && <Button variant="outline" className="min-h-11" onClick={event => {
+            trigger.current = event.currentTarget;
+            setId("");
+            if (selected?.id !== row.id) setSettlementAccount("");
+            setSelected(row);
+          }}>Record settlement</Button>}
         </li>)}</ul>}
     </section>}
     {selected && <section className="grid gap-4 border-t pt-5" aria-labelledby="settlement-heading">
@@ -298,14 +307,21 @@ export function Aging({ kind, accounts, load, refresh, money }: {
       <WorkspaceForm key={selected.id} label="Save settlement draft" onSubmit={async data => {
         const settlementId = id || crypto.randomUUID();
         setId(settlementId);
-        await load("settlement", { ...Object.fromEntries(data), kind: mode, item: selected.id, id: settlementId });
+        const department = data.get("department");
+        await load("settlement", {
+          ...Object.fromEntries(data), kind: mode, item: selected.id, id: settlementId,
+          ...(department === "unassigned" ? { department: null } : {}),
+        });
         setId("");
         await Promise.all([refresh(), read(date)]);
         closeSettlement();
       }}>
         <div className="grid gap-2">
           <Label htmlFor="settlement-kind">Settlement type</Label>
-          <Select value={mode} onValueChange={value => setMode(value === "credit" ? "credit" : "payment")}>
+          <Select value={mode} onValueChange={value => {
+            setSettlementAccount("");
+            setMode(value === "credit" ? "credit" : "payment");
+          }}>
             <SelectTrigger id="settlement-kind" className="min-h-11 w-full"><SelectValue /></SelectTrigger>
             <SelectContent><SelectItem value="payment">Payment</SelectItem><SelectItem value="credit">Credit</SelectItem></SelectContent>
           </Select>
@@ -313,7 +329,19 @@ export function Aging({ kind, accounts, load, refresh, money }: {
         <div className="grid gap-4 sm:grid-cols-2">
           <Field id="date" label="Settlement date" type="date" initial={today()} />
           <Field id="amount" label="Amount (USD)" />
-          <AccountField key={mode} id="account" choices={accounts.filter(row => mode === "payment" ? row.bank_account : row.kind === (kind === "receivable" ? "income" : "expense"))} />
+          <AccountField key={mode} id="account" onValueChange={setSettlementAccount}
+            choices={accounts.filter(row => mode === "payment" ? row.bank_account : row.kind === (kind === "receivable" ? "income" : "expense"))} />
+          {creditDepartments.length > 1 && <div className="grid min-w-0 gap-2">
+            <Label htmlFor="credit-department">Credit department</Label>
+            <Select key={settlementAccount} name="department" required>
+              <SelectTrigger id="credit-department" className="min-h-11 w-full"><SelectValue placeholder="Choose department" /></SelectTrigger>
+              <SelectContent>
+                {creditDepartments.map(code => <SelectItem key={code ?? "unassigned"} value={code ?? "unassigned"} className="min-h-11">
+                  {departmentLabel(code, departments)}
+                </SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>}
         </div>
         {selected.reporting_vendor && mode === "payment" && <div className="grid gap-2">
           <Label htmlFor="method">Payment method</Label>

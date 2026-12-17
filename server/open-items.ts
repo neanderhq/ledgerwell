@@ -168,7 +168,15 @@ export async function recordSettlement(member: Member, body: Record<string, unkn
         originalDepartment = rows[0]?.department_code ?? null;
       } else {
         const departments = new Set(rows.filter(line => line.account_code === account).map(line => line.department_code));
-        if (departments.size === 1) originalDepartment = [...departments][0];
+        if (body.department !== undefined) {
+          const department = body.department === null ? null : field(body.department, "department", 16);
+          if (!departments.has(department)) throw new Problem(400, "Choose a department from the bill lines for this account.");
+          originalDepartment = department;
+        } else if (departments.size > 1) {
+          throw new Problem(400, "Choose which department to credit.");
+        } else if (departments.size === 1) {
+          originalDepartment = [...departments][0];
+        }
       }
     }
     const lines = parseLines([
@@ -269,6 +277,14 @@ export async function listOpenItems(member: Member, input: unknown) {
     `select i.id,i.kind,i.counterparty,i.reference,i.reporting_vendor,i.due_on::text,i.amount_cents::text,
        i.supplier_id,i.invoice_on::text,j.book_date::text as posting_on,i.terms_days,
        $2::date-i.invoice_on as age_days,
+       case when i.kind='payable' and j.posted_at is not null then (
+         select jsonb_object_agg(account_code,departments)
+         from (
+           select account_code,array_agg(distinct department_code order by department_code) as departments
+           from journal_lines where workspace_id=i.workspace_id and journal_id=i.id and line_no>1
+           group by account_code
+         ) bill_accounts
+       ) end as credit_departments,
        (i.amount_cents - coalesce(sum(s.amount_cents) filter(where settled.id is not null),0))::text as outstanding_cents,
        i.due_on-$2::date as days_to_due,
        j.posted_at is not null as posted
