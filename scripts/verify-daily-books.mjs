@@ -6,7 +6,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
 import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
+import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -189,15 +189,15 @@ try {
   await expect(journalReview.getByRole("button", { name: "Post journal" })).toBeVisible();
   const journalRows = journalReview.locator("tbody tr");
   await expect(journalRows).toHaveCount(4);
-  for (const [index, [account, allocation, amount]] of [
-    ["Operating expense", "Finance (FIN)", "$11.00"],
-    ["Operating expense", "Operations (OPS)", "$22.00"],
-    ["Operating expense", "Unassigned", "$4.00"],
-    ["Operating cash", "Unassigned", "−$37.00"],
+  for (const [index, [account, allocation, debit, credit]] of [
+    ["Operating expense", "Finance (FIN)", "$11.00", "—"],
+    ["Operating expense", "Operations (OPS)", "$22.00", "—"],
+    ["Operating expense", "Unassigned", "$4.00", "—"],
+    ["Operating cash", "Unassigned", "—", "$37.00"],
   ].entries()) {
     const row = journalRows.nth(index);
     await expect(row.getByRole("cell", { name: allocation, exact: true })).toBeVisible();
-    await expect(row.getByRole("cell")).toHaveText([account, allocation, amount]);
+    await expect(row.getByRole("cell")).toHaveText([account, allocation, debit, credit]);
   }
   await page.getByRole("button", { name: "Close record" }).click();
 
@@ -663,6 +663,12 @@ try {
   }
   await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
     save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+    await page.setViewportSize(viewport);
+    await manualJournalJourney(page, (name, result) => assert.equal(result, true, name),
+      `Manual journal at ${viewport.width}px`, preparer.cookie, reviewer.cookie);
+  }
+  console.log("Manual journal validation, running totals, saved debit and credit columns, and separate reviewer posting passed at desktop and phone widths.");
 } finally {
   await manualBrowser.close();
 }
