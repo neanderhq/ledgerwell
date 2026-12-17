@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import type { previewStatement } from "@/server/banking";
+import type { MatchPreview, previewStatement } from "@/server/banking";
 import type { ReconciliationReport } from "@/server/reconciliation-report";
 import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
@@ -185,12 +185,14 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
     {lines && !statement.reconciled_at && <>
       <p className="text-sm">Unmatched transaction total {money(String(lines.filter(line => !line.journal_id)
         .reduce((sum, line) => sum + BigInt(line.amount_cents), 0n)))}</p>
+      <SuggestedMatches statement={statement.id} matchRevision={details.matchRevision} load={load} money={money}
+        readStatement={read} refresh={refresh} />
       <BankRuleReview statement={statement.id} matchRevision={details.matchRevision} load={load} money={money} readStatement={read}
         refresh={async () => { await Promise.all([read(), refresh()]); }} />
     </>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!lines && !error && <p role="status" className="text-sm">Loading statement transactions…</p>}
-    <ul className="grid divide-y">
+    <ul className="grid divide-y" aria-label="Statement transactions">
       {lines?.slice(start, start + 25).map(line => <li key={line.reference} className="grid gap-3 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div><p className="font-medium">{line.description}</p><p className="text-sm text-muted-foreground">{line.bank_date} · {money(line.amount_cents)}</p></div>
@@ -252,6 +254,71 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       await refresh();
     }} />}
   </div>;
+}
+
+function SuggestedMatches({ statement, matchRevision, load, money, readStatement, refresh }: {
+  statement: string; matchRevision: number; load: Load; money: (value: string) => string;
+  readStatement: () => Promise<void>; refresh: () => Promise<void>;
+}) {
+  const [preview, setPreview] = useState<MatchPreview>();
+  const [confirming, setConfirming] = useState(false);
+  const [notice, setNotice] = useState<{ error?: boolean; text: string }>();
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const stale = preview && preview.matchRevision !== matchRevision;
+  const exceptionText = {
+    ambiguous: "Ambiguous match",
+    used: "The journal line is already used",
+    unavailable: "No available same-date match",
+  };
+  return <section className="grid gap-3" aria-label="Suggested statement matches">
+    <WorkspaceForm label="Preview suggested matches" variant="outline" disabled={confirming} buttonRef={previewButton} onSubmit={async () => {
+      setNotice(undefined);
+      setPreview(undefined);
+      try {
+        await readStatement();
+        setPreview(await load<MatchPreview>("bank-match-preview?id=" + encodeURIComponent(statement)));
+      } finally {
+        requestAnimationFrame(() => previewButton.current?.focus());
+      }
+    }} />
+    {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-sm text-destructive" : "text-sm"}>{notice.text}</p>}
+    {preview && (stale ? <p role="status">Statement matches changed. Preview the statement again.</p>
+      : !preview.suggestions.length && !preview.exceptions.length ? <p role="status">No unmatched transactions.</p>
+      : <>
+        <p role="status" className="text-sm">{preview.suggestions.length} suggested {preview.suggestions.length === 1 ? "match" : "matches"} · {preview.exceptions.length} for manual review</p>
+        {preview.truncated && <p className="text-sm text-muted-foreground">Showing the first 100 unmatched transactions.</p>}
+        <p className="text-sm text-muted-foreground">Suggestions use the same account, signed amount and date.</p>
+        <ul className="grid divide-y">
+          {preview.suggestions.map(row => <li key={row.reference} className="grid gap-1 py-3">
+            <p className="font-medium wrap-anywhere">{row.description} · {money(row.amount)}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">{row.reference} · {row.date} · <a className="underline"
+              href={"#journals/" + row.journal}>{row.memo}</a></p>
+          </li>)}
+          {preview.exceptions.map(row => <li key={row.reference} className="grid gap-1 py-3">
+            <p className="font-medium wrap-anywhere">{row.description} · {money(row.amount)}</p>
+            <p className="text-sm text-muted-foreground wrap-anywhere">{row.reference} · {row.date} · {exceptionText[row.reason]}. Review manually.</p>
+          </li>)}
+        </ul>
+        {preview.suggestions.length > 0 && <WorkspaceForm label="Confirm suggested matches" onSubmit={async () => {
+          setConfirming(true);
+          setNotice(undefined);
+          try {
+            const matches = preview.suggestions.map(({ reference, journal, line }) => ({ reference, journal, line }));
+            const { matched } = await load<{ matched: number }>("bank-match-confirm", { id: statement, matchRevision: preview.matchRevision, matches });
+            setNotice({ text: matched === 1 ? "1 suggested match saved." : `${matched} suggested matches saved.` });
+            await Promise.all([readStatement(), refresh()]).catch(() => {
+              setNotice({ error: true, text: "Matches were saved. Reload the statement to see them." });
+            });
+          } catch (cause) {
+            setNotice({ error: true, text: cause instanceof Error ? cause.message : "Preview the statement again." });
+          } finally {
+            setPreview(undefined);
+            setConfirming(false);
+            requestAnimationFrame(() => previewButton.current?.focus());
+          }
+        }} />}
+      </>)}
+  </section>;
 }
 
 function SavedReport({ id, load, money }: { id: string; load: Load; money: (value: string) => string }) {

@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -645,6 +645,22 @@ try {
   const bankRules = await bankRuleFixtures(call, { controller, preparer, reviewer });
   await bankRuleJourney(page, (name, result) => assert.equal(result, true, name), bankRules, controller.cookie, preparer.cookie);
   console.log("Saved Bank Rule reused across two CSV statement periods with visible discrepancies, ambiguity and separate approval.");
+  const suggestions = await suggestedMatchFixture(call, { controller, preparer, reviewer });
+  const suggestionDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await suggestionDb.connect();
+  try {
+    await suggestedMatchJourney(page, (name, result) => {
+      assert.equal(result, true, name);
+      console.log(name);
+    }, suggestions, preparer.cookie, reviewer.cookie, async id => {
+      const { rows: [row] } = await suggestionDb.query(
+        "select count(*)::int as total from audit_events where workspace_id=$1 and (target=$2 or target like $2 || '/%')",
+        [workspaceId, id]);
+      return row.total;
+    });
+  } finally {
+    await suggestionDb.end();
+  }
   await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
     save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
 } finally {
@@ -768,6 +784,13 @@ try {
   await page.getByRole("link", { name: longReference, exact: true }).click();
   await expect(page.getByRole("region", { name: "Record details" }).getByTitle(new RegExp(longReference))).toBeVisible();
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
+  await journalCsvBrowserJourney(page, (name, passed) => assert(passed, name),
+    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), async () => {
+      const { violations } = await new AxeBuilder({ page }).include("form:has(#journal-file)")
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+      assert.deepEqual(violations.map(violation => violation.id), [], "Journal CSV form accessibility");
+    });
+  console.log("Journal CSV download round-tripped as a Preparer draft, unbalanced rows were rejected, and a separate Reviewer posted the valid batch.");
 } finally {
   await achBrowser.close();
 }
