@@ -204,7 +204,19 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function receiptsJourney(page, check, runReceipts, preparerCookie, reviewerCookie) {
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch }) {
+  const runtime = "/certification-browser/probe.mjs";
+  const { verifyBrowser } = await import(runtime);
+  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
+    await payoutBrowserJourney(page, check, fixture);
+    await receiptsJourney(page, check, fixture.runReceipts, cookie, reviewerCookie);
+    for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+    await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
+    await achBatchJourney(page, check, runAch, cookie);
+  });
+}
+
+export async function receiptsJourney(page, check, runReceipts, preparerCookie, reviewerCookie, removePosting) {
   async function openReceivables(cookie) {
     await asActor(page, cookie, "/");
     const nav = page.getByRole("button", { name: "Open navigation", exact: true });
@@ -251,6 +263,37 @@ export async function receiptsJourney(page, check, runReceipts, preparerCookie, 
       await receipts.getByRole("button", { name: "Save allocation draft", exact: true }).click();
       return draftId("Open allocation draft");
     },
+    async approveWhileReading(date, approve) {
+      const path = "**/api/ledger/receivables-tie-out?date=" + date;
+      let approved;
+      let separateAgingReads = 0;
+      const countAging = request => {
+        if (new URL(request.url()).pathname === "/api/ledger/open-items") separateAgingReads++;
+      };
+      page.on("request", countAging);
+      await page.route(path, async route => {
+        // Keep the pre-approval snapshot in flight until the reviewer commits.
+        const snapshot = await route.fetch();
+        approved = approve();
+        await approved;
+        await route.fulfill({ response: snapshot });
+      }, { times: 1 });
+      try {
+        await show(date);
+        assert.ok(approved, "The allocation was approved while the report request was pending");
+        assert.equal(separateAgingReads, 0, "The screen obtains aging from its tie-out response");
+        const aging = await page.getByRole("region", { name: "Aging results" })
+          .getByText(/Outstanding .*Overdue/).textContent();
+        const control = await report.getByText("Open invoices", { exact: true })
+          .locator("xpath=following-sibling::dd[1]").textContent();
+        assert.ok(aging.includes("Outstanding " + control + " ·"), "Displayed aging and tie-out agree during approval");
+        await invoiceRow.getByText(/\$120\.00 outstanding/).waitFor();
+        check("receipt-approval-consistent-aging", true);
+      } finally {
+        page.off("request", countAging);
+        await page.unroute(path);
+      }
+    },
   });
   await openReceivables(reviewerCookie);
   await show(fixture.late);
@@ -275,21 +318,24 @@ export async function receiptsJourney(page, check, runReceipts, preparerCookie, 
   const unmatched = report.getByRole("link", { name: fixture.adjustment.memo, exact: true });
   await unmatched.waitFor();
   assert.equal(await unmatched.getAttribute("href"), "#journals/" + fixture.adjustment.id);
+  if (removePosting) {
+    await removePosting(fixture.allocation.id);
+    await show(fixture.late);
+    const missing = report.getByRole("listitem").filter({ has: page.getByText("Missing ledger posting", { exact: true }) });
+    const link = missing.getByRole("link", { name: "Apply receipt INDIGO-50 to invoice INDIGO-120", exact: true }).first();
+    await link.waitFor();
+    assert.equal(await link.getAttribute("href"), "#journals/" + fixture.allocation.id);
+    await link.click();
+    await detail.getByText("No ledger lines are recorded for this journal.", { exact: true }).waitFor();
+    await sourceReceipt.waitFor();
+    assert.equal(await sourceReceipt.getAttribute("href"), "#journals/" + fixture.receipt.id);
+    assert.equal(await detail.getByRole("link", { name: "Invoice INDIGO-120", exact: true }).getAttribute("href"), "#journals/" + fixture.invoice.id);
+    check("missing-ledger-posting-opens-source", true);
+    await openReceivables(reviewerCookie);
+  }
   await show(fixture.early);
   await report.getByText("$50.00 unapplied", { exact: true }).waitFor();
   await invoiceRow.getByText(/\$120\.00 outstanding/).waitFor();
   check("receipts-two-period-tie-out-and-journal-links", true);
   return fixture;
-}
-
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runReceipts }) {
-  const runtime = "/certification-browser/probe.mjs";
-  const { verifyBrowser } = await import(runtime);
-  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
-    await payoutBrowserJourney(page, check, fixture);
-    for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
-    await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
-    await achBatchJourney(page, check, runAch, cookie);
-    await receiptsJourney(page, check, runReceipts, cookie, reviewerCookie);
-  });
 }

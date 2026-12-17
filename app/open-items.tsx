@@ -10,13 +10,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Field, WorkspaceForm } from "./forms";
 
 import type { ReceivablesTieOut } from "@/server/customer-receipts";
+import type { OpenItem as Item } from "@/server/open-items";
 
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
-type Item = {
-  id: string; kind: "receivable" | "payable"; counterparty: string; reference: string;
-  due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean;
-};
 const today = () => new Date().toISOString().slice(0, 10);
 
 export function JournalLink({ id, children }: { id: string; children: ReactNode }) {
@@ -294,9 +291,7 @@ function TieOut({ report, invoices, accounts, load, refresh, money }: {
 export function Aging({ kind, accounts, load, refresh, money }: {
   kind: Item["kind"]; accounts: Account[]; load: Load; refresh: () => Promise<void>; money: (cents: string) => string;
 }) {
-  const [rows, setRows] = useState<Item[]>();
-  const [tieOut, setTieOut] = useState<ReceivablesTieOut>();
-  const [date, setDate] = useState("");
+  const [aging, setAging] = useState<{ rows: Item[]; tieOut?: ReceivablesTieOut; date: string }>();
   const [selected, setSelected] = useState<Item>();
   const trigger = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement | null>(null);
@@ -311,14 +306,12 @@ export function Aging({ kind, accounts, load, refresh, money }: {
   const [id, setId] = useState("");
   async function read(asOf: string) {
     const query = "?date=" + encodeURIComponent(asOf);
-    const [all, report] = await Promise.all([
-      load<Item[]>("open-items" + query),
-      kind === "receivable" ? load<ReceivablesTieOut>("receivables-tie-out" + query) : undefined,
-    ]);
-    setTieOut(report);
-    setRows(all.filter(row => row.kind === kind && (!row.posted || BigInt(row.outstanding_cents) > 0n)));
-    setDate(asOf);
+    const tieOut = kind === "receivable" ? await load<ReceivablesTieOut>("receivables-tie-out" + query) : undefined;
+    const all = tieOut?.items ?? await load<Item[]>("open-items" + query);
+    const rows = all.filter(row => row.kind === kind && (!row.posted || BigInt(row.outstanding_cents) > 0n));
+    setAging({ rows, tieOut, date: asOf });
   }
+  const { rows, tieOut, date = "" } = aging ?? {};
   const posted = rows?.filter(row => row.posted);
   const total = posted?.reduce((sum, row) => sum + BigInt(row.outstanding_cents), 0n);
   const overdue = posted?.filter(row => row.days_to_due < 0).reduce((sum, row) => sum + BigInt(row.outstanding_cents), 0n);

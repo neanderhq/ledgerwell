@@ -239,10 +239,11 @@ export async function entries(member: Member, id: string | null = null) {
       (select json_agg(json_build_object('id',i.id,'reference',i.reference,'cents',s.amount_cents::text) order by s.item_id)
          from item_settlements s join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
          where s.workspace_id=j.workspace_id and s.id=j.id having count(*) > 1) as allocations,
-      json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code) order by l.line_no) as lines
+      coalesce(json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code)
+        order by l.line_no) filter (where l.line_no is not null),'[]'::json) as lines
      from (select * from journals where workspace_id=$1 and ($2::uuid is null or id=$2)
            order by book_date desc,created_at desc,id limit 200) j
-     join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
+     left join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
      left join journal_batch_items b on b.workspace_id=j.workspace_id and b.journal_id=j.id
      group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.posted_by,j.rejected_at,j.reverses,j.created_at,b.batch_id
      order by j.book_date desc,j.created_at desc,j.id`, [member.workspace_id, id]);

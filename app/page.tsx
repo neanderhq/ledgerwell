@@ -366,7 +366,9 @@ export default function Page() {
               <span className="whitespace-nowrap tabular-nums">{amount(item.cents)}</span>
             </li>)}</ul>,
           }] : []),
-          { id: "lines", title: "Journal lines", content: <Table>
+          { id: "lines", title: "Journal lines", content: entry.lines.length === 0
+          ? <p className="text-sm text-muted-foreground">No ledger lines are recorded for this journal.</p>
+          : <Table>
           <TableHeader><TableRow><TableHead>Account</TableHead><TableHead>Department</TableHead><TableHead className="text-right">Amount</TableHead></TableRow></TableHeader>
           <TableBody>{entry.lines.map((line, index) => <TableRow key={index}>
             <TableCell>{accounts.find(account => account.code === line.account)?.name ?? line.account}</TableCell>

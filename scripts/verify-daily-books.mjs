@@ -1,3 +1,5 @@
+import { checkUnappliedReceipts } from "../.neander/certify.mjs";
+import { receiptsJourney } from "../.neander/certify-browser.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { deleteApp, initializeApp } from "firebase-admin/app";
@@ -5,8 +7,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch, checkUnappliedReceipts } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney, receiptsJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -722,13 +724,28 @@ try {
 
 const receiptsBrowser = await (manualPhone ? webkit : chromium).launch();
 try {
-  const page = await receiptsBrowser.newPage({ baseURL: origin, viewport: { width: 1440, height: 900 },
+  const context = await receiptsBrowser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 },
     ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  const page = await context.newPage();
   await page.goto("/");
   await receiptsJourney(page, (name, result) => assert.equal(result, true, name),
     callbacks => checkUnappliedReceipts(call, { controller, preparer, reviewer }, {
       first: "2028-01-31", second: "2028-02-29", lockedThrough: oct, ...callbacks,
-    }), preparer.cookie, reviewer.cookie);
+    }), preparer.cookie, reviewer.cookie, async allocationId => {
+      const fixtureDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+      await fixtureDb.connect();
+      try {
+        const removed = await fixtureDb.query("delete from journal_lines where workspace_id=$1 and journal_id=$2",
+          [workspaceId, allocationId]);
+        assert.equal(removed.rowCount, 2, "Remove only the fictional allocation's posting in the isolated CI database");
+        const journal = await call("journal?id=" + allocationId, { actor: reviewer });
+        assert.deepEqual(journal.lines, []);
+        assert.equal(journal.posted_by, reviewerId);
+        assert.ok(journal.receipt_allocation);
+      } finally {
+        await fixtureDb.end();
+      }
+    });
   for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
     await page.setViewportSize(viewport);
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Receivables fits the viewport");

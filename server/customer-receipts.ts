@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
 import { insertDraft, parseLines, requireOpen, type Member } from "./ledger";
-import { positiveAmount } from "./open-items";
+import { openItemAging, positiveAmount, type OpenItem } from "./open-items";
 
 async function receiptAccount(client: PoolClient, workspace: string): Promise<string> {
   const { rows: [account] } = await client.query<{ code: string }>(
@@ -115,6 +115,7 @@ export async function allocateCustomerReceipt(member: Member, body: Record<strin
 
 export type ReceivablesTieOut = {
   date: string;
+  items: OpenItem[];
   accounts: { code: string; name: string; balance: string; ledger: string; difference: string }[];
   receipts: { id: string; counterparty: string; reference: string; remaining: string }[];
   activity: {
@@ -125,9 +126,9 @@ export type ReceivablesTieOut = {
 
 export async function receivablesTieOut(member: Member, input: unknown) {
   const date = bookDate(input);
-  // One statement keeps both control accounts and their subledgers on the same snapshot.
+  // Aging and the ledger tie-out read one snapshot, even during a review posting.
   const { rows: [report] } = await db().query<Omit<ReceivablesTieOut, "date">>(
-    `with controls as (
+    `with aging as (${openItemAging}), controls as (
        select code,name,unapplied_receipts from accounts
        where workspace_id=$1 and (code='1100' or unapplied_receipts)
      ), posted as (
@@ -163,6 +164,7 @@ export async function receivablesTieOut(member: Member, input: unknown) {
        from controls c left join normalized n using (code) group by c.code,c.name,c.unapplied_receipts
      )
      select
+       coalesce((select json_agg(aging order by due_on,counterparty,reference) from aging),'[]'::json) as items,
        (select json_agg(json_build_object('code',code,'name',name,'balance',balance::text,
                  'ledger',ledger::text,'difference',(balance-ledger)::text) order by unapplied_receipts)
         from balances) as accounts,
@@ -175,7 +177,7 @@ export async function receivablesTieOut(member: Member, input: unknown) {
                  'difference',((coalesce(n.expected,0)-coalesce(n.ledger,0))*n.sign)::text,
                  'hasExpected',n.expected is not null,'hasPosting',n.ledger is not null)
                  order by j.book_date desc,j.id,n.code)
-         from normalized n join posted j using (id)),'[]'::json) as activity`, [member.workspace_id,date]);
+         from normalized n join posted j using (id)),'[]'::json) as activity`, [member.workspace_id,date,"receivable"]);
   if (report.accounts?.length !== 2) throw new Problem(409, "A receivables control account is missing.");
   return { date, ...report };
 }
