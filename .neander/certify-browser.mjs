@@ -58,6 +58,18 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await openNavigation.or(importStatement).first().waitFor();
   if (await openNavigation.isVisible()) await openNavigation.click();
   await importStatement.click();
+  if (fixture.split) {
+    const downloaded = page.waitForEvent("download");
+    await page.getByRole("link", { name: "Download sample CSV" }).click();
+    const sample = await downloaded;
+    assert.equal(sample.suggestedFilename(), "ledgerwell-statement-sample.csv");
+    const chunks = [];
+    for await (const chunk of await sample.createReadStream()) chunks.push(chunk);
+    assert.match(Buffer.concat(chunks).toString(), /^reference,date,description,amount\r?\n/);
+    check("statement-sample-csv-download", true);
+    await page.getByRole("combobox", { name: "Amount convention" }).click();
+    await page.getByRole("option", { name: "Debit negative, credit positive" }).click();
+  }
   await page.getByRole("combobox", { name: "Bank or card account" }).click();
   await page.getByRole("option", { name: fixture.name, exact: true }).click();
   for (const [label, value] of [
@@ -67,9 +79,34 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByLabel("Bank CSV").setInputFiles({
     name: "fictional-statement.csv", mimeType: "text/csv", buffer: Buffer.from(fixture.csv),
   });
-  await page.getByRole("button", { name: "Import statement", exact: true }).click();
+  await page.getByRole("button", { name: "Preview statement", exact: true }).click();
+  const preview = page.getByRole("region", { name: "Statement preview" });
+  await preview.waitFor();
+  const dollars = value => (Number(value) < 0 ? "−" : "") + "$" + Math.abs(Number(value)).toFixed(2);
+  for (const [label, amount] of [["Opening balance", "$0.00"], ["Net movement", dollars(fixture.closing)], ["Closing balance", dollars(fixture.closing)]]) {
+    await preview.getByText(label, { exact: true }).locator("..").getByText(amount, { exact: true }).waitFor();
+  }
+  const mapping = preview.locator('[aria-label="Column mapping"]');
+  if (fixture.split) {
+    await mapping.getByText("← Debit Amount", { exact: true }).waitFor();
+    await mapping.getByText("← Credit Amount", { exact: true }).waitFor();
+    await mapping.getByText("← Posted Date", { exact: true }).waitFor();
+  } else {
+    await mapping.getByText("← amount", { exact: true }).waitFor();
+  }
+  const normalized = preview.getByRole("list", { name: "Normalized transactions" });
+  for (const [index, date] of ["2027-06-10", "2027-06-16"].entries()) {
+    const row = normalized.getByRole("listitem").filter({ hasText: date });
+    await row.getByText(dollars(fixture.amounts[index]), { exact: true }).waitFor();
+  }
+  assert.deepEqual(await fixture.statements(), [], "Preview did not import any statement");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement preview fits the viewport");
+  check(fixture.kind + "-csv-normalized-preview-without-writes", true);
+  await page.getByRole("button", { name: "Confirm import", exact: true }).click();
   await page.getByText(/Statement imported/).waitFor();
-  const { statement } = await fixture.state();
+  const { statement, detail: imported } = await fixture.state();
+  assert.deepEqual(imported.lines.map(line => line.amount_cents).sort(), fixture.amounts.map(value => String(Number(value) * 100)).sort());
+  check(fixture.kind + "-csv-confirmed-once", true);
   const route = "/#statements/" + statement.id;
   await page.goto(route);
   const row = text => page.getByRole("listitem").filter({ hasText: text });

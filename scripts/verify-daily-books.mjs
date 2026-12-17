@@ -342,8 +342,20 @@ const bank = {
   csv: 'reference,date,description,amount\nrcpt-901,2026-09-16,"Receipt, Arbor",200.00\npmt-410,2026-09-19,Vendor payment,-120.00',
 };
 await create("bank-import", { ...bank, closing: "81.00" }, 409);
+const mappedBank = {
+  ...bank, csvFormat: "signed-reversed",
+  csv: 'Ref,Posted Date,Memo,Transaction Amount\nrcpt-901,2026/09/16,"Receipt, Arbor",-200.00\npmt-410,19/09/2026,Vendor payment,+120.00',
+};
+const preview = await create("bank-import-preview", mappedBank, 200);
+assert.deepEqual([preview.opening, preview.movement, preview.closing], ["0", "8000", "8000"]);
+assert.deepEqual(preview.lines.map(row => [row.date, row.cents]), [["2026-09-16", "20000"], ["2026-09-19", "-12000"]]);
+assert.deepEqual(preview.mapping.map(column => column.header), ["Ref", "Posted Date", "Memo", "Transaction Amount"]);
+await create("bank-import", mappedBank, 409);
+await create("bank-import", { ...mappedBank, opening: "1.00", closing: "81.00", previewHash: preview.hash }, 409);
+assert.ok(!(await call("statements", { actor: reviewer })).some(row => row.account_code === bank.account && row.ends_on === bank.end));
 assert.equal((await create("bank-import", bank)).id, bank.id);
 assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
+assert.equal((await create("bank-import", { ...mappedBank, previewHash: preview.hash })).id, bank.id);
 const unmatchedBank = await readBank(bank.id);
 const unmatchedApproval = await approveBank(bank.id, unmatchedBank.matchRevision, 409);
 assert.equal(unmatchedApproval.message, "Match every bank transaction and resolve the statement difference.");
@@ -372,6 +384,11 @@ assert.equal(staleApproval.message, "Matches changed. Reload the statement and r
 const db = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
 await db.connect();
 try {
+  const importAudit = await db.query(
+    "select count(*)::int as count from audit_events where workspace_id=$1 and target=$2 and action='statement.imported'",
+    [workspaceId, bank.id],
+  );
+  assert.equal(importAudit.rows[0].count, 1, "Preview and retries left exactly one import audit event");
   const readReconciliation = async () => {
     const { rows } = await db.query(
       `select s.reconciled_at, s.reconciled_by, (select count(*)::int from audit_events a
@@ -399,6 +416,9 @@ console.log("Stale bank approval returned 409 without closing or auditing the st
 await call("lock", { actor: controller, data: { date: sep } });
 assert.equal((await create("bank-import", bank)).id, bank.id);
 await create("bank-match", { id: bank.id, reference: "rcpt-901", journal: null }, 409);
+const lockedBank = { ...mappedBank, id: randomUUID(), start: "2026-08-01", end: "2026-08-31",
+  csv: mappedBank.csv.replace("2026/09/16", "2026/08/16").replace("19/09/2026", "19/08/2026") };
+assert.match((await create("bank-import-preview", lockedBank, 409)).message, /locked period/);
 
 const credit = { id: randomUUID(), kind: "credit", item: invoice.id, account: "4000", date: "2026-10-02", amount: "25.00" };
 await create("settlement", credit);
@@ -589,6 +609,19 @@ try {
   for (const fixture of manualFixtures) {
     await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
     console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
+  }
+  const importDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await importDb.connect();
+  try {
+    const { rows } = await importDb.query(`
+      select s.account_code, count(a.id)::int as imports
+      from bank_statements s left join audit_events a
+        on a.workspace_id=s.workspace_id and a.target=s.id::text and a.action='statement.imported'
+      where s.workspace_id=$1 and s.account_code in ('1024', '2016')
+      group by s.account_code order by s.account_code`, [workspaceId]);
+    assert.deepEqual(rows, [{ account_code: "1024", imports: 1 }, { account_code: "2016", imports: 1 }]);
+  } finally {
+    await importDb.end();
   }
   const bankRules = await bankRuleFixtures(call, { controller, preparer, reviewer });
   await bankRuleJourney(page, (name, result) => assert.equal(result, true, name), bankRules, controller.cookie, preparer.cookie);
