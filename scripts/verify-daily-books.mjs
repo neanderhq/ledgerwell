@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, checkHostedAch } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualStatementJourney, bankRuleJourney, achBatchJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -189,15 +189,15 @@ try {
   await expect(journalReview.getByRole("button", { name: "Post journal" })).toBeVisible();
   const journalRows = journalReview.locator("tbody tr");
   await expect(journalRows).toHaveCount(4);
-  for (const [index, [account, allocation, amount]] of [
-    ["Operating expense", "Finance (FIN)", "$11.00"],
-    ["Operating expense", "Operations (OPS)", "$22.00"],
-    ["Operating expense", "Unassigned", "$4.00"],
-    ["Operating cash", "Unassigned", "−$37.00"],
+  for (const [index, [account, allocation, debit, credit]] of [
+    ["Operating expense", "Finance (FIN)", "$11.00", "—"],
+    ["Operating expense", "Operations (OPS)", "$22.00", "—"],
+    ["Operating expense", "Unassigned", "$4.00", "—"],
+    ["Operating cash", "Unassigned", "—", "$37.00"],
   ].entries()) {
     const row = journalRows.nth(index);
     await expect(row.getByRole("cell", { name: allocation, exact: true })).toBeVisible();
-    await expect(row.getByRole("cell")).toHaveText([account, allocation, amount]);
+    await expect(row.getByRole("cell")).toHaveText([account, allocation, debit, credit]);
   }
   await page.getByRole("button", { name: "Close record" }).click();
 
@@ -342,8 +342,20 @@ const bank = {
   csv: 'reference,date,description,amount\nrcpt-901,2026-09-16,"Receipt, Arbor",200.00\npmt-410,2026-09-19,Vendor payment,-120.00',
 };
 await create("bank-import", { ...bank, closing: "81.00" }, 409);
+const mappedBank = {
+  ...bank, csvFormat: "signed-reversed",
+  csv: 'Ref,Posted Date,Memo,Transaction Amount\nrcpt-901,2026/09/16,"Receipt, Arbor",-200.00\npmt-410,19/09/2026,Vendor payment,+120.00',
+};
+const preview = await create("bank-import-preview", mappedBank, 200);
+assert.deepEqual([preview.opening, preview.movement, preview.closing], ["0", "8000", "8000"]);
+assert.deepEqual(preview.lines.map(row => [row.date, row.cents]), [["2026-09-16", "20000"], ["2026-09-19", "-12000"]]);
+assert.deepEqual(preview.mapping.map(column => column.header), ["Ref", "Posted Date", "Memo", "Transaction Amount"]);
+await create("bank-import", mappedBank, 409);
+await create("bank-import", { ...mappedBank, opening: "1.00", closing: "81.00", previewHash: preview.hash }, 409);
+assert.ok(!(await call("statements", { actor: reviewer })).some(row => row.account_code === bank.account && row.ends_on === bank.end));
 assert.equal((await create("bank-import", bank)).id, bank.id);
 assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
+assert.equal((await create("bank-import", { ...mappedBank, previewHash: preview.hash })).id, bank.id);
 const unmatchedBank = await readBank(bank.id);
 const unmatchedApproval = await approveBank(bank.id, unmatchedBank.matchRevision, 409);
 assert.equal(unmatchedApproval.message, "Match every bank transaction and resolve the statement difference.");
@@ -372,6 +384,11 @@ assert.equal(staleApproval.message, "Matches changed. Reload the statement and r
 const db = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
 await db.connect();
 try {
+  const importAudit = await db.query(
+    "select count(*)::int as count from audit_events where workspace_id=$1 and target=$2 and action='statement.imported'",
+    [workspaceId, bank.id],
+  );
+  assert.equal(importAudit.rows[0].count, 1, "Preview and retries left exactly one import audit event");
   const readReconciliation = async () => {
     const { rows } = await db.query(
       `select s.reconciled_at, s.reconciled_by, (select count(*)::int from audit_events a
@@ -392,11 +409,33 @@ try {
   assert.ok(reconciledBank.reconciled_at);
   assert.equal(reconciledBank.reconciled_by, reviewerId);
   assert.equal(reconciledBank.audit_count, 1);
+
+  // August is already locked, and the operating cash account has a September statement.
+  const pendingBank = {
+    id: randomUUID(), account: "2100", start: "2026-09-01", end: sep, opening: "10.00", closing: "25.00",
+    csvFormat: "signed",
+    csv: "Ref,Posted Date,Memo,Transaction Amount\nseptember-deposit,2026/09/16,Fictional September deposit,15.00",
+  };
+  const beforeLock = await create("bank-import-preview", pendingBank, 200);
+  assert.equal(beforeLock.alreadyImported, false);
+  assert.deepEqual([beforeLock.movement, beforeLock.count], ["1500", 1]);
+  assert.equal(typeof beforeLock.hash, "string");
+  assert.deepEqual(await call("lock", { actor: controller, data: { date: sep } }), { lockedThrough: sep });
+  const confirmation = await create("bank-import", { ...pendingBank, previewHash: beforeLock.hash }, 409);
+  assert.match(confirmation.message, /locked period/);
+  assert.match((await create("bank-import-preview", pendingBank, 409)).message, /locked period/);
+  const { rows: [writes] } = await db.query(`
+    select (select count(*)::int from bank_statements
+            where workspace_id=$1 and (id=$2::uuid or (account_code=$3 and starts_on <= $5 and ends_on >= $4))) as statements,
+           (select count(*)::int from audit_events
+            where workspace_id=$1 and target=$2::uuid::text and action='statement.imported') as imports
+    `, [workspaceId, pendingBank.id, pendingBank.account, pendingBank.start, pendingBank.end]);
+  assert.deepEqual(writes, { statements: 0, imports: 0 }, "Confirmation after lock left no statement or import audit event");
 } finally {
   await db.end();
 }
 console.log("Stale bank approval returned 409 without closing or auditing the statement. Reloaded approval succeeded.");
-await call("lock", { actor: controller, data: { date: sep } });
+console.log("Statement previewed before close could not be confirmed after lock and left no statement or import audit event.");
 assert.equal((await create("bank-import", bank)).id, bank.id);
 await create("bank-match", { id: bank.id, reference: "rcpt-901", journal: null }, 409);
 
@@ -617,12 +656,47 @@ try {
     await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
     console.log(`Verified ${fixture.kind} CSV, posting handoff, scoped matching, reviewer close and journal drill-down.`);
   }
+  const importDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await importDb.connect();
+  try {
+    const { rows } = await importDb.query(`
+      select s.account_code, count(a.id)::int as imports
+      from bank_statements s left join audit_events a
+        on a.workspace_id=s.workspace_id and a.target=s.id::text and a.action='statement.imported'
+      where s.workspace_id=$1 and s.account_code in ('1024', '2016')
+      group by s.account_code order by s.account_code`, [workspaceId]);
+    assert.deepEqual(rows, [{ account_code: "1024", imports: 1 }, { account_code: "2016", imports: 1 }]);
+  } finally {
+    await importDb.end();
+  }
   if (!manualPhone) await page.setViewportSize({ width: 1280, height: 720 });
   const bankRules = await bankRuleFixtures(call, { controller, preparer, reviewer });
   await bankRuleJourney(page, (name, result) => assert.equal(result, true, name), bankRules, controller.cookie, preparer.cookie);
   console.log("Saved Bank Rule reused across two CSV statement periods with visible discrepancies, ambiguity and separate approval.");
+  const suggestions = await suggestedMatchFixture(call, { controller, preparer, reviewer });
+  const suggestionDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await suggestionDb.connect();
+  try {
+    await suggestedMatchJourney(page, (name, result) => {
+      assert.equal(result, true, name);
+      console.log(name);
+    }, suggestions, preparer.cookie, reviewer.cookie, async id => {
+      const { rows: [row] } = await suggestionDb.query(
+        "select count(*)::int as total from audit_events where workspace_id=$1 and (target=$2 or target like $2 || '/%')",
+        [workspaceId, id]);
+      return row.total;
+    });
+  } finally {
+    await suggestionDb.end();
+  }
   await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
     save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+    await page.setViewportSize(viewport);
+    await manualJournalJourney(page, (name, result) => assert.equal(result, true, name),
+      `Manual journal at ${viewport.width}px`, preparer.cookie, reviewer.cookie);
+  }
+  console.log("Manual journal validation, running totals, saved debit and credit columns, and separate reviewer posting passed at desktop and phone widths.");
 } finally {
   await manualBrowser.close();
 }
@@ -744,6 +818,13 @@ try {
   await page.getByRole("link", { name: longReference, exact: true }).click();
   await expect(page.getByRole("region", { name: "Record details" }).getByTitle(new RegExp(longReference))).toBeVisible();
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
+  await journalCsvBrowserJourney(page, (name, passed) => assert(passed, name),
+    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), async () => {
+      const { violations } = await new AxeBuilder({ page }).include("form:has(#journal-file)")
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+      assert.deepEqual(violations.map(violation => violation.id), [], "Journal CSV form accessibility");
+    });
+  console.log("Journal CSV download round-tripped as a Preparer draft, unbalanced rows were rejected, and a separate Reviewer posted the valid batch.");
 } finally {
   await achBrowser.close();
 }
