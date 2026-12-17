@@ -181,6 +181,59 @@ export async function manualStatementFixtures(request, { controller, preparer, r
   return fixtures;
 }
 
+export async function suggestedMatchFixture(request, { controller, preparer, reviewer }) {
+  const account = "1053", name = "Fictional suggestion review";
+  await request("account", { actor: controller, status: 201, data: { code: account, name, kind: "asset", bankAccount: true } });
+  async function post(date, memo, amount) {
+    const id = randomUUID();
+    await request("draft", { actor: preparer, status: 201, data: {
+      id, date, memo, lines: [{ account, amount }, { account: "3000", amount: String(-Number(amount)) }],
+    } });
+    await request("post", { actor: reviewer, data: { id } });
+    return id;
+  }
+  const unique = await post("2027-06-10", "Same-day receipt journal", "60");
+  const manualMemo = "First same-day duplicate journal";
+  const manual = await post("2027-06-12", manualMemo, "25");
+  const duplicate = await post("2027-06-12", "Second same-day duplicate journal", "25");
+  await post("2027-06-14", "Different-day journal", "12");
+  const closing = "89";
+  const csv = [
+    "reference,date,description,amount",
+    "unique,2027-06-10,Same-day receipt,60",
+    "ambiguous,2027-06-12,Ambiguous deposit,25",
+    "different-day,2027-06-15,Different-day deposit,12",
+    "fee,2027-06-16,Missing fee,-8",
+  ].join("\n");
+  const detail = id => request("statement?id=" + id, { actor: reviewer });
+  const statements = () => request("statements", { actor: reviewer });
+  const confirm = (data, status) => request("bank-match-confirm", { actor: preparer, data, status });
+  const close = (id, matchRevision, actor, status) => request("bank-reconcile", { actor, data: { id, matchRevision }, status });
+  async function useElsewhere() {
+    const id = randomUUID();
+    await request("bank-import", { actor: preparer, status: 201, data: { id, account,
+      start: "2027-07-01", end: "2027-07-31", opening: closing, closing: "149",
+      csv: "reference,date,description,amount\nother-period,2027-07-08,Later receipt,60",
+    } });
+    const data = { id, reference: "other-period", journal: unique, line: 1, matchRevision: 0 };
+    await request("bank-match", { actor: preparer, data });
+    return () => request("bank-match", { actor: preparer, data: { ...data, journal: null, matchRevision: 1 } });
+  }
+  return {
+    name, closing, csv, unique, manual, manualMemo, duplicate, detail, statements, confirm, useElsewhere,
+    earlyReconcile: async (id, revision) => {
+      await close(id, revision, preparer, 403);
+      const failure = await close(id, revision, reviewer, 409);
+      assert.equal(failure.message, "Match every bank transaction and resolve the statement difference.");
+    },
+    async postRemaining() {
+      const differentDay = await post("2027-06-15", "Same-day correction", "12");
+      const fee = await post("2027-06-16", "Posted bank fee", "-8");
+      return [{ reference: "different-day", journal: differentDay, line: 1 }, { reference: "fee", journal: fee, line: 1 }];
+    },
+  };
+}
+
 const account = "1051";
 const accountName = "Fictional recurring deposits";
 const memo = "Fictional monthly deposit";
@@ -467,8 +520,9 @@ async function certify() {
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
+    const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch });
+      controllerCookie: controller.cookie, fixture, statements, bankRules, suggestions, runAch });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
