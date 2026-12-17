@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { hasReversibleLines } from "@/lib/journal-lines";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
 import { BankRules } from "./bank-rules";
@@ -29,7 +30,7 @@ import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "
 
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type PaymentAllocation = { id: string; reference: string; cents: string };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; allocations?: PaymentAllocation[] | null; lines: Line[] };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; receipt_journal: boolean; receipt_reviewer: string | null; receipt_allocation: { receipt: string; receiptReference: string; invoice: string; invoiceReference: string } | null; allocations?: PaymentAllocation[] | null; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; pending: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -354,19 +355,21 @@ export default function Page() {
     Promise.resolve().then(refresh).catch((cause: RequestError) => { if (cause.status !== 401) setError(cause.message); }).finally(() => setLoading(false));
   }, [refresh]);
   useEffect(() => {
+    let request = 0;
     const readLinkedJournal = () => {
+      const current = ++request;
       setJournalLinkError("");
       const hash = window.location.hash;
       const id = /^#journals\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})$/.exec(hash)?.[1];
-      if (!snapshot || snapshot.member.role === "department-reader" || !id || snapshot.journals.some(journal => journal.id === id)) {
+      if (!snapshot || snapshot.member.role === "department-reader" || !id) {
         setLinkedJournal(undefined);
         return;
       }
       setLinkedJournal(previous => previous?.id === id ? previous : undefined);
       void load<Journal>("journal?id=" + id).then(journal => {
-        if (active && window.location.hash === hash) setLinkedJournal(journal);
+        if (active && current === request && window.location.hash === hash) setLinkedJournal(journal);
       }).catch((cause: Error) => {
-        if (active && window.location.hash === hash) {
+        if (active && current === request && window.location.hash === hash) {
           setLinkedJournal(undefined);
           setJournalLinkError(cause.message);
         }
@@ -415,25 +418,36 @@ export default function Page() {
     return <AttioFramework model={reader} initialPage="page:department-report" />;
   }
   const canClose = member.role === "controller";
-  const visibleJournals = linkedJournal && !journals.some(journal => journal.id === linkedJournal.id)
-    ? [...journals, linkedJournal] : journals;
+  const visibleJournals = !linkedJournal ? journals : journals.some(journal => journal.id === linkedJournal.id)
+    ? journals.map(journal => journal.id === linkedJournal.id ? linkedJournal : journal)
+    : [...journals, linkedJournal];
   const records: FrameworkRecord[] = visibleJournals.map(entry => {
     const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
     const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
-    const canReject = canReview && (entry.standalone || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
+    const canReject = canReview && (entry.standalone || entry.receipt_journal || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
     const totals = journalTotals(entry.lines.map(line => BigInt(line.cents)));
     const debit = amount(String(totals.debit));
     const credit = amount(String(totals.credit));
     return {
       id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit, credit },
       recordPage: {
-        properties: [{ label: "Journal date", icon: "clock", value: entry.book_date }, { label: "Status", icon: "check", value: status }],
+        properties: [
+          { label: "Journal date", icon: "clock", value: entry.book_date },
+          { label: "Status", icon: "check", value: status },
+          ...(entry.receipt_reviewer ? [{ label: "Reviewed by", icon: "check" as const, value: entry.receipt_reviewer }] : []),
+        ],
         highlights: [{ label: "Status", icon: "check", value: status }],
         tabs: [{ id: "overview", label: "Journal", icon: "note" }],
         primaryAction: canReview && !entry.batch_id ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
         sections: [
           ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
+          ...(entry.receipt_allocation ? [{ id: "receipt-allocation", title: "Allocation sources", content:
+            <ul className="grid divide-y">
+              <li><JournalLink id={entry.receipt_allocation.receipt}>Receipt {entry.receipt_allocation.receiptReference}</JournalLink></li>
+              <li><JournalLink id={entry.receipt_allocation.invoice}>Invoice {entry.receipt_allocation.invoiceReference}</JournalLink></li>
+            </ul>,
+          }] : []),
           ...(entry.allocations?.length ? [{ id: "allocations", title: "ACH allocations", content:
             <ul className="grid divide-y">{entry.allocations.map(item => <li key={item.id}
               className="flex flex-wrap items-center justify-between gap-2 py-1">
@@ -441,7 +455,9 @@ export default function Page() {
               <span className="whitespace-nowrap tabular-nums">{amount(item.cents)}</span>
             </li>)}</ul>,
           }] : []),
-          { id: "lines", title: "Journal lines", content: <div className="grid min-w-0 gap-3">
+          { id: "lines", title: "Journal lines", content: entry.lines.length === 0
+            ? <p className="text-sm text-muted-foreground">No ledger lines are recorded for this journal.</p>
+            : <div className="grid min-w-0 gap-3">
             <Table>
               <TableHeader><TableRow>
                 <TableHead>Account</TableHead><TableHead>Department</TableHead>
@@ -460,7 +476,7 @@ export default function Page() {
             <JournalTotals totals={totals} />
           </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
           allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
-        ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
+        ...(entry.posted_at && !entry.receipt_journal && hasReversibleLines(entry.lines) ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
     };
   });

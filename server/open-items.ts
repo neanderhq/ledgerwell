@@ -3,7 +3,7 @@ import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
 import { insertDraft, parseLines, requireOpen, type Member } from "./ledger";
 
-function positiveAmount(input: unknown) {
+export function positiveAmount(input: unknown) {
   const amount = field(input, "amount", 15);
   if (!/^\d{1,12}(\.\d{1,2})?$/.test(amount) || !/[1-9]/.test(amount)) {
     throw new Problem(400, "Enter a positive amount in dollars and cents.");
@@ -126,7 +126,7 @@ export async function recordSettlement(member: Member, body: Record<string, unkn
     }
     await insertDraft(client, member, { id, book_date: date, memo: `${kind === "payment" ? "Payment" : "Credit"} for ${open.reference}`, lines });
     if (!existing.rowCount) {
-      await client.query("insert into item_settlements values ($1,$2,$3,$4,$5,$6)", [member.workspace_id, id, item, kind, String(cents), method]);
+      await client.query("insert into item_settlements (workspace_id,id,item_id,kind,amount_cents,payment_method) values ($1,$2,$3,$4,$5,$6)", [member.workspace_id, id, item, kind, String(cents), method]);
     }
     return { id };
   });
@@ -203,10 +203,12 @@ export async function recordAchBatch(member: Member, body: Record<string, unknow
   });
 }
 
-export async function listOpenItems(member: Member, input: unknown) {
-  const date = bookDate(input);
-  const { rows } = await db().query(
-    `select i.id,i.kind,i.counterparty,i.reference,i.reporting_vendor,i.due_on::text,i.amount_cents::text,
+export type OpenItem = {
+  id: string; kind: "receivable" | "payable"; counterparty: string; reference: string;
+  due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean;
+};
+
+export const openItemAging = `select i.id,i.kind,i.counterparty,i.reference,i.reporting_vendor,i.due_on::text,i.amount_cents::text,
        (i.amount_cents - coalesce(sum(s.amount_cents) filter(where settled.id is not null),0))::text as outstanding_cents,
        i.due_on-$2::date as days_to_due,
        j.posted_at is not null as posted
@@ -214,7 +216,12 @@ export async function listOpenItems(member: Member, input: unknown) {
      join journals j on j.workspace_id=i.workspace_id and j.id=i.id
      left join item_settlements s on s.workspace_id=i.workspace_id and s.item_id=i.id
      left join journals settled on settled.workspace_id=s.workspace_id and settled.id=s.id and settled.posted_at is not null and settled.book_date<=$2
-     where i.workspace_id=$1 and j.book_date<=$2 group by i.workspace_id,i.id,j.posted_at
-     order by i.due_on,i.counterparty,i.reference`, [member.workspace_id, date]);
+     where i.workspace_id=$1 and j.book_date<=$2 and ($3::text is null or i.kind=$3)
+     group by i.workspace_id,i.id,j.posted_at`;
+
+export async function listOpenItems(member: Member, input: unknown) {
+  const date = bookDate(input);
+  const { rows } = await db().query<OpenItem>(
+    `${openItemAging} order by i.due_on,i.counterparty,i.reference`, [member.workspace_id,date,null]);
   return rows;
 }
