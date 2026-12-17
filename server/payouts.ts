@@ -45,6 +45,8 @@ const sourceQuery = `select l.journal_id as id,l.line_no,j.memo,j.book_date::tex
   join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id
   where l.workspace_id=$1 and l.account_code=$2 and j.book_date<=$3 and l.journal_id<>$4
     and j.posted_at is not null and j.reverses is null
+    and not exists (select 1 from statement_lines categorized where categorized.workspace_id=j.workspace_id
+       and categorized.categorization_journal_id=j.id)
     and not exists (select 1 from journals reversal where reversal.workspace_id=j.workspace_id and reversal.reverses=j.id
        and reversal.posted_at is not null and reversal.book_date<=$3)
     and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id

@@ -71,8 +71,11 @@ export async function bankRulePreview(member: Member, value: unknown, client?: P
                sl.account_code,r.name as rule,r.journal_text,r.date_window
         from statement s
         join statement_lines sl on sl.workspace_id=s.workspace_id and sl.statement_id=s.id and sl.journal_id is null
+        left join journals category on category.workspace_id=sl.workspace_id and category.id=sl.categorization_journal_id
+          and category.rejected_at is null
         join bank_rules r on r.workspace_id=s.workspace_id and r.account_code=sl.account_code and r.enabled
           and r.statement_text=lower(regexp_replace(btrim(sl.description),'[[:space:]]+',' ','g'))
+        where category.id is null
         order by sl.bank_date,sl.reference limit 101
       ), possible as (
         select e.reference,e.bank_date::text,e.description,e.amount_cents::text,e.rule,
@@ -89,7 +92,7 @@ export async function bankRulePreview(member: Member, value: unknown, client?: P
             and abs(j.book_date-e.bank_date)<=e.date_window
             and lower(regexp_replace(btrim(j.memo),'[[:space:]]+',' ','g'))=e.journal_text
             and not exists (select 1 from statement_lines used where used.workspace_id=l.workspace_id
-              and used.journal_id=l.journal_id and used.journal_line_no=l.line_no)
+              and (used.categorization_journal_id=l.journal_id or (used.journal_id=l.journal_id and used.journal_line_no=l.line_no)))
             and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
               and used.journal_id=l.journal_id and used.line_no=l.line_no)
           order by l.journal_id,l.line_no limit 2

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -12,14 +12,16 @@ import { Field, WorkspaceForm } from "./forms";
 
 type Load = <T>(action: string, body?: Record<string, unknown>) => Promise<T>;
 type Account = { code: string; name: string };
-type Candidate = { id: string; memo: string; book_date: string; line_no: number };
+type LedgerAccount = Account & { bank_account: boolean };
+type Candidate = { id: string; memo: string; book_date: string; line_no: number; bill_references: string[] };
 type BankLine = {
   reference: string; bank_date: string; description: string; amount_cents: string;
   journal_id: string | null; memo: string | null; payout_sources: PayoutSource[];
+  categorization_id: string | null; categorization_posted: boolean;
 };
 type StatementDetails = { lines: BankLine[]; matchRevision: number };
 export type Statement = {
-  id: string; name: string; starts_on: string; ends_on: string; unmatched: number;
+  id: string; account_code: string; name: string; starts_on: string; ends_on: string; unmatched: number;
   opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null;
 };
 
@@ -60,27 +62,69 @@ export function ImportStatementForm({ accounts, load, refresh }: { accounts: Acc
   </WorkspaceForm>;
 }
 
-export function StatementPanel({ statement, load, money, refresh, canReview, canReadReport }: {
-  statement: Statement; load: Load; money: (value: string) => string; refresh: () => Promise<void>; canReview: boolean; canReadReport: boolean;
+type Allocation = { account: FormDataEntryValue | null; amount: FormDataEntryValue | null };
+
+function CategorizationForm({ line, accounts, amount, save }: {
+  line: BankLine; accounts: Account[]; amount: string; save: (journal: string, allocations: Allocation[]) => Promise<void>;
+}) {
+  const id = useId();
+  const journal = useRef<string>(undefined);
+  const nextRow = useRef(1);
+  const [rows, setRows] = useState([0]);
+  if (!accounts.length) return <p className="text-sm">No allocation accounts are available.</p>;
+  return <WorkspaceForm label="Save categorization draft" onSubmit={data => {
+    journal.current ??= crypto.randomUUID();
+    return save(journal.current, rows.map(key => ({ account: data.get(`${id}-account-${key}`), amount: data.get(`${id}-amount-${key}`) })));
+  }}>
+    <p className="text-sm">Allocate {amount} for {line.description} using positive amounts. Another reviewer must post the draft before it can be matched.</p>
+    {rows.map((key, index) => {
+      const accountId = `${id}-account-${key}`;
+      const amountId = `${id}-amount-${key}`;
+      return <div className="grid gap-3 sm:grid-cols-2" key={key}>
+        <div className="grid gap-2"><Label htmlFor={accountId}>Account {index + 1}</Label>
+          <Select name={accountId} required><SelectTrigger id={accountId} className="min-h-11 w-full min-w-0"><SelectValue placeholder="Choose account" /></SelectTrigger>
+            <SelectContent position="popper" className="max-w-(--radix-select-content-available-width)">
+              {accounts.map(account => <SelectItem className="wrap-anywhere" key={account.code} value={account.code}>{account.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="grid gap-2"><Label htmlFor={amountId}>Amount {index + 1}</Label>
+          <Input id={amountId} name={amountId} inputMode="decimal" className="min-h-11" maxLength={15} required />
+        </div>
+        {rows.length > 1 && <Button className="min-h-11 w-fit" type="button" variant="outline"
+          onClick={() => setRows(rows.filter(row => row !== key))}>Remove allocation {index + 1}</Button>}
+      </div>;
+    })}
+    <Button className="min-h-11 w-fit" type="button" variant="outline" disabled={rows.length === 20}
+      onClick={() => setRows([...rows, nextRow.current++])}>Add allocation</Button>
+  </WorkspaceForm>;
+}
+
+export function StatementPanel({ statement, accounts, load, money, refresh, canReview, canReadReport }: {
+  statement: Statement; accounts: LedgerAccount[]; load: Load; money: (value: string) => string;
+  refresh: () => Promise<void>; canReview: boolean; canReadReport: boolean;
 }) {
   const [details, setDetails] = useState<StatementDetails>();
   const lines = details?.lines;
-  const [reviewLine, setReviewLine] = useState<{ reference: string; mode: "single" | "payout" }>();
+  const [reviewLine, setReviewLine] = useState<{ reference: string; mode: "single" | "payout" | "categorize" }>();
   const [page, setPage] = useState(0);
   const [error, setError] = useState("");
-  const [options, setOptions] = useState<{ reference: string; choices: Candidate[] }>();
+  const [options, setOptions] = useState<{ reference: string; choices: Candidate[]; bill: string }>();
   const selection = useRef(0);
   const query = "id=" + encodeURIComponent(statement.id);
   const read = useCallback(async () => setDetails(await load<StatementDetails>("statement?" + query)), [load, query]);
   useEffect(() => { Promise.resolve().then(read).catch(reason => setError(reason.message)); }, [read]);
-  async function select(line: BankLine, mode: "single" | "payout") {
+  async function select(line: BankLine, mode: "single" | "payout" | "categorize", bill = "") {
     const request = ++selection.current;
     setOptions(undefined);
     setReviewLine({ reference: line.reference, mode });
     setError("");
+    if (mode === "categorize") return;
     try {
-      const choices = await load<Candidate[]>("bank-candidates?" + query + "&reference=" + encodeURIComponent(line.reference));
-      if (request === selection.current) setOptions({ reference: line.reference, choices });
+      const params = new URLSearchParams({ id: statement.id, reference: line.reference });
+      if (bill) params.set("bill", bill);
+      const choices = await load<Candidate[]>("bank-candidates?" + params);
+      if (request === selection.current) setOptions({ reference: line.reference, choices, bill });
     } catch (reason) {
       if (request === selection.current) setError(reason instanceof Error ? reason.message : "Could not load matching journal lines.");
     }
@@ -104,15 +148,29 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
     <ul className="grid divide-y">
       {lines?.slice(start, start + 25).map(line => <li key={line.reference} className="grid gap-3 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div><p className="font-medium">{line.description}</p><p className="text-sm text-muted-foreground">{line.bank_date} · {money(line.amount_cents)}</p></div>
+          <div className="min-w-0 break-words"><p className="font-medium">{line.description}</p>
+            <p className="text-sm text-muted-foreground">{line.bank_date} · {money(line.amount_cents)} · {line.reference}</p></div>
           {line.journal_id ? <p className="text-sm">Matched · {line.payout_sources.length ?
             <a className="underline" href={"#journals/" + line.journal_id}>{line.memo}</a> : line.memo}</p> :
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" className="min-h-11" onClick={() => void select(line, "single")} disabled={Boolean(statement.reconciled_at)}>Find match</Button>
-              {BigInt(line.amount_cents) > 0n && <Button type="button" variant="outline" className="min-h-11"
+              {!line.categorization_id && <Button type="button" variant="outline" className="min-h-11"
+                onClick={() => void select(line, "categorize")} disabled={Boolean(statement.reconciled_at)}>Categorize or split</Button>}
+              {!line.categorization_id && BigInt(line.amount_cents) > 0n && <Button type="button" variant="outline" className="min-h-11"
                 onClick={() => void select(line, "payout")} disabled={Boolean(statement.reconciled_at)}>Group card payout</Button>}
             </div>}
         </div>
+        {!line.journal_id && line.categorization_id && <p className="text-sm">
+          {line.categorization_posted ? "Categorization posted. Match it to the transaction." : "Categorization is awaiting independent posting."}{" "}
+          <a className="underline" href={"#journals/" + line.categorization_id}>Open categorization journal</a>
+        </p>}
+        {!line.journal_id && !line.categorization_id && reviewLine?.reference === line.reference && reviewLine.mode === "categorize" &&
+          <CategorizationForm line={line} accounts={accounts.filter(account => !account.bank_account && !["1100", "2000"].includes(account.code))}
+            amount={money(line.amount_cents)} save={async (journal, allocations) => {
+              await load("bank-categorize", { id: statement.id, reference: line.reference, journal, allocations });
+              await Promise.all([read(), refresh()]);
+              setReviewLine(undefined);
+            }} />}
         {line.payout_sources.length > 0 && <>
           <PayoutSummary sources={line.payout_sources} deposit={line.amount_cents} money={money} />
           <ul className="grid gap-2 text-sm" aria-label="Matched payout components">
@@ -126,7 +184,13 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
           await load("bank-match", { id: statement.id, reference: line.reference, journal: null, matchRevision: details?.matchRevision });
           await Promise.all([read(), refresh()]);
         }} />}
-        {!line.journal_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" && options?.reference === line.reference && (options.choices.length ? <WorkspaceForm label="Match transaction" onSubmit={async data => {
+        {!line.journal_id && !line.categorization_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" &&
+          <WorkspaceForm label="Find by bill reference" variant="outline" onSubmit={data => select(line, "single", String(data.get("bill-reference") ?? "").trim())}>
+            <div className="grid gap-2"><Label htmlFor="bill-reference">Bill reference</Label>
+              <Input id="bill-reference" name="bill-reference" maxLength={80} className="min-h-11" />
+            </div>
+          </WorkspaceForm>}
+        {!line.journal_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" && options?.reference === line.reference && (options.choices.length ? <WorkspaceForm key={options.bill} label="Match transaction" onSubmit={async data => {
           const choice = options.choices.find(option => `${option.id}:${option.line_no}` === data.get("match-choice"));
           if (!choice) throw new Error("Select a posted journal line.");
           await load("bank-match", { id: statement.id, reference: line.reference, journal: choice.id, line: choice.line_no, matchRevision: details?.matchRevision });
@@ -136,11 +200,14 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
           <div className="grid gap-2">
             <Label htmlFor="match-choice">Posted journal line</Label>
             <Select name="match-choice" required>
-              <SelectTrigger id="match-choice" className="min-h-11 w-full"><SelectValue placeholder="Choose journal line" /></SelectTrigger>
-              <SelectContent>{options.choices.map(option => <SelectItem key={`${option.id}:${option.line_no}`} value={`${option.id}:${option.line_no}`}>{option.book_date} · {option.memo}</SelectItem>)}</SelectContent>
+              <SelectTrigger id="match-choice" className="min-h-11 w-full min-w-0"><SelectValue placeholder="Choose journal line" /></SelectTrigger>
+              <SelectContent position="popper" className="max-w-(--radix-select-content-available-width)">{options.choices.map(option => <SelectItem className="wrap-anywhere" key={`${option.id}:${option.line_no}`} value={`${option.id}:${option.line_no}`}>
+                {option.book_date} · {option.memo}{option.bill_references.length > 0 && ` · Bills ${option.bill_references.join(", ")}`}
+              </SelectItem>)}</SelectContent>
             </Select>
           </div>
-        </WorkspaceForm> : <p className="text-sm text-muted-foreground">No available posted lines have this amount.</p>)}
+        </WorkspaceForm> : <p role="status" className="text-sm text-muted-foreground">{options.bill ?
+          "No available posted bill payments match this reference and amount." : "No available posted lines have this amount."}</p>)}
         {!line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
           options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
             statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}
@@ -148,7 +215,7 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
               setReviewLine(undefined);
               await Promise.all([read(), refresh()]);
             }} />}
-        {reviewLine?.reference === line.reference && !options && !error &&
+        {reviewLine?.reference === line.reference && reviewLine.mode !== "categorize" && !options && !error &&
           <p role="status" className="text-sm text-muted-foreground">Loading posted journal lines…</p>}
       </li>)}
     </ul>

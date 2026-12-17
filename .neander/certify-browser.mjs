@@ -71,7 +71,11 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByText(/Statement imported/).waitFor();
   const { statement } = await fixture.state();
   const route = "/#statements/" + statement.id;
-  await page.goto(route);
+  await page.goto("/#accounts/" + fixture.account);
+  const statementLink = page.getByRole("link", { name: "2027-06-01 to 2027-06-30", exact: true });
+  assert.equal(await statementLink.getAttribute("href"), "#statements/" + statement.id);
+  await statementLink.click();
+  check(fixture.kind + "-account-opens-its-statement", true);
   const row = text => page.getByRole("listitem").filter({ hasText: text });
   async function match(line, memo, alternate) {
     await line.getByRole("button", { name: "Find match", exact: true }).click();
@@ -93,8 +97,29 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   assert.equal(detail.lines.find(line => line.reference === "fee").journal_id, null);
   check(fixture.kind + "-csv-manual-match-and-open-exception", true);
 
-  const fee = await fixture.postFee();
   await asActor(page, preparerCookie, route);
+  await exception.getByRole("button", { name: "Categorize or split" }).click();
+  await exception.getByRole("combobox", { name: "Account 1", exact: true }).click();
+  await page.getByRole("option", { name: "Processing fees", exact: true }).click();
+  await exception.getByRole("button", { name: "Add allocation" }).click();
+  await exception.getByRole("combobox", { name: "Account 2", exact: true }).click();
+  await page.getByRole("option", { name: "Operating expense", exact: true }).click();
+  await exception.getByLabel("Amount 1", { exact: true }).fill("1.00");
+  await exception.getByLabel("Amount 2", { exact: true }).fill(fixture.allocations[1]);
+  const save = exception.getByRole("button", { name: "Save categorization draft" });
+  await save.click();
+  await exception.getByText("Allocations must add up to the transaction amount.", { exact: true }).waitFor();
+  await exception.getByLabel("Amount 1", { exact: true }).fill(fixture.allocations[0]);
+  await save.click();
+  await exception.getByText("Categorization is awaiting independent posting.", { exact: false }).waitFor();
+  const pending = (await fixture.state()).detail.lines.find(line => line.reference === "fee");
+  assert.equal(pending.journal_id, null);
+  const fee = pending.categorization_id;
+  assert.ok(fee);
+  assert.equal(await exception.getByRole("link", { name: "Open categorization journal" }).getAttribute("href"), "#journals/" + fee);
+  await fixture.postFee(statement.id, fee);
+  check(fixture.kind + "-categorization-balances-and-requires-independent-posting", true);
+  await page.reload();
   await match(exception, fixture.feeMemo);
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
@@ -109,6 +134,24 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByRole("region", { name: "Record details" }).getByText(fixture.feeMemo, { exact: true }).waitFor();
   assert.equal((await fixture.report(statement.id)).unexplained, "0");
   check(fixture.kind + "-saved-close-and-journal-drilldown", true);
+}
+
+export async function billPaymentJourney(page, { statement, paid, unpaid }, preparerCookie) {
+  await asActor(page, preparerCookie, "/#statements/" + statement);
+  const payment = page.getByRole("listitem").filter({ hasText: "Vendor withdrawal" });
+  await payment.getByRole("button", { name: "Find match" }).click();
+  const reference = payment.getByLabel("Bill reference", { exact: true });
+  const search = payment.getByRole("button", { name: "Find by bill reference" });
+  await reference.fill(unpaid);
+  await search.click();
+  await payment.getByText("No available posted bill payments match this reference and amount.").waitFor();
+  await reference.fill(paid);
+  await search.click();
+  await payment.getByRole("combobox", { name: "Posted journal line" }).click();
+  await page.getByRole("option", { name: new RegExp(paid) }).click();
+  await payment.getByRole("button", { name: "Match transaction" }).click();
+  await payment.getByText(/Matched/).waitFor();
+  await page.getByRole("listitem").filter({ hasText: "Another withdrawal" }).getByRole("button", { name: "Find match" }).waitFor();
 }
 
 export async function bankRuleJourney(page, check, fixture, controllerCookie, preparerCookie) {
@@ -204,12 +247,14 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch }) {
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runBills }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
     await payoutBrowserJourney(page, check, fixture);
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+    await runBills(bill => billPaymentJourney(page, bill, cookie));
+    check("posted-bill-reference-matches-once-without-new-cash", true);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await achBatchJourney(page, check, runAch, cookie);
   });

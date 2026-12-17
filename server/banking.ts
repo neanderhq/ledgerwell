@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
+import type { PoolClient } from "pg";
 import { csvRows } from "./csv";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
 import { saveReconciliationReport } from "./reconciliation-report";
 import { addPayoutSources, parsePayoutSources } from "./payouts";
-import { audit, requireOpen, type Member } from "./ledger";
+import { audit, insertDraft, requireOpen, type Member } from "./ledger";
 import { bankRulePreview } from "./bank-rules";
 
 function cents(value: unknown) {
@@ -98,6 +99,7 @@ export async function statementDetails(member: Member, input: unknown) {
     `select s.match_revision as "matchRevision", coalesce((
        select json_agg(l order by l.bank_date,l.reference) from (
          select sl.reference,sl.bank_date::text,sl.description,sl.amount_cents::text,sl.journal_id,sl.journal_line_no,j.memo,
+           category.id as categorization_id, category.posted_at is not null as categorization_posted,
            coalesce((select json_agg(json_build_object('id',source.journal_id,'line_no',source.line_no,
              'memo',entry.memo,'book_date',entry.book_date,'amount_cents',line.amount_cents::text,
              'account',line.account_code) order by line.amount_cents<0,entry.book_date,source.journal_id)
@@ -107,6 +109,8 @@ export async function statementDetails(member: Member, input: unknown) {
              where source.workspace_id=sl.workspace_id and source.account_code=sl.account_code and source.reference=sl.reference
            ), '[]'::json) as payout_sources
          from statement_lines sl left join journals j on j.workspace_id=sl.workspace_id and j.id=sl.journal_id
+         left join journals category on category.workspace_id=sl.workspace_id and category.id=sl.categorization_journal_id
+           and category.rejected_at is null
          where sl.workspace_id=s.workspace_id and sl.statement_id=s.id
        ) l
      ), '[]'::json) as lines
@@ -115,18 +119,98 @@ export async function statementDetails(member: Member, input: unknown) {
   return rows[0];
 }
 
-export async function candidates(member: Member, input: unknown, ref: unknown) {
+export async function candidates(member: Member, input: unknown, ref: unknown, bill: string | null) {
   const id = uuid(input);
   const reference = field(ref, "bank reference", 100);
-  const { rows } = await db().query(
-    `select j.id,j.memo,j.book_date::text,l.line_no from statement_lines sl
+  return bankCandidates(member, id, reference, bill === null ? null : field(bill, "bill reference", 100));
+}
+
+async function bankCandidates(member: Member, id: string, reference: string, bill: string | null, client?: PoolClient) {
+  const { rows } = await (client ?? db()).query(
+    `select j.id,j.memo,j.book_date::text,l.line_no,coalesce(payment.bill_references,array[]::text[]) as bill_references
+     from statement_lines sl
      join bank_statements s on s.workspace_id=sl.workspace_id and s.id=sl.statement_id and s.reconciled_at is null
      join journal_lines l on l.workspace_id=sl.workspace_id and l.account_code=sl.account_code and l.amount_cents=sl.amount_cents
      join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id and j.posted_at is not null and j.book_date<=s.ends_on
-     where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3
+     left join journals category on category.workspace_id=sl.workspace_id and category.id=sl.categorization_journal_id
+       and category.rejected_at is null
+     left join lateral (
+       select array_agg(distinct i.reference order by i.reference) as bill_references,
+         bool_or(lower(i.reference)=lower($4)) as searched,
+         bool_or(lower(i.reference)=lower(sl.reference)) as exact_reference
+       from item_settlements p
+       join open_items i on i.workspace_id=p.workspace_id and i.id=p.item_id and i.kind='payable'
+       where p.workspace_id=j.workspace_id and p.id=j.id and p.kind='payment'
+     ) payment on true
+     where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3 and sl.journal_id is null
+       and ($4::text is null or payment.searched)
+       and (category.id is null or category.id=j.id)
+       and not exists (select 1 from statement_lines owner where owner.workspace_id=j.workspace_id
+         and owner.categorization_journal_id=j.id and (owner.statement_id,owner.reference)<>(sl.statement_id,sl.reference))
        and not exists (select 1 from statement_lines matched where matched.workspace_id=l.workspace_id and matched.journal_id=l.journal_id and matched.journal_line_no=l.line_no)
-     order by abs(j.book_date-sl.bank_date),j.id,l.line_no limit 50`, [member.workspace_id, id, reference]);
+       and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
+         and used.journal_id=l.journal_id and used.line_no=l.line_no)
+     order by coalesce(payment.exact_reference,false) desc,abs(j.book_date-sl.bank_date),j.id,l.line_no limit 50`,
+    [member.workspace_id, id, reference, bill]);
   return rows;
+}
+
+export async function categorizeBankLine(member: Member, input: Record<string, unknown>) {
+  const id = uuid(input.id);
+  const journal = uuid(input.journal);
+  const reference = field(input.reference, "bank reference", 100);
+  if (!Array.isArray(input.allocations) || input.allocations.length < 1 || input.allocations.length > 20) {
+    throw new Problem(400, "Enter between 1 and 20 allocations.");
+  }
+  const allocations = input.allocations.map(value => {
+    if (!value || typeof value !== "object") throw new Problem(400, "Enter an allocation account and amount.");
+    const account = field(value.account, "allocation account", 20);
+    const amount = cents(value.amount);
+    if (amount <= 0n) throw new Problem(400, "Enter positive allocation amounts.");
+    return { account, amount };
+  });
+  return transaction(async client => {
+    const lock = await requireOpen(client, member);
+    const { rows: [line] } = await client.query(
+      `select sl.account_code,sl.bank_date::text,sl.description,sl.amount_cents::text,sl.journal_id,
+         s.reconciled_at,category.id as categorization_id
+       from statement_lines sl join bank_statements s on s.workspace_id=sl.workspace_id and s.id=sl.statement_id
+       left join journals category on category.workspace_id=sl.workspace_id and category.id=sl.categorization_journal_id
+         and category.rejected_at is null
+       where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3`, [member.workspace_id, id, reference]);
+    if (!line) throw new Problem(404, "Bank transaction unavailable.");
+    if (line.reconciled_at || (lock && line.bank_date <= lock)) throw new Problem(409, "This transaction is closed.");
+    if (line.categorization_id !== journal && (line.journal_id || line.categorization_id)) {
+      throw new Problem(409, "This transaction already has a match or categorization.");
+    }
+    const amount = BigInt(line.amount_cents);
+    const sign = amount < 0n ? 1n : -1n;
+    if (allocations.reduce((total, row) => total + row.amount, 0n) !== amount * -sign) {
+      throw new Problem(400, "Allocations must add up to the transaction amount.");
+    }
+    const { rows } = await client.query<{ code: string }>(
+      "select code from accounts where workspace_id=$1 and code=any($2::text[]) and not bank_account and code not in ('1100','2000')",
+      [member.workspace_id, allocations.map(row => row.account)]);
+    const codes = new Set(rows.map(row => row.code));
+    if (allocations.some(row => !codes.has(row.account))) throw new Problem(400, "Choose non-bank, non-control accounts for the allocations.");
+    if (!line.categorization_id && (await bankCandidates(member, id, reference, reference, client)).length) {
+      throw new Problem(409, "A posted bill payment has this reference. Review it under Find match.");
+    }
+    if (!line.categorization_id && (await client.query("select 1 from journals where workspace_id=$1 and id=$2",
+      [member.workspace_id, journal])).rowCount) throw new Problem(409, "That journal reference is already in use.");
+    const entry = { id: journal, book_date: line.bank_date, memo: line.description.slice(0, 180), lines: [
+      { account: line.account_code, cents: line.amount_cents, department: null },
+      ...allocations.map(row => ({ account: row.account, cents: String(row.amount * sign), department: null })),
+    ] };
+    await insertDraft(client, member, entry);
+    if (!line.categorization_id) {
+      await client.query("update statement_lines set categorization_journal_id=$4 where workspace_id=$1 and statement_id=$2 and reference=$3",
+        [member.workspace_id, id, reference, journal]);
+      await client.query("update bank_statements set match_revision=match_revision+1 where workspace_id=$1 and id=$2",
+        [member.workspace_id, id]);
+    }
+    return { id: journal };
+  });
 }
 
 export async function updateMatch(member: Member, input: Record<string, unknown>, fromRule = false) {
@@ -184,10 +268,17 @@ export async function updateMatch(member: Member, input: Record<string, unknown>
          join journal_lines l on l.workspace_id=sl.workspace_id and l.journal_id=$4 and l.line_no=$5
            and l.account_code=sl.account_code and l.amount_cents=sl.amount_cents
          join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id and j.posted_at is not null and j.book_date <= $6
+         left join journals category on category.workspace_id=sl.workspace_id and category.id=sl.categorization_journal_id
+           and category.rejected_at is null
          where sl.workspace_id=$1 and sl.statement_id=$2 and sl.reference=$3
+           and (category.id is null or (category.id=j.id and not $7::boolean))
+           and not exists (select 1 from statement_lines owner where owner.workspace_id=j.workspace_id
+             and owner.categorization_journal_id=j.id and (owner.statement_id,owner.reference)<>(sl.statement_id,sl.reference))
+           and not exists (select 1 from statement_payout_sources used where used.workspace_id=l.workspace_id
+             and used.journal_id=l.journal_id and used.line_no=l.line_no)
            and not exists (select 1 from statement_lines other where other.workspace_id=l.workspace_id and other.journal_id=l.journal_id
              and other.journal_line_no=l.line_no and (other.statement_id,other.reference)<>(sl.statement_id,sl.reference))`,
-        [member.workspace_id, id, reference, match, line, statement.ends_on]);
+        [member.workspace_id, id, reference, match, line, statement.ends_on, Boolean(payout)]);
       if (!valid.rowCount) throw new Problem(409, "Choose an available posted line with the same amount.");
     }
     if (payout && match) {

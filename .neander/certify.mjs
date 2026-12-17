@@ -162,11 +162,12 @@ export async function manualStatementFixtures(request, { controller, preparer, r
     const candidate = name + " supported match", alternate = name + " same amount";
     const matchedJournal = await posted("2027-06-10", candidate, amount, "3000");
     await posted("2027-06-11", alternate, amount, "3000");
-    const feeMemo = name + " correcting fee";
+    const feeMemo = "Unposted fee exception";
     fixtures.push({
-      name, kind, candidate, alternate, feeMemo, closing,
+      name, kind, candidate, alternate, feeMemo, closing, account,
+      allocations: kind === "asset" ? ["5.00", "3.00"] : ["2.00", "3.00"],
       csv: "reference,date,description,amount\nmatch,2027-06-10,Supported CSV match," + amount
-        + "\nfee,2027-06-16,Unposted fee exception," + fee,
+        + "\nfee,2027-06-16," + feeMemo + "," + fee,
       async state() {
         const rows = await request("statements", { actor: reviewer });
         const statement = rows.find(row => row.name === name);
@@ -174,11 +175,55 @@ export async function manualStatementFixtures(request, { controller, preparer, r
         return request("statement?id=" + statement.id, { actor: reviewer }).then(detail => ({ statement, detail }));
       },
       matchedJournal,
-      postFee: () => posted("2027-06-16", feeMemo, fee, "6107"),
+      async postFee(statement, journal) {
+        const data = { id: statement, reference: "fee", journal: randomUUID(), allocations: [{ account: "6107", amount: fee.slice(1) }] };
+        await request("bank-categorize", { actor: reviewer, data, status: 409 });
+        const draft = await request("journal?id=" + journal, { actor: reviewer });
+        assert.equal(draft.posted_at, null);
+        assert.deepEqual(draft.lines.map(line => line.account), [account, "6107", "6100"]);
+        assert.equal(draft.lines[0].cents, String(Number(fee) * 100));
+        assert.equal(draft.lines.reduce((total, line) => total + BigInt(line.cents), 0n), 0n);
+        await request("post", { actor: preparer, data: { id: journal }, status: 403 });
+        await request("post", { actor: reviewer, data: { id: journal } });
+      },
       report: id => request("reconciliation-report?id=" + id, { actor: reviewer }),
     });
   }
   return fixtures;
+}
+
+export async function checkBillPaymentMatching(request, { controller, preparer, reviewer }, matchInBrowser) {
+  const account = "1053", date = "2027-10-12", statement = randomUUID();
+  const paid = "FICT-BILL-PAID", unpaid = "FICT-BILL-UNPAID", payment = randomUUID();
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const post = id => request("post", { actor: reviewer, data: { id } });
+  await request("account", { actor: controller, status: 201, data: { code: account, name: "Fictional vendor bank", kind: "asset", bankAccount: true } });
+  for (const reference of [paid, unpaid]) {
+    const id = randomUUID();
+    await create("open-item", { id, kind: "payable", counterparty: "Fictional vendor", reference, account: "6100", date, due: date, amount: "25.00" });
+    await post(id);
+    if (reference === paid) await create("settlement", { id: payment, item: id, kind: "payment", account, date, amount: "25.00", method: "ach" });
+  }
+  await create("bank-import", { id: statement, account, start: "2027-10-01", end: "2027-10-31", opening: "0", closing: "-50",
+    csv: `reference,date,description,amount\n${paid},${date},Vendor withdrawal,-25\nexception,${date},Another withdrawal,-25` });
+  const candidates = (reference, bill) => request(`bank-candidates?${new URLSearchParams({ id: statement, reference, bill })}`, { actor: preparer });
+  assert.deepEqual(await candidates(paid, paid), [], "The unposted payment is ineligible");
+  await post(payment);
+  assert.deepEqual(await candidates(paid, unpaid), [], "The unpaid bill is ineligible");
+  const [choice, ...others] = await candidates(paid, paid.toLowerCase());
+  assert.deepEqual([choice.id, choice.bill_references, others.length], [payment, [paid], 0]);
+  await create("bank-categorize", { id: statement, reference: paid, journal: randomUUID(), allocations: [{ account: "6100", amount: "25" }] }, 409);
+  const match = { id: statement, reference: paid, journal: payment, line: choice.line_no };
+  if (matchInBrowser) await matchInBrowser({ statement, paid, unpaid });
+  else await create("bank-match", match, 200);
+  assert.deepEqual(await candidates("exception", paid), [], "The posted payment is no longer eligible for another line");
+  await create("bank-match", { ...match, reference: "exception" }, 409);
+  const detail = await request(`statement?id=${statement}`, { actor: reviewer });
+  assert.equal(detail.lines.find(line => line.reference === paid).journal_id, payment);
+  assert.equal(detail.lines.find(line => line.reference === "exception").journal_id, null);
+  await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: detail.matchRevision }, status: 409 });
+  const balances = await request("trial-balance?date=2027-10-31", { actor: reviewer });
+  assert.equal(balances.find(row => row.code === account).cents, "-2500", "Matching does not post a second withdrawal");
 }
 
 const account = "1051";
@@ -462,17 +507,22 @@ async function certify() {
   const runBrowser = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE
     ? (await import(browserPath)).checkHostedPayout : undefined;
   const actors = { controller, preparer, reviewer };
-  let ach;
+  let ach, billsChecked;
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
+  const runBills = async matchInBrowser => {
+    await checkBillPaymentMatching(request, actors, matchInBrowser);
+    billsChecked = true;
+  };
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch });
+      controllerCookie: controller.cookie, fixture, statements, bankRules, runAch, runBills });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
   ach ??= await runAch();
+  if (!billsChecked) await runBills();
 
   await request("sign-out", { actor: reviewer, data: {} });
   await request("workspace", { actor: reviewer, status: 401 });

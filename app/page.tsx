@@ -384,7 +384,22 @@ export default function Page() {
     }, {
       id: "accounts", label: "Chart of accounts", singular: "account", icon: "company", selectable: false, customColumns: false,
       columns: [{ key: "code", label: "Code", width: 100, sortable: true }, { key: "kind", label: "Type", width: 200, sortable: true }],
-      records: accounts.map(account => ({ id: account.code, name: account.name, fields: { code: account.code, kind: account.kind } })),
+      records: accounts.map(account => {
+        const accountStatements = statements.filter(statement => statement.account_code === account.code);
+        return {
+          id: account.code, name: account.name, fields: { code: account.code, kind: account.kind },
+          recordPage: account.bank_account ? {
+            tabs: [{ id: "overview", label: "Statements", icon: "company" }],
+            sections: [{ id: "statements", title: "Bank statements", content: accountStatements.length ?
+              <ul className="grid divide-y">{accountStatements.map(statement => <li key={statement.id} className="flex flex-wrap items-center gap-x-3 py-2">
+                <a className="inline-flex min-h-11 items-center underline" href={"#statements/" + statement.id}>
+                  {statement.starts_on} to {statement.ends_on}
+                </a>
+                <span className="text-sm text-muted-foreground">{statement.reconciled_at ? "Reconciled" : `Open · ${statement.unmatched} unmatched`}</span>
+              </li>)}</ul> : <p className="text-sm text-muted-foreground">No statements for this account.</p> }],
+          } : undefined,
+        };
+      }),
     }, {
       id: "statements", label: "Bank statements", singular: "statement", icon: "company", selectable: false, customColumns: false,
       columns: [
@@ -400,7 +415,7 @@ export default function Page() {
           tabs: [{ id: "overview", label: "Transactions", icon: "note" }],
           sections: [{ id: "reconcile", title: "Statement reconciliation", content: <StatementPanel key={statement.id}
             statement={statement} canReadReport={member.role !== "preparer"} canReview={member.role !== "preparer" && member.uid !== statement.imported_by}
-            load={load} money={amount} refresh={refresh} /> }],
+            accounts={accounts} load={load} money={amount} refresh={refresh} /> }],
         },
       })),
       emptyState: { title: "No bank statements", description: "Import a bank or card statement to start reconciliation." },

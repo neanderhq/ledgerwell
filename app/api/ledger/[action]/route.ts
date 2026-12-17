@@ -1,6 +1,6 @@
 import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
 import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signInWithLink, signOut } from "@/server/auth";
-import { candidates, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
+import { candidates, categorizeBankLine, importStatement, listStatements, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
@@ -92,7 +92,7 @@ export function GET(request: Request, context: Context) {
       const query = new URL(request.url).searchParams;
       return response(action === "statement" ?
         await statementDetails(member, query.get("id")) :
-        await candidates(member, query.get("id"), query.get("reference")));
+        await candidates(member, query.get("id"), query.get("reference"), query.get("bill")));
     }
     if (action === "team") {
       if (member.role !== "controller") throw new Problem(403, "Only a controller can view the team.");
@@ -162,6 +162,7 @@ export function POST(request: Request, context: Context) {
     if (action === "batch-post") return response(await postBatch(member, body.id));
     if (action === "bank-rule") return response(await saveBankRule(member, body));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
+    if (action === "bank-categorize") return response(await categorizeBankLine(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
     if (action === "bank-rule-match") return response(await updateMatch(member, body, true));
     if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
