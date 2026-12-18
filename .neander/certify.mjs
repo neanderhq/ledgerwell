@@ -4,6 +4,13 @@ import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 
+export async function postInvoiceFixture(request, reviewer, id) {
+  const journal = await request("journal?id=" + id, { actor: reviewer });
+  assert.equal(journal.is_invoice, true);
+  assert.ok(journal.revision, "Invoice journal must include the reviewed revision");
+  return request("post", { actor: reviewer, data: { id, revision: journal.revision } });
+}
+
 export async function checkPayoutAndReceivables(request, { controller, preparer, reviewer }, reviewBrowser) {
   const reportDate = "2027-04-30";
   const payoutDate = "2027-04-15";
@@ -82,7 +89,8 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   const beforeAR = BigInt((await read("trial-balance?date=" + reportDate)).find(row => row.code === "1100")?.cents ?? "0");
   for (const [action, data] of [["open-item", invoice], ["settlement", receipt], ["settlement", credit]]) {
     await create(action, data);
-    await request("post", { actor: reviewer, data: { id: data.id } });
+    if (action === "open-item") await postInvoiceFixture(request, reviewer, data.id);
+    else await request("post", { actor: reviewer, data: { id: data.id } });
   }
   const aging = await read("open-items?date=" + reportDate);
   assert.equal(aging.find(row => row.id === invoice.id).outstanding_cents, "7500");
@@ -314,7 +322,7 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
     const item = randomUUID();
     await create("open-item", { id: item, kind: "receivable", counterparty: customer,
       reference, account: "4000", date, due: through, amount });
-    await post(item);
+    await postInvoiceFixture(request, reviewer, item);
     invoices.push({ item, amount, reference });
   }
   const allocations = invoices.map(({ item, amount }) => ({ item, amount }));
@@ -399,7 +407,13 @@ export async function checkInvoiceDraftCorrection(request, { preparer, reviewer 
   check("invoice-draft-owner-update-persists-with-tax-and-stale-edit-denial", true);
 
   await request("post", { actor: preparer, data: { id, revision: updated.revision }, status: 403 });
-  await request("post", { actor: reviewer, data: { id, revision: original.revision }, status: 409 });
+  const missingRevision = await request("post", { actor: reviewer, data: { id }, status: 409 });
+  assert.match(missingRevision.message, /review the current draft/);
+  assert.deepEqual(await readJournal(), updated);
+  const staleRevision = await request("post", { actor: reviewer, data: { id, revision: original.revision }, status: 409 });
+  assert.match(staleRevision.message, /draft changed/);
+  assert.deepEqual(await readJournal(), updated);
+  check("invoice-posting-rejects-missing-and-stale-revisions", true);
   if (post) await post(id, correction);
   else await request("post", { actor: reviewer, data: { id, revision: updated.revision } });
   const posted = await readJournal();

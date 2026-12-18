@@ -7,6 +7,7 @@ export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
 export type Line = { account: string; cents: string; department: string | null };
 export type Entry = { id: string; book_date: string; memo: string; lines: Line[] };
+const invoiceJournal = "exists (select 1 from open_items i where (i.workspace_id,i.id)=(j.workspace_id,j.id) and i.kind='receivable')";
 const standaloneJournal = `j.reverses is null
   and not exists (select 1 from journal_batch_items b where b.workspace_id=j.workspace_id and b.journal_id=j.id)
   and not exists (select 1 from open_items i where i.workspace_id=j.workspace_id and i.id=j.id)
@@ -131,8 +132,9 @@ export async function post(member: Member, input: unknown, revision?: unknown) {
   return transaction(async (client) => {
     const lock = await requireOpen(client, member);
     const saved = await client.query(
-      `select book_date::text, created_by, posted_at, posted_by, reverses, rejected_at, xmin::text as revision
-       from journals where workspace_id=$1 and id=$2`,
+      `select book_date::text, created_by, posted_at, posted_by, reverses, rejected_at, xmin::text as revision,
+        ${invoiceJournal} as is_invoice
+       from journals j where workspace_id=$1 and id=$2`,
       [member.workspace_id, id]);
     const entry = saved.rows[0];
     if (!entry) throw new Problem(404, "Journal unavailable.");
@@ -142,6 +144,9 @@ export async function post(member: Member, input: unknown, revision?: unknown) {
       throw new Problem(409, "This journal has already been posted.");
     }
     if (entry.created_by === member.uid) throw new Problem(403, "Ask another reviewer to post your journal.");
+    if (entry.is_invoice && revision === undefined) {
+      throw new Problem(409, "Reload the invoice journal and review the current draft before posting.");
+    }
     if (revision !== undefined && entry.revision !== revision) throw new Problem(409, "This draft changed. Reload the journal and review it before posting.");
     if ((await client.query("select 1 from journal_batch_items where workspace_id=$1 and journal_id=$2", [member.workspace_id,id])).rowCount) {
       throw new Problem(409, "Review this journal as part of its import batch.");
@@ -230,7 +235,7 @@ export async function lockPeriod(member: Member, input: unknown) {
 export async function entries(member: Member, id: string | null = null) {
   const result = await db().query(
     `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,j.revision,
-      exists (select 1 from open_items i where (i.workspace_id,i.id)=(j.workspace_id,j.id) and i.kind='receivable') as is_invoice,
+      ${invoiceJournal} as is_invoice,
       exists (select 1 from sales_tax_details t where (t.workspace_id,t.item_id)=(j.workspace_id,j.id)) as tax_bearing,
       (${standaloneJournal}) as standalone,
       (select json_agg(json_build_object('id',i.id,'reference',i.reference,'cents',s.amount_cents::text) order by s.item_id)
