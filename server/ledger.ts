@@ -7,6 +7,7 @@ export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
 export type Line = { account: string; cents: string; department: string | null };
 export type Entry = { id: string; book_date: string; memo: string; lines: Line[] };
+const invoiceJournal = "exists (select 1 from open_items i where (i.workspace_id,i.id)=(j.workspace_id,j.id) and i.kind='receivable')";
 const standaloneJournal = `j.reverses is null
   and not exists (select 1 from journal_batch_items b where b.workspace_id=j.workspace_id and b.journal_id=j.id)
   and not exists (select 1 from open_items i where i.workspace_id=j.workspace_id and i.id=j.id)
@@ -87,24 +88,35 @@ export async function insertDraft(client: PoolClient, member: Member, entry: Ent
   ]);
   const codes = new Set(accounts.rows.map(row => row.code));
   if (entry.lines.some(line => !codes.has(line.account))) throw new Problem(400, "Select accounts from this workspace.");
-  const departments = [...new Set(entry.lines.flatMap(line => line.department ? [line.department] : []))];
+  await requireJournalDepartments(client, member, entry.lines);
+  await client.query(
+    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses) values ($1,$2,$3,$4,$5,$6)",
+    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses]);
+  await insertJournalLines(client, member, entry.id, entry.lines);
+  await audit(client, member, reverses ? "journal.reversal_drafted" : "journal.drafted", entry.id);
+}
+
+export async function requireJournalDepartments(client: PoolClient, member: Member, lines: Line[]) {
+  const departments = [...new Set(lines.flatMap(line => line.department ? [line.department] : []))];
   if (departments.length) {
     const found = await client.query("select code from departments where workspace_id=$1 and code=any($2)", [member.workspace_id, departments]);
     if (found.rowCount !== departments.length) throw new Problem(400, "Select a department from this workspace.");
   }
-  await client.query(
-    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses) values ($1,$2,$3,$4,$5,$6)",
-    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses]);
+}
+
+export async function insertJournalLines(client: PoolClient, member: Member, id: string, lines: Line[]) {
   await client.query(
     `insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents,department_code)
      select $1,$2,line_number,account,cents,department from unnest($3::text[],$4::bigint[],$5::text[]) with ordinality as line(account,cents,department,line_number)`,
-    [member.workspace_id, entry.id, entry.lines.map(line => line.account), entry.lines.map(line => line.cents), entry.lines.map(line => line.department)]);
-  await audit(client, member, reverses ? "journal.reversal_drafted" : "journal.drafted", entry.id);
+    [member.workspace_id, id, lines.map(line => line.account), lines.map(line => line.cents), lines.map(line => line.department)]);
 }
 
 export async function draft(member: Member, body: Record<string, unknown>) {
   const entry = { id: uuid(body.id), book_date: bookDate(body.date), memo: field(body.memo, "memo", 180), lines: parseLines(body.lines) };
-  if (entry.lines.some(line => ["1100", "2000"].includes(line.account))) {
+  if (entry.lines.some(line => line.account === "1100")) {
+    throw new Problem(400, "The Accounts Receivable control account is updated by invoices and their settlements. Record customer invoices in Receivables.", "receivables-control-account");
+  }
+  if (entry.lines.some(line => line.account === "2000")) {
     throw new Problem(400, "Use a receivable or payable to post to a control account.");
   }
   await transaction(async (client) => {
@@ -114,13 +126,15 @@ export async function draft(member: Member, body: Record<string, unknown>) {
   return { id: entry.id };
 }
 
-export async function post(member: Member, input: unknown) {
+export async function post(member: Member, input: unknown, revision?: unknown) {
   if (member.role === "preparer") throw new Problem(403, "A reviewer must post the journal.");
   const id = uuid(input);
   return transaction(async (client) => {
     const lock = await requireOpen(client, member);
     const saved = await client.query(
-      `select book_date::text, created_by, posted_at, posted_by, reverses, rejected_at from journals where workspace_id=$1 and id=$2`,
+      `select book_date::text, created_by, posted_at, posted_by, reverses, rejected_at, xmin::text as revision,
+        ${invoiceJournal} as is_invoice
+       from journals j where workspace_id=$1 and id=$2`,
       [member.workspace_id, id]);
     const entry = saved.rows[0];
     if (!entry) throw new Problem(404, "Journal unavailable.");
@@ -130,6 +144,10 @@ export async function post(member: Member, input: unknown) {
       throw new Problem(409, "This journal has already been posted.");
     }
     if (entry.created_by === member.uid) throw new Problem(403, "Ask another reviewer to post your journal.");
+    if (entry.is_invoice && revision === undefined) {
+      throw new Problem(409, "Reload the invoice journal and review the current draft before posting.");
+    }
+    if (revision !== undefined && entry.revision !== revision) throw new Problem(409, "This draft changed. Reload the journal and review it before posting.");
     if ((await client.query("select 1 from journal_batch_items where workspace_id=$1 and journal_id=$2", [member.workspace_id,id])).rowCount) {
       throw new Problem(409, "Review this journal as part of its import batch.");
     }
@@ -216,18 +234,20 @@ export async function lockPeriod(member: Member, input: unknown) {
 
 export async function entries(member: Member, id: string | null = null) {
   const result = await db().query(
-    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,
+    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,j.revision,
+      ${invoiceJournal} as is_invoice,
+      exists (select 1 from sales_tax_details t where (t.workspace_id,t.item_id)=(j.workspace_id,j.id)) as tax_bearing,
       (${standaloneJournal}) as standalone,
       (select json_agg(json_build_object('id',i.id,'reference',i.reference,'cents',s.amount_cents::text) order by s.item_id)
          from item_settlements s join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
          where s.workspace_id=j.workspace_id and s.id=j.id
          having count(*) > 1 or bool_or(s.kind='payment' and s.payment_method='card' and i.kind='receivable')) as allocations,
       json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code) order by l.line_no) as lines
-     from (select * from journals where workspace_id=$1 and ($2::uuid is null or id=$2)
+     from (select journals.*,xmin::text as revision from journals where workspace_id=$1 and ($2::uuid is null or id=$2)
            order by book_date desc,created_at desc,id limit 200) j
      join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
      left join journal_batch_items b on b.workspace_id=j.workspace_id and b.journal_id=j.id
-     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.created_at,b.batch_id
+     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.created_at,b.batch_id,j.revision
      order by j.book_date desc,j.created_at desc,j.id`, [member.workspace_id, id]);
   return result.rows;
 }
