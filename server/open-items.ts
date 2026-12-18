@@ -197,7 +197,10 @@ export async function recordSettlement(member: Member, body: Record<string, unkn
     const valid = await client.query(
       `select bank_account,kind from accounts where workspace_id=$1 and code=$2`,
       [member.workspace_id, account]);
-    if (kind === "payment" ? !valid.rows[0]?.bank_account : valid.rows[0]?.kind !== (receivable ? "income" : "expense")) {
+    const selectedAccount = valid.rows[0];
+    const cardClearing = receivable && method === "card" && selectedAccount?.kind === "asset" &&
+      !selectedAccount.bank_account && account !== "1100";
+    if (kind === "payment" ? !selectedAccount?.bank_account && !cardClearing : selectedAccount?.kind !== (receivable ? "income" : "expense")) {
       throw new Problem(400, "Choose the appropriate account for this settlement.");
     }
     const originalDepartment = kind === "credit" ? (await client.query(

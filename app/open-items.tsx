@@ -43,9 +43,11 @@ export function JournalLink({ id, children }: { id: string; children: ReactNode 
   }}>{children}</a>;
 }
 
-function AccountField({ id, choices, initial }: { id: string; choices: Account[]; initial?: string }) {
+function AccountField({ id, choices, initial, label = "Account" }: {
+  id: string; choices: Account[]; initial?: string; label?: string;
+}) {
   return <div className="grid gap-2">
-    <Label htmlFor={id}>Account</Label>
+    <Label htmlFor={id}>{label}</Label>
     <Select name={id} required defaultValue={initial}>
       <SelectTrigger id={id} className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
       <SelectContent>{choices.map(account => <SelectItem key={account.code} value={account.code} className="min-h-11">{account.code} · {account.name}</SelectItem>)}</SelectContent>
@@ -287,8 +289,9 @@ export function Aging({ kind, accounts, load, refresh, money }: {
     setSelected(undefined);
     requestAnimationFrame(() => trigger.current?.focus());
   }
-  const [mode, setMode] = useState<"payment" | "credit">("payment");
+  const [mode, setMode] = useState<"payment" | "credit" | "card">("payment");
   const [id, setId] = useState("");
+  const clearingAccounts = accounts.filter(row => row.kind === "asset" && !row.bank_account && row.code !== "1100");
   async function read(asOf: string) {
     const all = await load<Item[]>("open-items?date=" + encodeURIComponent(asOf));
     setRows(all.filter(row => row.kind === kind && (row.posted ? BigInt(row.outstanding_cents) > 0n : kind === "payable")));
@@ -314,17 +317,23 @@ export function Aging({ kind, accounts, load, refresh, money }: {
             <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
             {kind === "receivable" && row.posted && <p className="text-sm text-muted-foreground">{postedInvoiceGuidance(row.tax_bearing)}</p>}
           </div>
-          {row.posted && <Button variant="outline" className="min-h-11" onClick={event => { trigger.current = event.currentTarget; setId(""); setSelected(row); }}>Record settlement</Button>}
+          {row.posted && <Button variant="outline" className="min-h-11" onClick={event => {
+            trigger.current = event.currentTarget;
+            setId("");
+            setMode("payment");
+            setSelected(row);
+          }}>Record settlement</Button>}
         </li>)}</ul>}
     </section>}
     {selected && <section className="grid gap-4 border-t pt-5" aria-labelledby="settlement-heading">
       <h2 id="settlement-heading" className="text-lg scroll-m-4" tabIndex={-1} ref={heading}>{selected.reference} · {selected.counterparty}</h2>
-      <WorkspaceForm key={selected.id} label="Save settlement draft" onSubmit={async data => {
+      <WorkspaceForm key={selected.id} label="Save settlement draft" disabled={mode === "card" && !clearingAccounts.length} onSubmit={async data => {
         const settlementId = id || crypto.randomUUID();
         setId(settlementId);
         await load("settlement", {
-          kind: mode, item: selected.id, id: settlementId, date: data.get("settlement-date"),
-          amount: data.get("settlement-amount"), account: data.get("settlement-account"), method: data.get("method"),
+          kind: mode === "card" ? "payment" : mode, item: selected.id, id: settlementId,
+          date: data.get("settlement-date"), amount: data.get("settlement-amount"),
+          account: data.get("settlement-account"), method: mode === "card" ? "card" : data.get("method"),
         });
         setId("");
         await Promise.all([refresh(), read(date)]);
@@ -332,16 +341,25 @@ export function Aging({ kind, accounts, load, refresh, money }: {
       }}>
         <div className="grid gap-2">
           <Label htmlFor="settlement-kind">Settlement type</Label>
-          <Select value={mode} onValueChange={value => setMode(value === "credit" ? "credit" : "payment")}>
+          <Select value={mode} onValueChange={value => setMode(value === "credit" || value === "card" ? value : "payment")}>
             <SelectTrigger id="settlement-kind" className="min-h-11 w-full"><SelectValue /></SelectTrigger>
-            <SelectContent><SelectItem value="payment">Payment</SelectItem><SelectItem value="credit">Credit</SelectItem></SelectContent>
+            <SelectContent>
+              <SelectItem value="payment">Payment</SelectItem>
+              {kind === "receivable" && <SelectItem value="card">Card payment to clearing</SelectItem>}
+              <SelectItem value="credit">Credit</SelectItem>
+            </SelectContent>
           </Select>
         </div>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field id="settlement-date" label="Settlement date" type="date" initial={today()} />
           <Field id="settlement-amount" label="Amount (USD)" />
-          <AccountField key={mode} id="settlement-account" choices={accounts.filter(row => mode === "payment" ? row.bank_account : row.kind === (kind === "receivable" ? "income" : "expense"))} />
+          <AccountField key={mode} id="settlement-account" label={mode === "card" ? "Card clearing account" : "Account"}
+            choices={mode === "card" ? clearingAccounts : accounts.filter(row =>
+              mode === "payment" ? row.bank_account : row.kind === (kind === "receivable" ? "income" : "expense"))} />
         </div>
+        {mode === "card" && !clearingAccounts.length && <p className="text-sm text-muted-foreground">
+          Ask a controller to add a non-bank asset account for card clearing.
+        </p>}
         {selected.reporting_vendor && mode === "payment" && <div className="grid gap-2">
           <Label htmlFor="method">Payment method</Label>
           <Select name="method" required>

@@ -103,6 +103,80 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   return { statement, cash, invoice: invoice.id, receipt: receipt.id, credit: credit.id };
 }
 
+export async function checkSingleReceiptPayout(request, { preparer, reviewer }, { saveReceipt, reviewMatch } = {}) {
+  const date = "2027-05-20";
+  const through = "2027-05-31";
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const read = action => request(action, { actor: reviewer });
+  const post = id => request("post", { actor: reviewer, data: { id } });
+  const posted = async (memo, debit, credit, amount) => {
+    const id = randomUUID();
+    await create("draft", { id, date, memo, lines: [{ account: debit, amount }, { account: credit, amount: "-" + amount }] });
+    await post(id);
+    return id;
+  };
+  const invoice = { id: randomUUID(), kind: "receivable", counterparty: "Fictional Alder Studio",
+    reference: "ALDER-CARD", account: "4000", date, due: through, amount: "2500.00" };
+  await create("open-item", invoice);
+  await postInvoiceFixture(request, reviewer, invoice.id);
+  const receiptDraft = { id: randomUUID(), kind: "payment", item: invoice.id, date, amount: invoice.amount };
+  await create("settlement", { ...receiptDraft, account: "1150" }, 400);
+  await create("settlement", { ...receiptDraft, account: "1100", method: "card" }, 400);
+  const receipt = saveReceipt ? await saveReceipt({ invoice, date, through }) :
+    (await create("settlement", { ...receiptDraft, account: "1150", method: "card" })).id;
+  const fee = await posted("Single receipt processing fee", "6107", "1150", "75.00");
+  const wrongFee = await posted("Mismatched receipt fee", "6107", "1150", "70.00");
+  const otherFee = await posted("Another fee for reuse check", "6107", "1150", "75.00");
+  const cash = await posted("Single receipt net deposit", "1017", "1150", "2425.00");
+  const otherCash = await posted("Another deposit for reuse check", "1017", "1150", "2425.00");
+  const statement = randomUUID();
+  await create("bank-import", { id: statement, account: "1017", start: "2027-05-01", end: through,
+    opening: "490.00", closing: "5340.00",
+    csv: "reference,date,description,amount\none-receipt,2027-05-20,Single invoice payout,2425.00\nreuse-receipt,2027-05-21,Separate payout,2425.00" });
+  const detail = () => read("statement?id=" + statement);
+  const choices = (reference, journal) =>
+    read("payout-sources?" + new URLSearchParams({ id: statement, reference, journal, line: "1" }));
+  const sources = [{ id: receipt, line_no: 2 }, { id: fee, line_no: 2 }];
+  const payload = { id: statement, reference: "one-receipt", journal: cash, line: 1, matchRevision: 0, payoutSources: sources };
+  assert.equal((await choices(payload.reference, cash)).sources.some(source => source.id === receipt), false);
+  assert.match((await create("bank-match", payload, 409)).message, /no longer available/);
+  await post(receipt);
+  assert.ok((await choices(payload.reference, cash)).sources.some(source => source.id === receipt));
+  assert.match((await create("bank-match", { ...payload, payoutSources: [sources[0], { id: wrongFee, line_no: 2 }] }, 409)).message,
+    /must equal the bank deposit/);
+  assert.equal((await detail()).matchRevision, 0);
+
+  if (reviewMatch) await reviewMatch({ statement, receipt, invoice, cash, fee });
+  else await create("bank-match", payload, 200);
+  const matched = await detail();
+  const first = matched.lines.find(line => line.reference === payload.reference);
+  assert.equal(first.journal_id, cash);
+  assert.deepEqual(first.payout_sources.map(({ id, line_no }) => ({ id, line_no })).sort((a, b) => a.id.localeCompare(b.id)),
+    sources.toSorted((a, b) => a.id.localeCompare(b.id)));
+  assert.equal(first.payout_sources.reduce((sum, row) => sum + BigInt(row.amount_cents), 0n), BigInt(first.amount_cents));
+  assert.equal((await choices("reuse-receipt", otherCash)).sources.some(source => source.id === receipt), false);
+  assert.match((await create("bank-match", { ...payload, reference: "reuse-receipt", journal: otherCash,
+    matchRevision: matched.matchRevision, payoutSources: [sources[0], { id: otherFee, line_no: 2 }] }, 409)).message, /no longer available/);
+
+  const journalsBefore = await read("journals");
+  assert.deepEqual(journalsBefore.find(row => row.id === receipt).allocations,
+    [{ id: invoice.id, reference: invoice.reference, cents: "250000" }]);
+  const aging = await read("open-items?date=" + through);
+  assert.equal(aging.find(row => row.id === invoice.id).outstanding_cents, "0");
+  await create("bank-match", { id: statement, reference: payload.reference, journal: null, matchRevision: matched.matchRevision }, 200);
+  const cleared = await detail();
+  const clearedLine = cleared.lines.find(line => line.reference === payload.reference);
+  assert.equal(clearedLine.journal_id, null);
+  assert.deepEqual(clearedLine.payout_sources, []);
+  await create("bank-match", { ...payload, matchRevision: cleared.matchRevision }, 200);
+  const rematched = await detail();
+  assert.deepEqual(rematched.lines, matched.lines);
+  await create("bank-match", { ...payload, matchRevision: cleared.matchRevision }, 200);
+  assert.deepEqual(await detail(), rematched);
+  assert.deepEqual(await read("journals"), journalsBefore, "Matching, clearing and rematching leave posted journals intact");
+  return statement;
+}
+
 export async function checkSavedReconciliation(request, { controller, preparer, reviewer }) {
   const cashAccount = "1019";
   await request("account", { actor: controller, data: {
@@ -736,7 +810,9 @@ async function certify() {
     ? (await import(browserPath)).checkHostedPayout : undefined;
   const actors = { controller, preparer, reviewer };
   let ach;
+  let singleReceipt;
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
+  const runSingleReceipt = async browser => singleReceipt = await checkSingleReceiptPayout(request, actors, browser);
   const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
   const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
   const exclusions = await statementExclusionFixture(request, actors);
@@ -744,11 +820,14 @@ async function certify() {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     const suggestions = await suggestedMatchFixture(request, actors);
-    await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, exclusions, bankRules, suggestions, runAch, runJournalCsv, runInvoiceDraft });
+    await runBrowser({
+      origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, controllerCookie: controller.cookie,
+      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft,
+    });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
+  singleReceipt ??= await runSingleReceipt();
   ach ??= await runAch();
   if (!runBrowser) {
     await exclusions.confirmByApi();
@@ -762,9 +841,16 @@ async function certify() {
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch. " +
-      "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits. " +
-      "Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt." },
+    database: { status: "passed", reference: [
+      "Independent draft rejection blocked posting and cleared period close.",
+      `Payout ${payout.statement} tied 100 + 150 - 5 to 245.`,
+      `Single-receipt payout ${singleReceipt} tied 2500 - 75 to 2425 with invoice and fee links and no duplicate postings after rematch.`,
+      `Invoice ${payout.invoice} tied 300 - 200 - 25 to 75. Close ${close.first} retained the outstanding 20.`,
+      `ACH ${ach.id} recorded one 250 cash entry with two invoice links.`,
+      "The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch.",
+      "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits.",
+      "Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt.",
+    ].join(" ") },
   }));
 }
 

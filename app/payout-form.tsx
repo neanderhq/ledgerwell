@@ -31,7 +31,7 @@ export function PayoutSummary({ sources, deposit, money }: {
 }) {
   const { gross, fees, net, difference } = payoutTotals(sources, deposit);
   const totals = [
-    ["Gross sales", gross], ["Processing fee", fees], ["Net payout", net], ["Difference", difference],
+    ["Gross amount", gross], ["Processing fee", fees], ["Net payout", net], ["Difference", difference],
   ] as const;
   return <dl aria-label="Payout totals" className="grid grid-cols-2 gap-3 rounded-md border p-3 sm:grid-cols-4">
     {totals.map(([label, value]) => <div key={label}><dt className="text-sm text-muted-foreground">{label}</dt>
@@ -55,7 +55,7 @@ export function PayoutForm({ choices, statement, reference, amount, revision, lo
   const result = loaded?.key === params ? loaded : undefined;
   const sales = selected.filter(source => BigInt(source.amount_cents) > 0n);
   const fees = selected.length - sales.length;
-  const canSave = Boolean(cash && sales.length >= 2 && fees === 1 && payoutTotals(selected, amount).difference === 0n);
+  const canSave = Boolean(cash && sales.length >= 1 && fees === 1 && payoutTotals(selected, amount).difference === 0n);
 
   useEffect(() => {
     if (!params) return;
@@ -99,7 +99,7 @@ export function PayoutForm({ choices, statement, reference, amount, revision, lo
         !result?.data ? <p role="status" className="text-sm">Loading clearing lines…</p> :
         <fieldset className="grid gap-2">
           <legend className="mb-2 text-sm font-medium">{result.data.account}</legend>
-          <p className="text-sm text-muted-foreground">Choose at least two gross sales and one separately posted fee.</p>
+          <p className="text-sm text-muted-foreground">Choose one or more posted receipts or sales and one separately posted fee.</p>
           {result.data.more && <p className="text-sm text-muted-foreground">Showing the first 50 results. Search by journal memo to find other lines.</p>}
           {result.data.sources.length ? <ul className="max-h-64 divide-y overflow-auto rounded-md border">
             {result.data.sources.map(source => {
