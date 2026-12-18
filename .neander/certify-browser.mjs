@@ -521,7 +521,11 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
   const difference = preview.getByText("Difference", { exact: true }).locator("..");
   const confirm = page.getByRole("button", { name: "Confirm import", exact: true });
   await difference.getByText("−$150.00", { exact: true }).waitFor();
+  const duplicate = preview.getByRole("listitem").filter({ hasText: "duplicate-debit" });
+  await duplicate.getByText("Reference already imported", { exact: true }).waitFor();
   assert.equal(await confirm.isDisabled(), true);
+  assert.equal(await duplicate.getByRole("button", { name: "Exclude row 3" }).isEnabled(), true);
+  check("prior-statement-duplicate-stays-editable", true);
   check("duplicate-debit-unresolved-import-blocked", true);
 
   async function excludeDuplicate(checkReason = false) {
@@ -537,11 +541,13 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
     await difference.getByText("$0.00", { exact: true }).waitFor();
     await preview.getByText("Closing balance", { exact: true }).locator("..").getByText("$8,465.00", { exact: true }).waitFor();
     await preview.getByText("Included: 1 · Excluded: 1", { exact: true }).waitFor();
+    assert.equal(await duplicate.getByText("Reference already imported", { exact: true }).count(), 0);
     assert.equal(await confirm.isEnabled(), true);
   }
   await excludeDuplicate(true);
   await preview.getByRole("button", { name: "Restore row 3", exact: true }).click();
   await difference.getByText("−$150.00", { exact: true }).waitFor();
+  await duplicate.getByText("Reference already imported", { exact: true }).waitFor();
   assert.equal(await confirm.isDisabled(), true);
   await excludeDuplicate();
   check("duplicate-debit-exclusion-ties-to-8465", true);

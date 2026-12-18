@@ -152,6 +152,8 @@ function parseStatement(body: Record<string, unknown>) {
     mapping: Array.from(columns, ([field, index]) => ({ field, header: header[index].trim() })) };
 }
 
+const statementReferenceConflict = "A bank reference is already present on another statement.";
+
 async function checkStatement(client: Pick<PoolClient, "query">, member: Member, data: ReturnType<typeof parseStatement>, lock: string | null) {
   const account = await client.query("select 1 from accounts where workspace_id=$1 and code=$2 and bank_account",
     [member.workspace_id, data.account]);
@@ -161,14 +163,13 @@ async function checkStatement(client: Pick<PoolClient, "query">, member: Member,
      and (id=$2 or (account_code=$3 and starts_on <= $5 and ends_on >= $4))`,
     [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn]);
   const existing = prior.rows.find(row => row.source_hash === data.hash);
-  if (existing) return existing.id;
+  if (existing) return { existingId: existing.id, conflictingReferences: [] };
   if (prior.rowCount) throw new Problem(409, "This account already has a statement covering those dates.");
   if (lock && data.startsOn <= lock) throw new Problem(409, "This statement overlaps a locked period.");
-  if ((await client.query(
-    "select 1 from statement_lines where workspace_id=$1 and account_code=$2 and reference=any($3) limit 1",
-    [member.workspace_id, data.account, data.lines.map(line => line.reference)])).rowCount) {
-    throw new Problem(409, "A bank reference is already present on another statement.");
-  }
+  const { rows } = await client.query<{ reference: string }>(
+    "select reference from statement_lines where workspace_id=$1 and account_code=$2 and reference=any($3)",
+    [member.workspace_id, data.account, data.lines.map(line => line.reference)]);
+  return { existingId: null, conflictingReferences: rows.map(row => row.reference) };
 }
 
 export async function previewStatement(member: Member, body: Record<string, unknown>) {
@@ -176,12 +177,15 @@ export async function previewStatement(member: Member, body: Record<string, unkn
   const client = db();
   const { rows } = await client.query<{ locked_through: string | null }>(
     "select locked_through::text from workspaces where id=$1", [member.workspace_id]);
-  const existing = await checkStatement(client, member, data, rows[0].locked_through);
+  const { existingId, conflictingReferences } = await checkStatement(client, member, data, rows[0].locked_through);
+  const conflicts = new Set(conflictingReferences);
   return {
     startsOn: data.startsOn, endsOn: data.endsOn, opening: data.opening, closing: data.closing, movement: data.movement,
     mapping: data.mapping, amountRule: data.format ? amountFormats[data.format] : amountFormats.signed,
-    lines: data.previewRows, count: data.lines.length, difference: data.difference, problem: data.problem?.message ?? null,
-    hash: data.hash, alreadyImported: Boolean(existing),
+    lines: data.previewRows.map(row => ({ ...row, referenceConflict: !row.reason && conflicts.has(row.reference) })),
+    count: data.lines.length, difference: data.difference,
+    problem: conflicts.size ? statementReferenceConflict : data.problem?.message ?? null,
+    hash: data.hash, alreadyImported: Boolean(existingId),
   };
 }
 
@@ -193,8 +197,9 @@ export async function importStatement(member: Member, body: Record<string, unkno
   }
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const existing = await checkStatement(client, member, data, lock);
-    if (existing) return { id: existing };
+    const { existingId, conflictingReferences } = await checkStatement(client, member, data, lock);
+    if (existingId) return { id: existingId };
+    if (conflictingReferences.length) throw new Problem(409, statementReferenceConflict);
     await client.query(
       `insert into bank_statements (workspace_id,id,account_code,starts_on,ends_on,opening_cents,closing_cents,source_hash,imported_by,import_exclusions)
        values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,

@@ -169,8 +169,9 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
         </dl>
       </div>
       <div className="grid gap-2 text-sm">
-        <p>{preview.result.count === preview.result.lines.length ? `Validated transactions: ${preview.result.count}`
-          : `Included: ${preview.result.count} · Excluded: ${preview.result.lines.length - preview.result.count}`}</p>
+        <p>{preview.result.problem || preview.result.count !== preview.result.lines.length
+          ? `Included: ${preview.result.count} · Excluded: ${preview.result.lines.length - preview.result.count}`
+          : `Validated transactions: ${preview.result.count}`}</p>
         <ul aria-label="Normalized transactions" className="grid divide-y rounded-md border">
           {preview.result.lines.slice(start, start + 10).map(line => <li className="grid min-w-0 gap-2 p-3" key={line.row}>
             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -181,6 +182,7 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
               </div>
               <div className="tabular-nums">{money(line.cents)}</div>
             </div>
+            {line.referenceConflict && <p className="text-destructive">Reference already imported</p>}
             {line.reason && <p className="wrap-anywhere">Excluded · {line.reason}</p>}
             {editingRow === line.row ? <div className="grid min-w-0 gap-2">
               <Label htmlFor="statement-exclusion-reason">Reason for excluding row {line.row}</Label>

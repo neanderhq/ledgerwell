@@ -638,13 +638,17 @@ try {
   await importDb.connect();
   try {
     const { rows } = await importDb.query(`
-      select s.account_code, count(a.id)::int as imports
+      select s.account_code, s.starts_on::text, count(a.id)::int as imports
       from bank_statements s left join audit_events a
         on a.workspace_id=s.workspace_id and a.target=s.id::text and a.action='statement.imported'
       where s.workspace_id=$1 and s.account_code in ('1024', '1054', '2016')
-      group by s.account_code order by s.account_code`, [workspaceId]);
-    assert.deepEqual(rows, [{ account_code: "1024", imports: 1 }, { account_code: "1054", imports: 1 },
-      { account_code: "2016", imports: 1 }]);
+      group by s.account_code, s.starts_on order by s.account_code, s.starts_on`, [workspaceId]);
+    assert.deepEqual(rows, [
+      { account_code: "1024", starts_on: "2027-06-01", imports: 1 },
+      { account_code: "1054", starts_on: "2027-05-01", imports: 1 },
+      { account_code: "1054", starts_on: "2027-06-01", imports: 1 },
+      { account_code: "2016", starts_on: "2027-06-01", imports: 1 },
+    ]);
   } finally {
     await importDb.end();
   }

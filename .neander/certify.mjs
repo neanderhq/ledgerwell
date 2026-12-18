@@ -211,6 +211,19 @@ export async function statementExclusionFixture(request, { controller, preparer,
   assert.equal(original.movement, "-30000");
   assert.equal(original.difference, "-15000");
   assert.match((await confirm({ ...input, previewHash: original.hash }, 409)).message, /do not tie/);
+
+  const priorId = randomUUID();
+  await confirm({
+    id: priorId, account, start: "2027-05-01", end: "2027-05-31", opening: "8765.00", closing: opening,
+    csv: [headers.join(","), [duplicate[0], "2027-05-16", "Prior statement debit", duplicate[3]].join(",")].join("\n"),
+  });
+  const balancedWithDuplicate = { ...input, closing: "8315.00" };
+  const conflict = await preview(balancedWithDuplicate);
+  assert.equal(conflict.difference, "0");
+  assert.match(conflict.problem, /already present on another statement/);
+  assert.deepEqual(conflict.lines.map(row => [row.row, row.referenceConflict]), [[2, false], [3, true]]);
+  assert.match((await confirm({ ...balancedWithDuplicate, previewHash: conflict.hash }, 409)).message, /already present on another statement/);
+
   const exclusions = [{ row: 3, reason }];
   const corrected = await preview({ ...input, exclusions });
   assert.equal(corrected.difference, "0");
@@ -218,16 +231,18 @@ export async function statementExclusionFixture(request, { controller, preparer,
   assert.match((await confirm({ ...input, exclusions: [{ row: 3, reason: " " }], previewHash: corrected.hash }, 400)).message, /reason/);
   assert.match((await confirm({ ...input, exclusions, closing: "8466.00", previewHash: corrected.hash }, 409)).message, /do not tie/);
   assert.match((await confirm({ ...input, exclusions: [{ row: 3, reason: "Changed reason" }], previewHash: corrected.hash }, 409)).message, /preview/i);
-  assert.deepEqual(await statements(), []);
+  assert.deepEqual((await statements()).map(row => row.id), [priorId]);
   async function verifyImport(data, id) {
     assert.equal((await confirm(data)).id, id, "A retry returns the original import");
-    const rows = await statements();
+    const rows = (await statements()).filter(row => row.id !== priorId);
     assert.deepEqual(rows.map(row => [row.id, row.closing_cents, row.unmatched]), [[id, "846500", 1]]);
     const detail = await request("statement?id=" + id, { actor: reviewer });
     assert.deepEqual(detail.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [["debit", "-15000", null]]);
     assert.deepEqual(detail.importExclusions, { headers, rows: [{
       row: 3, reference: duplicate[0], date, label: duplicate[2].trim(), cents: "-15000", reason, cells: duplicate,
     }] });
+    const prior = await request("statement?id=" + priorId, { actor: reviewer });
+    assert.deepEqual(prior.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [[duplicate[0], "-15000", null]]);
     const journals = await request("journals", { actor: reviewer });
     assert.ok(journals.every(journal => journal.lines.every(line => line.account !== account)), "Import created no journal entries");
   }
