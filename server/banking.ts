@@ -84,6 +84,24 @@ function statementAmount(read: (key: BankColumn) => string, format: AmountFormat
   return format === "debit-positive" ? debit - credit : credit - debit;
 }
 
+function statementExclusions(input: unknown, rowCount: number) {
+  const exclusions = new Map<number, string>();
+  if (input === undefined) return exclusions;
+  if (!Array.isArray(input) || input.length > rowCount) throw new Problem(400, "Choose valid rows to exclude.");
+  for (const entry of input) {
+    if (!entry || !Number.isInteger(entry.row) || entry.row < 2 || entry.row > rowCount + 1 || exclusions.has(entry.row)) {
+      throw new Problem(400, "Choose valid rows to exclude.");
+    }
+    exclusions.set(entry.row, field(entry.reason, "exclusion reason", 200));
+  }
+  return exclusions;
+}
+
+export type ImportExclusions = {
+  headers: string[];
+  rows: { row: number; reference: string; date: string; label: string; cents: string; reason: string; cells: string[] }[];
+};
+
 function parseStatement(body: Record<string, unknown>) {
   const id = uuid(body.id);
   const account = field(body.account, "account", 20);
@@ -99,7 +117,10 @@ function parseStatement(body: Record<string, unknown>) {
   if (rows.length === 0 || rows.length > 2500) throw new Problem(400, "Use 1 to 2,500 transactions.");
   if (!format && header.join(",") !== strictHeader) throw new Problem(400, "Use the required four columns.");
   const columns = statementColumns(header, format ?? "signed");
-  const lines = rows.map((row, index) => {
+  const exclusions = statementExclusions(body.exclusions, rows.length);
+  const lines: { reference: string; date: string; label: string; cents: string }[] = [];
+  const excluded: ImportExclusions["rows"] = [];
+  const previewRows = rows.map((row, index) => {
     const number = index + 2;
     if (row.length !== header.length) throw new Problem(400, `Check the columns on row ${number}.`);
     const read = (key: BankColumn) => row[columns.get(key)!];
@@ -108,19 +129,26 @@ function parseStatement(body: Record<string, unknown>) {
     if (date < startsOn || date > endsOn || amount === 0n) {
       throw new Problem(400, `Check the date and amount on row ${index + 2}.`);
     }
-    return {
+    const line = {
       reference: field(read("reference"), "bank reference", 100), date,
       label: field(read("description"), "description", 300), cents: String(amount),
     };
+    const reason = exclusions.get(number);
+    if (reason) excluded.push({ ...line, row: number, reason, cells: row });
+    else lines.push(line);
+    return { ...line, row: number, reason: reason ?? null };
   });
-  if (new Set(lines.map(line => line.reference)).size !== lines.length) throw new Problem(400, "Bank references must be unique within a statement.");
   const movement = lines.reduce((total, line) => total + BigInt(line.cents), 0n);
-  if (opening + movement !== closing) {
-    throw new Problem(409, "The transactions do not tie to the opening and closing balances.");
-  }
+  const difference = opening + movement - closing;
+  const problem = !lines.length ? new Problem(400, "Include at least one transaction.")
+    : new Set(lines.map(line => line.reference)).size !== lines.length ? new Problem(400, "Included bank references must be unique within a statement.")
+    : difference !== 0n ? new Problem(409, "The transactions do not tie to the opening and closing balances.") : null;
   const payload = { account, startsOn, endsOn, opening: String(opening), closing: String(closing), lines };
-  const hash = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
-  return { ...payload, id, hash, movement: String(movement), format,
+  const importExclusions: ImportExclusions | null = excluded.length ? { headers: header, rows: excluded } : null;
+  // Keep retries for existing imports valid when no rows were excluded.
+  const hashPayload = importExclusions ? { ...payload, csv, format, importExclusions } : payload;
+  const hash = createHash("sha256").update(JSON.stringify(hashPayload)).digest("hex");
+  return { ...payload, id, hash, previewRows, problem, importExclusions, movement: String(movement), difference: String(difference), format,
     mapping: Array.from(columns, ([field, index]) => ({ field, header: header[index].trim() })) };
 }
 
@@ -152,13 +180,15 @@ export async function previewStatement(member: Member, body: Record<string, unkn
   return {
     startsOn: data.startsOn, endsOn: data.endsOn, opening: data.opening, closing: data.closing, movement: data.movement,
     mapping: data.mapping, amountRule: data.format ? amountFormats[data.format] : amountFormats.signed,
-    lines: data.lines.slice(0, 10), count: data.lines.length, hash: data.hash, alreadyImported: Boolean(existing),
+    lines: data.previewRows, count: data.lines.length, difference: data.difference, problem: data.problem?.message ?? null,
+    hash: data.hash, alreadyImported: Boolean(existing),
   };
 }
 
 export async function importStatement(member: Member, body: Record<string, unknown>) {
   const data = parseStatement(body);
-  if ((data.format || body.previewHash !== undefined) && body.previewHash !== data.hash) {
+  if (data.problem) throw data.problem;
+  if ((data.format || data.importExclusions || body.previewHash !== undefined) && body.previewHash !== data.hash) {
     throw new Problem(409, "Preview the current statement before confirming the import.");
   }
   return transaction(async client => {
@@ -166,9 +196,9 @@ export async function importStatement(member: Member, body: Record<string, unkno
     const existing = await checkStatement(client, member, data, lock);
     if (existing) return { id: existing };
     await client.query(
-      `insert into bank_statements (workspace_id,id,account_code,starts_on,ends_on,opening_cents,closing_cents,source_hash,imported_by)
-       values ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-      [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn, data.opening, data.closing, data.hash, member.uid]);
+      `insert into bank_statements (workspace_id,id,account_code,starts_on,ends_on,opening_cents,closing_cents,source_hash,imported_by,import_exclusions)
+       values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [member.workspace_id, data.id, data.account, data.startsOn, data.endsOn, data.opening, data.closing, data.hash, member.uid, data.importExclusions]);
     await client.query(
       `insert into statement_lines (workspace_id,statement_id,account_code,reference,bank_date,description,amount_cents)
        select $1,$2,$3,l.reference,l.date,l.label,l.cents
@@ -193,7 +223,7 @@ export async function listStatements(member: Member) {
 export async function statementDetails(member: Member, input: unknown) {
   const id = uuid(input);
   const { rows } = await db().query(
-    `select s.match_revision as "matchRevision", coalesce((
+    `select s.match_revision as "matchRevision", s.import_exclusions as "importExclusions", coalesce((
        select json_agg(l order by l.bank_date,l.reference) from (
          select sl.reference,sl.bank_date::text,sl.description,sl.amount_cents::text,sl.journal_id,sl.journal_line_no,j.memo,
            coalesce((select json_agg(json_build_object('id',source.journal_id,'line_no',source.line_no,

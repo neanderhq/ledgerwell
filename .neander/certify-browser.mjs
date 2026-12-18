@@ -155,7 +155,7 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   check("manual-journal-separate-reviewer-posts", true);
 }
 
-async function importJuneStatement(page, check, fixture, preparerCookie) {
+async function openStatementImporter(page, account, preparerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
   const importStatement = page.getByRole("button", { name: "Import bank CSV", exact: true });
@@ -163,18 +163,22 @@ async function importJuneStatement(page, check, fixture, preparerCookie) {
   if (await openNavigation.isVisible()) await openNavigation.click();
   await importStatement.click();
   await page.getByRole("combobox", { name: "Bank or card account" }).click();
-  await page.getByRole("option", { name: fixture.name, exact: true }).click();
+  await page.getByRole("option", { name: account, exact: true }).click();
+}
 
+async function previewStatementCsv(page, { start, end, opening, closing, name, buffer }) {
+  for (const [label, value] of [
+    ["Opening date", start], ["Closing date", end],
+    ["Opening balance", opening], ["Closing balance", closing],
+  ]) await page.getByLabel(label).fill(value);
+  await page.getByLabel("Bank CSV").setInputFiles({ name, mimeType: "text/csv", buffer });
+  await page.getByRole("button", { name: "Preview statement", exact: true }).click();
+  await page.getByRole("region", { name: "Statement preview" }).waitFor();
+}
+
+async function importJuneStatement(page, check, fixture, preparerCookie) {
+  await openStatementImporter(page, fixture.name, preparerCookie);
   const preview = page.getByRole("region", { name: "Statement preview" });
-  async function previewCsv({ start, end, opening, closing, name, buffer }) {
-    for (const [label, value] of [
-      ["Opening date", start], ["Closing date", end],
-      ["Opening balance", opening], ["Closing balance", closing],
-    ]) await page.getByLabel(label).fill(value);
-    await page.getByLabel("Bank CSV").setInputFiles({ name, mimeType: "text/csv", buffer });
-    await page.getByRole("button", { name: "Preview statement", exact: true }).click();
-    await preview.waitFor();
-  }
   async function assertTotals(opening, movement, closing) {
     for (const [label, amount] of [["Opening balance", opening], ["Net movement", movement], ["Closing balance", closing]]) {
       await preview.getByText(label, { exact: true }).locator("..").getByText(amount, { exact: true }).waitFor();
@@ -191,7 +195,7 @@ async function importJuneStatement(page, check, fixture, preparerCookie) {
     const buffer = Buffer.concat(chunks);
     assert.match(buffer.toString(), /^reference,date,description,amount\r?\n/);
     check("statement-sample-csv-download", true);
-    await previewCsv({
+    await previewStatementCsv(page, {
       start: "2027-01-01", end: "2027-01-31", opening: "100.00", closing: "115.00",
       name: sample.suggestedFilename(), buffer,
     });
@@ -204,7 +208,7 @@ async function importJuneStatement(page, check, fixture, preparerCookie) {
     await page.getByRole("combobox", { name: "Amount convention" }).click();
     await page.getByRole("option", { name: "Debit negative, credit positive" }).click();
   }
-  await previewCsv({
+  await previewStatementCsv(page, {
     start: "2027-06-01", end: "2027-06-30", opening: "0", closing: fixture.closing,
     name: "fictional-statement.csv", buffer: Buffer.from(fixture.csv),
   });
@@ -507,12 +511,67 @@ export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanF
   await runJournalCsv({ download, upload, check });
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv }) {
+export async function statementExclusionJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+  await openStatementImporter(page, fixture.name, preparerCookie);
+  await previewStatementCsv(page, {
+    start: fixture.start, end: fixture.end, opening: fixture.opening, closing: fixture.closing,
+    name: "duplicate-debit.csv", buffer: Buffer.from(fixture.csv),
+  });
+  const preview = page.getByRole("region", { name: "Statement preview" });
+  const difference = preview.getByText("Difference", { exact: true }).locator("..");
+  const confirm = page.getByRole("button", { name: "Confirm import", exact: true });
+  await difference.getByText("−$150.00", { exact: true }).waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  check("duplicate-debit-unresolved-import-blocked", true);
+
+  async function excludeDuplicate(checkReason = false) {
+    await preview.getByRole("button", { name: "Exclude row 3", exact: true }).click();
+    const reason = preview.getByLabel("Reason for excluding row 3");
+    if (checkReason) {
+      await preview.getByRole("button", { name: "Apply exclusion" }).click();
+      await preview.getByText("Enter a reason for the exclusion.", { exact: true }).waitFor();
+    }
+    await reason.fill(fixture.reason);
+    await reason.press("Tab");
+    await page.keyboard.press("Enter");
+    await difference.getByText("$0.00", { exact: true }).waitFor();
+    await preview.getByText("Closing balance", { exact: true }).locator("..").getByText("$8,465.00", { exact: true }).waitFor();
+    await preview.getByText("Included: 1 · Excluded: 1", { exact: true }).waitFor();
+    assert.equal(await confirm.isEnabled(), true);
+  }
+  await excludeDuplicate(true);
+  await preview.getByRole("button", { name: "Restore row 3", exact: true }).click();
+  await difference.getByText("−$150.00", { exact: true }).waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  await excludeDuplicate();
+  check("duplicate-debit-exclusion-ties-to-8465", true);
+
+  const submitted = page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/api/ledger/bank-import" && response.request().method() === "POST");
+  await confirm.click();
+  const response = await submitted;
+  assert.equal(response.status(), 201);
+  const { id } = await response.json();
+  await page.getByText(/Statement imported/).waitFor();
+  await fixture.verifyImport(response.request().postDataJSON(), id);
+  await asActor(page, reviewerCookie, "/#statements/" + id);
+  const receipt = page.getByRole("region", { name: "Import receipt" });
+  await receipt.getByText("Reason · " + fixture.reason, { exact: true }).waitFor();
+  await receipt.getByText(fixture.date + " · duplicate-debit", { exact: true }).waitFor();
+  await receipt.getByText("Original CSV values", { exact: true }).click();
+  await receipt.getByText("duplicate-debit", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem").count(), 1);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The import receipt fits the viewport");
+  check("duplicate-debit-single-import-with-audited-exclusion-and-no-posting", true);
+}
+
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, exclusions, bankRules, suggestions, runAch, runJournalCsv }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
     await payoutBrowserJourney(page, check, fixture);
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+    await statementExclusionJourney(page, check, exclusions, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
     await achBatchJourney(page, check, runAch, cookie);
