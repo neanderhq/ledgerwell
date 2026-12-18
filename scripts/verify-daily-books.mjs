@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -578,11 +578,13 @@ await checkPayoutAndReceivables(call, { controller, preparer, reviewer }, async 
     const components = page.getByRole("list", { name: "Matched payout components" });
     await components.getByRole("link", { name: "Card processing fee" }).waitFor();
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Grouped payout fits the mobile viewport");
+    await singleReceiptPayoutJourney(page, (name, passed) => assert(passed, name),
+      options => checkSingleReceiptPayout(call, { preparer, reviewer }, options), preparer.cookie);
   } finally {
     await browser.close();
   }
 });
-console.log("Grouped card payout, source links, replay, undo, one-to-one matching, and $75 allocated receivables trace passed.");
+console.log("Single invoice receipt and grouped card payout, source links, replay, undo, one-to-one matching, and $75 allocated receivables trace passed.");
 
 const close = await checkSavedReconciliation(call, { controller, preparer, reviewer });
 const exportResponse = await fetch(origin + "/api/ledger/reconciliation-export?id=" + close.first, {

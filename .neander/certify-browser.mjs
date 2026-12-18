@@ -52,6 +52,90 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
+export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, preparerCookie) {
+  const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  await runSingleReceipt({
+    saveReceipt: async ({ invoice, date, through }) => {
+      await asActor(page, preparerCookie, "/");
+      const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+      const receivables = page.getByRole("button", { name: "Receivables", exact: true });
+      await navigation.or(receivables).first().waitFor();
+      if (await navigation.isVisible()) await navigation.click();
+      await receivables.click();
+      await page.getByLabel("As of", { exact: true }).fill(through);
+      await page.getByRole("button", { name: "Show aging", exact: true }).click();
+      const invoiceRow = page.getByRole("listitem").filter({ hasText: invoice.reference });
+      await invoiceRow.getByRole("button", { name: "Record settlement", exact: true }).press("Enter");
+      const settlement = page.getByRole("region", { name: invoice.reference + " · " + invoice.counterparty });
+      await settlement.getByRole("heading").and(page.locator(":focus")).waitFor();
+      await settlement.getByRole("combobox", { name: "Settlement type" }).click();
+      await page.getByRole("option", { name: "Card payment to clearing", exact: true }).click();
+      await settlement.getByRole("combobox", { name: "Card clearing account" }).click();
+      await page.getByRole("option", { name: "1150 · Card clearing", exact: true }).click();
+      await settlement.getByLabel("Settlement date").fill(date);
+      await settlement.getByLabel("Amount (USD)").fill(invoice.amount);
+      assert(await fits(), "Card receipt form fits the viewport");
+      const saved = page.waitForResponse(response =>
+        new URL(response.url()).pathname === "/api/ledger/settlement" && response.request().method() === "POST");
+      await settlement.getByRole("button", { name: "Save settlement draft" }).click();
+      const response = await saved;
+      assert.equal(response.status(), 201);
+      await settlement.waitFor({ state: "hidden" });
+      check("invoice-card-receipt-saved-to-clearing", true);
+      return (await response.json()).id;
+    },
+    reviewMatch: async ({ statement, receipt, invoice, cash, fee }) => {
+      await page.goto("/#statements/" + statement);
+      const row = page.getByRole("listitem").filter({ has: page.getByText("Single invoice payout", { exact: true }) });
+      await row.getByRole("button", { name: "Group card payout" }).click();
+      await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
+      await page.getByRole("option", { name: /Single receipt net deposit/ }).click();
+      await row.getByRole("checkbox", { name: new RegExp("Payment for " + invoice.reference) }).check();
+      const wrongFee = row.getByRole("checkbox", { name: /Mismatched receipt fee/ });
+      await wrongFee.check();
+      const totals = row.locator('[aria-label="Payout totals"]');
+      const difference = totals.getByText("Difference", { exact: true }).locator("..");
+      const confirm = row.getByRole("button", { name: "Confirm grouped payout" });
+      await difference.getByText("−$5.00", { exact: true }).waitFor();
+      assert.equal(await confirm.isEnabled(), false);
+      check("single-receipt-mismatch-blocks-confirmation", true);
+      await wrongFee.uncheck();
+      await row.getByRole("checkbox", { name: /Single receipt processing fee/ }).check();
+      await difference.getByText("$0.00", { exact: true }).waitFor();
+      for (const amount of ["$2,500.00", "$75.00", "$2,425.00"]) {
+        assert(await totals.getByText(amount, { exact: true }).isVisible(), "Single receipt payout amount " + amount);
+      }
+      await confirm.and(page.locator(":enabled")).waitFor();
+      await confirm.press("Enter");
+      const deposit = row.getByRole("link", { name: "Single receipt net deposit", exact: true });
+      await deposit.waitFor();
+      await page.reload();
+      await deposit.waitFor();
+      await difference.getByText("$0.00", { exact: true }).waitFor();
+      const links = row.getByRole("list", { name: "Matched payout components" });
+      const receiptLink = links.getByRole("link", { name: "Payment for " + invoice.reference, exact: true });
+      const feeLink = links.getByRole("link", { name: "Single receipt processing fee", exact: true });
+      assert.equal(await deposit.getAttribute("href"), "#journals/" + cash);
+      assert.equal(await receiptLink.getAttribute("href"), "#journals/" + receipt);
+      assert.equal(await feeLink.getAttribute("href"), "#journals/" + fee);
+      assert(await fits(), "Single receipt payout fits the viewport");
+      await feeLink.click();
+      const journal = page.getByRole("region", { name: "Record details" });
+      await journal.getByText("Single receipt processing fee", { exact: true }).waitFor();
+      await journal.getByRole("row").filter({ has: page.getByRole("cell", { name: "Processing fees", exact: true }) })
+        .getByRole("cell", { name: "$75.00", exact: true }).waitFor();
+      await page.goto("/#statements/" + statement);
+      await receiptLink.click();
+      const invoiceLink = journal.getByRole("link", { name: invoice.reference, exact: true });
+      assert.equal(await invoiceLink.getAttribute("href"), "#journals/" + invoice.id);
+      await invoiceLink.click();
+      await journal.getByText("Invoice " + invoice.reference + " · " + invoice.counterparty, { exact: true }).waitFor();
+      check("single-receipt-zero-difference-and-invoice-receipt-fee-links-survive-reload", true);
+    },
+  });
+  check("single-receipt-unposted-and-reused-rejected-rematch-does-not-repost", true);
+}
+
 export async function manualJournalJourney(page, check, memo, preparerCookie, reviewerCookie) {
   await asActor(page, preparerCookie, "/");
   const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
@@ -507,11 +591,12 @@ export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanF
   await runJournalCsv({ download, upload, check });
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv }) {
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
     await payoutBrowserJourney(page, check, fixture);
+    await singleReceiptPayoutJourney(page, check, runSingleReceipt, cookie);
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);

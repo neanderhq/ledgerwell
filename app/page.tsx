@@ -420,7 +420,8 @@ export default function Page() {
   const records: FrameworkRecord[] = visibleJournals.map(entry => {
     const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
     const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
-    const canReject = canReview && (entry.standalone || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
+    const batchAllocation = (entry.allocations?.length ?? 0) > 1;
+    const canReject = canReview && (entry.standalone || batchAllocation) && (!member.locked_through || entry.book_date > member.locked_through);
     const totals = journalTotals(entry.lines.map(line => BigInt(line.cents)));
     const debit = amount(String(totals.debit));
     const credit = amount(String(totals.credit));
@@ -434,7 +435,7 @@ export default function Page() {
           { id: "post", label: "Post journal", icon: "check" } : undefined,
         sections: [
           ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
-          ...(entry.allocations?.length ? [{ id: "allocations", title: "ACH allocations", content:
+          ...(entry.allocations?.length ? [{ id: "allocations", title: batchAllocation ? "ACH allocations" : "Invoice", content:
             <ul className="grid divide-y">{entry.allocations.map(item => <li key={item.id}
               className="flex flex-wrap items-center justify-between gap-2 py-1">
               <JournalLink id={item.id}>{item.reference}</JournalLink>

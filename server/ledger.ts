@@ -220,7 +220,8 @@ export async function entries(member: Member, id: string | null = null) {
       (${standaloneJournal}) as standalone,
       (select json_agg(json_build_object('id',i.id,'reference',i.reference,'cents',s.amount_cents::text) order by s.item_id)
          from item_settlements s join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
-         where s.workspace_id=j.workspace_id and s.id=j.id having count(*) > 1) as allocations,
+         where s.workspace_id=j.workspace_id and s.id=j.id
+         having count(*) > 1 or bool_or(s.kind='payment' and s.payment_method='card' and i.kind='receivable')) as allocations,
       json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code) order by l.line_no) as lines
      from (select * from journals where workspace_id=$1 and ($2::uuid is null or id=$2)
            order by book_date desc,created_at desc,id limit 200) j

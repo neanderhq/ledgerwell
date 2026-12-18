@@ -70,8 +70,8 @@ export async function payoutSources(member: Member, query: URLSearchParams) {
 }
 
 export function parsePayoutSources(input: unknown) {
-  if (!Array.isArray(input) || input.length < 3 || input.length > 50) {
-    throw new Problem(400, "Choose at least two gross sales and one processing fee, up to 50 components.");
+  if (!Array.isArray(input) || input.length < 2 || input.length > 50) {
+    throw new Problem(400, "Choose one or more receipts or sales and one processing fee, up to 50 components.");
   }
   const lines = input.map(entry => journalLine(entry?.id, entry?.line_no));
   const keys = new Set(lines.map(line => line.id + ":" + line.line_no));
