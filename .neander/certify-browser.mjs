@@ -85,8 +85,13 @@ export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, 
       return (await response.json()).id;
     },
     reviewMatch: async ({ statement, receipt, invoice, cash, fee }) => {
-      await page.goto("/#statements/" + statement);
-      const row = page.getByRole("listitem").filter({ has: page.getByText("Single invoice payout", { exact: true }) });
+      const statementRoute = "/#statements/" + statement;
+      await page.goto(statementRoute);
+      // The API imported this statement after the browser loaded its workspace.
+      await page.reload();
+      const row = page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem")
+        .filter({ has: page.getByText("Single invoice payout", { exact: true }) });
+      await row.waitFor();
       await row.getByRole("button", { name: "Group card payout" }).click();
       await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
       await page.getByRole("option", { name: /Single receipt net deposit/ }).click();
@@ -124,7 +129,7 @@ export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, 
       await journal.getByText("Single receipt processing fee", { exact: true }).waitFor();
       await journal.getByRole("row").filter({ has: page.getByRole("cell", { name: "Processing fees", exact: true }) })
         .getByRole("cell", { name: "$75.00", exact: true }).waitFor();
-      await page.goto("/#statements/" + statement);
+      await page.goto(statementRoute);
       await receiptLink.click();
       const invoiceLink = journal.getByRole("link", { name: invoice.reference, exact: true });
       assert.equal(await invoiceLink.getAttribute("href"), "#journals/" + invoice.id);
