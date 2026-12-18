@@ -5,8 +5,14 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
+import {
+  checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, statementExclusionFixture, bankRuleFixtures,
+  suggestedMatchFixture, checkHostedAch, checkJournalCsvImport, checkInvoiceDraftCorrection, postInvoiceFixture,
+} from "../.neander/certify.mjs";
+import {
+  payoutBrowserJourney, manualJournalJourney, manualStatementJourney, statementExclusionJourney, bankRuleJourney,
+  suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney, invoiceDraftJourney,
+} from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -325,7 +331,8 @@ for (const item of [invoice, bill]) {
   await create("open-item", item);
   await create("open-item", item);
   await assertLinkedDraft(item.id);
-  await post(item.id);
+  if (item.kind === "receivable") await postInvoiceFixture(call, reviewer, item.id);
+  else await post(item.id);
 }
 
 const payment = { id: randomUUID(), kind: "payment", item: invoice.id, account: "1000", date: "2026-09-16", amount: "200.00" };
@@ -494,7 +501,7 @@ const taxed = { id: randomUUID(), kind: "receivable", counterparty: "Cedar Softw
   tax: { jurisdiction: "Test jurisdiction", reference: "tax-ref-412", taxable: "100.00", charged: "8.25" } };
 await create("open-item", taxed);
 await create("open-item", taxed);
-await post(taxed.id);
+await postInvoiceFixture(call, reviewer, taxed.id);
 const tax = await call("us-tax-report?from=2026-11-01&through=2026-11-30", { actor: reviewer });
 assert.equal(tax.sourceTax, "825");
 assert.equal(tax.ledgerMovement, "825");
@@ -679,6 +686,24 @@ try {
       `Manual journal at ${viewport.width}px`, preparer.cookie, reviewer.cookie);
   }
   console.log("Manual journal validation, running totals, saved debit and credit columns, and separate reviewer posting passed at desktop and phone widths.");
+  const corrected = await invoiceDraftJourney(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(name);
+  }, browser => checkInvoiceDraftCorrection(call, { preparer, reviewer }, browser), preparer.cookie, reviewer.cookie);
+  const invoiceDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await invoiceDb.connect();
+  try {
+    const { rows } = await invoiceDb.query(
+      "select action,actor from audit_events where workspace_id=$1 and target=$2 order by id", [workspaceId, corrected]);
+    assert.deepEqual(rows, [
+      { action: "journal.drafted", actor: preparerId },
+      { action: "invoice.draft_updated", actor: preparerId },
+      { action: "journal.posted", actor: reviewerId },
+    ]);
+  } finally {
+    await invoiceDb.end();
+  }
+  console.log("Invoice draft correction retained its creation audit, recorded one correction, and preserved separate posting.");
 } finally {
   await manualBrowser.close();
 }
@@ -692,7 +717,7 @@ async function achInvoice(reference, amount, counterparty = achCustomer) {
   const id = randomUUID();
   await create("open-item", { id, kind: "receivable", counterparty, reference, account: "4000",
     date: "2027-07-01", due: "2027-07-31", amount });
-  await post(id);
+  await postInvoiceFixture(call, reviewer, id);
   return { item: id, amount };
 }
 const firstAch = await achInvoice("ACH-100", "100.00");

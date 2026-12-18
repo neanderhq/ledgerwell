@@ -4,6 +4,13 @@ import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 
+export async function postInvoiceFixture(request, reviewer, id) {
+  const journal = await request("journal?id=" + id, { actor: reviewer });
+  assert.equal(journal.is_invoice, true);
+  assert.ok(journal.revision, "Invoice journal must include the reviewed revision");
+  return request("post", { actor: reviewer, data: { id, revision: journal.revision } });
+}
+
 export async function checkPayoutAndReceivables(request, { controller, preparer, reviewer }, reviewBrowser) {
   const reportDate = "2027-04-30";
   const payoutDate = "2027-04-15";
@@ -82,7 +89,8 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   const beforeAR = BigInt((await read("trial-balance?date=" + reportDate)).find(row => row.code === "1100")?.cents ?? "0");
   for (const [action, data] of [["open-item", invoice], ["settlement", receipt], ["settlement", credit]]) {
     await create(action, data);
-    await request("post", { actor: reviewer, data: { id: data.id } });
+    if (action === "open-item") await postInvoiceFixture(request, reviewer, data.id);
+    else await request("post", { actor: reviewer, data: { id: data.id } });
   }
   const aging = await read("open-items?date=" + reportDate);
   assert.equal(aging.find(row => row.id === invoice.id).outstanding_cents, "7500");
@@ -375,7 +383,7 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
     const item = randomUUID();
     await create("open-item", { id: item, kind: "receivable", counterparty: customer,
       reference, account: "4000", date, due: through, amount });
-    await post(item);
+    await postInvoiceFixture(request, reviewer, item);
     invoices.push({ item, amount, reference });
   }
   const allocations = invoices.map(({ item, amount }) => ({ item, amount }));
@@ -406,6 +414,81 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   const saved = await request("reconciliation-report?id=" + statement, { actor: reviewer });
   assert.equal(saved.unexplained, "0");
   return { id, invoices };
+}
+
+export async function checkInvoiceDraftCorrection(request, { preparer, reviewer }, { save, edit, post, check = () => {} } = {}) {
+  const date = "2029-02-05", due = "2029-02-20";
+  const journal = { id: randomUUID(), date, memo: "Fictional customer invoice",
+    lines: [{ account: "1100", amount: "30.00" }, { account: "4000", amount: "-30.00" }] };
+  const reference = "Fictional draft " + randomUUID().slice(0, 8);
+  const invoice = { kind: "receivable", id: randomUUID(), date, due, reference, counterparty: "Fictional Draft Customer",
+    account: "4000", department: "FIN", amount: "30.00",
+    tax: { jurisdiction: "Fictional state", reference, taxable: "30.00", charged: "2.50" } };
+  if (save) {
+    invoice.id = await save(journal, invoice);
+  } else {
+    const rejection = await request("draft", { actor: preparer, data: journal, status: 400 });
+    assert.equal(rejection.code, "receivables-control-account");
+    assert.match(rejection.message, /control account.*Receivables/);
+    await request("open-item", { actor: preparer, data: invoice, status: 201 });
+  }
+  const id = invoice.id;
+  const readJournal = () => request("journal?id=" + id, { actor: reviewer });
+  const listDraft = async actor => (await request("invoice-drafts", { actor })).find(row => row.id === id);
+  const original = await readJournal();
+  const ownDraft = await listDraft(preparer);
+  assert.equal(ownDraft.edit.revision, original.revision);
+  assert.equal(ownDraft.edit.subtotalCents, "3000");
+  assert.equal(ownDraft.edit.tax.chargedCents, "250");
+  const otherDraft = await listDraft(reviewer);
+  assert.equal(otherDraft.edit, null);
+  assert.match(otherDraft.restriction, /created this draft/);
+
+  const correction = { ...invoice, reference: reference + " corrected", due: "2029-02-25", amount: "42.00",
+    tax: { ...invoice.tax, taxable: "42.00", charged: "3.25" }, revision: original.revision };
+  const update = (actor, data = correction, status = 200) => request("invoice-draft-update", { actor, data, status });
+  await update(reviewer, correction, 403);
+  await update(preparer, { ...correction, account: "1000" }, 400);
+  await update(preparer, { ...correction, date: "2026-07-01" }, 409);
+  assert.deepEqual(await readJournal(), original);
+  if (edit) await edit(invoice, correction);
+  else await update(preparer);
+  const updated = await readJournal();
+  assert.equal(updated.created_by, original.created_by);
+  assert.equal(updated.posted_at, null);
+  assert.equal(updated.memo, `Invoice ${correction.reference} · ${invoice.counterparty}`);
+  assert.deepEqual(updated.lines.map(({ account, cents, department }) => [account, cents, department]),
+    [["1100", "4525", null], ["4000", "-4200", "FIN"], ["2300", "-325", null]]);
+  const savedDraft = await listDraft(preparer);
+  assert.equal(savedDraft.due, correction.due);
+  assert.equal(savedDraft.edit.tax.chargedCents, "325");
+  assert.notEqual(savedDraft.edit.revision, original.revision);
+  await update(preparer, correction, 409);
+  assert.deepEqual(await readJournal(), updated);
+  check("invoice-draft-owner-update-persists-with-tax-and-stale-edit-denial", true);
+
+  await request("post", { actor: preparer, data: { id, revision: updated.revision }, status: 403 });
+  const missingRevision = await request("post", { actor: reviewer, data: { id }, status: 409 });
+  assert.match(missingRevision.message, /review the current draft/);
+  assert.deepEqual(await readJournal(), updated);
+  const staleRevision = await request("post", { actor: reviewer, data: { id, revision: original.revision }, status: 409 });
+  assert.match(staleRevision.message, /draft changed/);
+  assert.deepEqual(await readJournal(), updated);
+  check("invoice-posting-rejects-missing-and-stale-revisions", true);
+  if (post) await post(id, correction);
+  else await request("post", { actor: reviewer, data: { id, revision: updated.revision } });
+  const posted = await readJournal();
+  assert.ok(posted.posted_at);
+  assert.equal(posted.tax_bearing, true);
+  assert.equal(await listDraft(preparer), undefined);
+  await update(preparer, { ...correction, revision: posted.revision }, 409);
+  assert.deepEqual(await readJournal(), posted);
+  const aging = await request("open-items?date=" + correction.due, { actor: reviewer });
+  const postedInvoice = aging.find(row => row.id === id);
+  assert.equal(postedInvoice.outstanding_cents, "4525");
+  assert.equal(postedInvoice.tax_bearing, true);
+  check("corrected-invoice-separately-posted-and-immutable", true);
+  return id;
 }
 
 export async function checkJournalCsvImport(request, { preparer, reviewer }, { origin, download, upload, check = () => {} }) {
@@ -655,13 +738,14 @@ async function certify() {
   let ach;
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
   const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
+  const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
   const exclusions = await statementExclusionFixture(request, actors);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, exclusions, bankRules, suggestions, runAch, runJournalCsv });
+      controllerCookie: controller.cookie, fixture, statements, exclusions, bankRules, suggestions, runAch, runJournalCsv, runInvoiceDraft });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
@@ -669,6 +753,7 @@ async function certify() {
   if (!runBrowser) {
     await exclusions.confirmByApi();
     await runJournalCsv();
+    await runInvoiceDraft();
   }
 
   await request("sign-out", { actor: reviewer, data: {} });
@@ -677,7 +762,9 @@ async function certify() {
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch. Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt." },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch. " +
+      "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits. " +
+      "Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt." },
   }));
 }
 

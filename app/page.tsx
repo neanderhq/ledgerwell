@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
 import { BankRules } from "./bank-rules";
-import { Aging, JournalLink, OpenItemEntry } from "./open-items";
+import { Aging, InvoiceDrafts, JournalLink, OpenItemEntry, postedInvoiceGuidance } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
 import { AddDepartment, DepartmentField, departmentLabel, type Department } from "./departments";
@@ -29,7 +29,7 @@ import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "
 
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type PaymentAllocation = { id: string; reference: string; cents: string };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; allocations?: PaymentAllocation[] | null; lines: Line[] };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; is_invoice: boolean; tax_bearing: boolean; revision: string; allocations?: PaymentAllocation[] | null; lines: Line[] };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; pending: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -37,7 +37,7 @@ type Balance = Account & { cents: string };
 const today = () => new Date().toISOString().slice(0, 10);
 
 class RequestError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
   }
 }
@@ -49,7 +49,7 @@ async function load<T>(action: string, body?: Record<string, unknown>): Promise<
     body: JSON.stringify(body),
   } : undefined);
   const value = await result.json();
-  if (!result.ok) throw new RequestError(result.status, value.message);
+  if (!result.ok) throw new RequestError(result.status, value.message, value.code);
   return value;
 }
 
@@ -119,7 +119,11 @@ function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; de
   const feedback = incomplete ? "Totals include valid amounts only." :
     totals.difference > 0n ? "Debits exceed credits." :
       totals.difference < 0n ? "Credits exceed debits." : "Debits and credits balance.";
-  return <WorkspaceForm key={version} label="Save draft" onSubmit={async data => {
+  return <WorkspaceForm key={version} label="Save draft" errorAction={error =>
+    error instanceof RequestError && error.code === "receivables-control-account"
+      ? <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Open Receivables</a>
+      : null
+  } onSubmit={async data => {
     setShowErrors(true);
     if (incomplete || totals.difference !== 0n) return;
     const journalId = id || crypto.randomUUID();
@@ -396,6 +400,8 @@ export default function Page() {
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
   const { member, accounts, journals, team, statements, batches, departments } = snapshot;
+  const view = new URLSearchParams(window.location.search).get("view");
+  const initialPage = view === "receivables" ? "page:receivables" : view === "new-invoice" ? "page:new-invoice" : "object:journals";
   const accountPage = { id: "account", label: "Your account", title: "Your account", icon: "settings" as const,
     content: <WorkspaceForm label="Sign out" onSubmit={async () => {
       await load("sign-out", {});
@@ -460,7 +466,14 @@ export default function Page() {
             <JournalTotals totals={totals} />
           </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
           allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
-        ...(entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
+        ...(entry.is_invoice ? [{
+          id: "invoice", title: "Invoice corrections", content: <div className="grid gap-2">
+            <p className="text-sm">{entry.posted_at
+              ? postedInvoiceGuidance(entry.tax_bearing)
+              : "The person who created this invoice can edit the draft in Receivables while its period is open."}</p>
+            <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Open Receivables</a>
+          </div>,
+        }] : entry.posted_at ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
     };
   });
@@ -530,7 +543,10 @@ export default function Page() {
       { id: "import-statement", label: "Import bank CSV", title: "Import bank CSV", icon: "download",
         content: <ImportStatementForm accounts={accounts.filter(account => account.bank_account)} load={load} refresh={refresh} money={amount} /> },
       { id: "receivables", label: "Receivables", title: "Receivables aging", icon: "chart",
-        content: <Aging kind="receivable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
+        content: <div className="grid min-w-0 gap-6">
+          <InvoiceDrafts accounts={accounts} departments={departments} load={load} refresh={refresh} />
+          <Aging kind="receivable" accounts={accounts} load={load} refresh={refresh} money={amount} />
+        </div> },
       { id: "payables", label: "Payables", title: "Payables aging", icon: "chart",
         content: <Aging kind="payable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
       { id: "new-invoice", label: "New invoice", title: "New invoice", icon: "plus",
@@ -559,10 +575,11 @@ export default function Page() {
     ],
   };
   return <>
-    <AttioFramework model={model} initialPage="object:journals" actions={{
+    <AttioFramework model={model} initialPage={initialPage} actions={{
       recordAction: async (object, id, action) => {
         if (object !== "journals" || action !== "custom:post") return false;
-        await load("post", { id });
+        const journal = visibleJournals.find(entry => entry.id === id);
+        await load("post", journal?.is_invoice ? { id, revision: journal.revision } : { id });
         await refresh();
         return true;
       },
