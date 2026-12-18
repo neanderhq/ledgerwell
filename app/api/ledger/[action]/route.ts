@@ -3,7 +3,7 @@ import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setu
 import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewStatement, reconcile, statementDetails, updateMatch } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
-import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
+import { createOpenItem, listInvoiceDrafts, listOpenItems, recordAchBatch, recordSettlement, updateInvoiceDraft } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
@@ -23,7 +23,7 @@ async function handle(read: () => Promise<Response>) {
   try {
     return await read();
   } catch (error) {
-    if (error instanceof Problem) return response({ message: error.message }, error.status);
+    if (error instanceof Problem) return response({ message: error.message, code: error.code }, error.status);
     console.error("Ledger request failed", error instanceof Error ? error.name : "RequestError");
     return response({ message: "The request could not be completed. Try again." }, 500);
   }
@@ -77,6 +77,7 @@ export function GET(request: Request, context: Context) {
     }
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
     if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
+    if (action === "invoice-drafts") return response(await listInvoiceDrafts(member));
     if (action === "batch-detail") return response(await batchDetail(member, new URL(request.url).searchParams.get("id")));
     if (action === "attachments") return response(await listAttachments(member,new URL(request.url).searchParams.get("journal")));
     if (action === "journal-batches") return response(await listBatches(member));
@@ -158,6 +159,7 @@ export function POST(request: Request, context: Context) {
     const member = await signedIn();
     if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     if (action === "open-item") return response(await createOpenItem(member, body), 201);
+    if (action === "invoice-draft-update") return response(await updateInvoiceDraft(member, body));
     if (action === "batch-ach") return response(await recordAchBatch(member, body), 201);
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
@@ -175,7 +177,7 @@ export function POST(request: Request, context: Context) {
     if (action === "member") return response(await inviteMember(member, body, expected), 201);
     if (action === "member-invitation-cancel") return response(await cancelInvitation(member, body));
     if (action === "draft") return response(await draft(member, body), 201);
-    if (action === "post") return response(await post(member, body.id));
+    if (action === "post") return response(await post(member, body.id, body.revision));
     if (action === "reject") return response(await reject(member, body.id));
     if (action === "reverse") return response(await reverse(member, body), 201);
     if (action === "lock") return response(await lockPeriod(member, body.date));

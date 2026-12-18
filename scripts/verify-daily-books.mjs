@@ -5,8 +5,8 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney } from "../.neander/certify-browser.mjs";
+import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport, checkInvoiceDraftCorrection } from "../.neander/certify.mjs";
+import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney, invoiceDraftJourney } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -669,6 +669,24 @@ try {
       `Manual journal at ${viewport.width}px`, preparer.cookie, reviewer.cookie);
   }
   console.log("Manual journal validation, running totals, saved debit and credit columns, and separate reviewer posting passed at desktop and phone widths.");
+  const corrected = await invoiceDraftJourney(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(name);
+  }, browser => checkInvoiceDraftCorrection(call, { preparer, reviewer }, browser), preparer.cookie, reviewer.cookie);
+  const invoiceDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await invoiceDb.connect();
+  try {
+    const { rows } = await invoiceDb.query(
+      "select action,actor from audit_events where workspace_id=$1 and target=$2 order by id", [workspaceId, corrected]);
+    assert.deepEqual(rows, [
+      { action: "journal.drafted", actor: preparerId },
+      { action: "invoice.draft_updated", actor: preparerId },
+      { action: "journal.posted", actor: reviewerId },
+    ]);
+  } finally {
+    await invoiceDb.end();
+  }
+  console.log("Invoice draft correction retained its creation audit, recorded one correction, and preserved separate posting.");
 } finally {
   await manualBrowser.close();
 }

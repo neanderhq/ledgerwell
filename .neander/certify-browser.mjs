@@ -507,7 +507,102 @@ export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanF
   await runJournalCsv({ download, upload, check });
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv }) {
+export async function invoiceDraftJourney(page, check, runInvoiceDraft, preparerCookie, reviewerCookie) {
+  const receivables = "/?view=receivables";
+  const drafts = page.getByRole("region", { name: "Invoice drafts", exact: true });
+  const row = reference => drafts.getByRole("listitem").filter({ has: page.getByText(
+    `${reference} · Fictional Draft Customer`, { exact: true }) });
+  const submit = async (action, button, status) => {
+    const [response] = await Promise.all([page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === new URL(page.url()).origin && url.pathname === "/api/ledger/" + action
+        && response.request().method() === "POST";
+    }), button.click()]);
+    assert.equal(response.status(), status, `POST /api/ledger/${action}`);
+    return response.json();
+  };
+  const select = async (field, option, scope = page) => {
+    await scope.getByRole("combobox", { name: field, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  };
+  return runInvoiceDraft({
+    check,
+    async save(journal, invoice) {
+      await asActor(page, preparerCookie, "/");
+      const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+      const newJournal = page.getByRole("button", { name: "New journal", exact: true });
+      await navigation.or(newJournal).first().waitFor();
+      if (await navigation.isVisible()) await navigation.click();
+      await newJournal.click();
+      await page.getByLabel("Journal date", { exact: true }).fill(journal.date);
+      await page.getByLabel("Memo", { exact: true }).fill(journal.memo);
+      await select("Account 1", "1100 · Accounts receivable");
+      await select("Account 2", "4000 · Service revenue");
+      await page.getByLabel("Debit 1", { exact: true }).fill(invoice.amount);
+      await page.getByLabel("Credit 2", { exact: true }).fill(invoice.amount);
+      const rejection = await submit("draft", page.getByRole("button", { name: "Save draft", exact: true }), 400);
+      assert.equal(rejection.code, "receivables-control-account");
+      await page.getByRole("alert").filter({ hasText: /control account.*Receivables/ }).waitFor();
+      await page.getByRole("link", { name: "Open Receivables", exact: true }).click();
+      await drafts.getByRole("link", { name: "New invoice", exact: true }).click();
+      check("invoice-journal-rejection-explains-and-links-to-receivables", true);
+      for (const [label, value] of [
+        ["Customer", invoice.counterparty], ["Invoice reference", invoice.reference], ["Document date", invoice.date],
+        ["Due date", invoice.due], ["Subtotal before tax (USD)", invoice.amount],
+      ]) await page.getByLabel(label, { exact: true }).fill(value);
+      await select("Department", "Finance");
+      await select("Account", "4000 · Service revenue");
+      await page.getByRole("checkbox", { name: "Record sales tax from billing provider" }).check();
+      for (const [label, value] of [
+        ["Source jurisdiction", invoice.tax.jurisdiction], ["Billing provider reference", invoice.tax.reference],
+        ["Taxable subtotal (USD)", invoice.tax.taxable], ["Tax charged (USD)", invoice.tax.charged],
+      ]) await page.getByLabel(label, { exact: true }).fill(value);
+      const { id } = await submit("open-item", page.getByRole("button", { name: "Save invoice draft", exact: true }), 201);
+      await page.getByRole("link", { name: "Find invoice drafts in Receivables", exact: true }).click();
+      await row(invoice.reference).getByRole("button", { name: "Edit draft " + invoice.reference, exact: true }).waitFor();
+      return id;
+    },
+    async edit(invoice, correction) {
+      await asActor(page, reviewerCookie, receivables);
+      const otherDraft = row(invoice.reference);
+      await otherDraft.getByText("Only the person who created this draft can edit it.", { exact: true }).waitFor();
+      assert.equal(await otherDraft.getByRole("button", { name: /^Edit draft/ }).count(), 0);
+      check("invoice-draft-explains-why-other-reviewer-cannot-edit", true);
+      await asActor(page, preparerCookie, receivables);
+      await row(invoice.reference).getByRole("button", { name: "Edit draft " + invoice.reference, exact: true }).click();
+      const editor = page.getByRole("region", { name: "Edit invoice draft " + invoice.reference, exact: true });
+      assert.equal(await editor.getByLabel("Subtotal before tax (USD)", { exact: true }).inputValue(), invoice.amount);
+      assert.equal(await editor.getByLabel("Tax charged (USD)", { exact: true }).inputValue(), invoice.tax.charged);
+      await editor.getByRole("heading").and(page.locator(":focus")).waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Invoice draft editor fits the viewport");
+      for (const [label, value] of [
+        ["Invoice reference", correction.reference], ["Due date", correction.due], ["Subtotal before tax (USD)", correction.amount],
+        ["Taxable subtotal (USD)", correction.tax.taxable], ["Tax charged (USD)", correction.tax.charged],
+      ]) await editor.getByLabel(label, { exact: true }).fill(value);
+      await submit("invoice-draft-update", editor.getByRole("button", { name: "Save invoice changes", exact: true }), 200);
+      await row(correction.reference).getByRole("button", { name: "Edit draft " + correction.reference, exact: true }).waitFor();
+    },
+    async post(id, correction) {
+      await asActor(page, reviewerCookie, "/#journals/" + id);
+      const details = page.getByRole("region", { name: "Record details" });
+      await details.getByText(`Invoice ${correction.reference} · ${correction.counterparty}`, { exact: true }).waitFor();
+      await details.getByRole("cell", { name: "$45.25", exact: true }).waitFor();
+      await submit("post", details.getByRole("button", { name: "Post journal", exact: true }), 200);
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await details.getByText(/Posted invoice.*billing provider/).waitFor();
+      await asActor(page, preparerCookie, receivables);
+      await page.getByLabel("As of", { exact: true }).fill(correction.due);
+      await page.getByRole("button", { name: "Show aging", exact: true }).click();
+      const posted = page.getByRole("region", { name: "Aging results" }).getByRole("listitem")
+        .filter({ hasText: correction.reference });
+      await posted.getByText(/Posted invoice.*billing provider/).waitFor();
+      await posted.getByRole("button", { name: "Record settlement", exact: true }).waitFor();
+      assert.equal(await row(correction.reference).count(), 0);
+    },
+  });
+}
+
+export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv, runInvoiceDraft }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
@@ -518,5 +613,6 @@ export async function checkHostedPayout({ origin, cookie, reviewerCookie, contro
     await achBatchJourney(page, check, runAch, cookie);
     await journalCsvBrowserJourney(page, check, runJournalCsv);
     await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
+    await invoiceDraftJourney(page, check, runInvoiceDraft, cookie, reviewerCookie);
   });
 }

@@ -13,9 +13,26 @@ type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type Item = {
   id: string; kind: "receivable" | "payable"; counterparty: string; reference: string;
-  due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean;
+  due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean; tax_bearing: boolean;
+};
+type InvoiceDraft = {
+  id: string; counterparty: string; reference: string; date: string; due: string; restriction?: string;
+  edit: {
+    revision: string; account: string; department: string | null; subtotalCents: string;
+    tax: { jurisdiction: string; reference: string; taxableCents: string; chargedCents: string } | null;
+  } | null;
 };
 const today = () => new Date().toISOString().slice(0, 10);
+
+export function postedInvoiceGuidance(taxBearing: boolean) {
+  return taxBearing ? "Posted invoice. Use the billing provider to correct an invoice with sales tax."
+    : "Posted invoice. Use a credit settlement in Receivables to correct an outstanding balance.";
+}
+
+function dollars(cents: string) {
+  const digits = cents.padStart(3, "0");
+  return digits.slice(0, -2) + "." + digits.slice(-2);
+}
 
 export function JournalLink({ id, children }: { id: string; children: ReactNode }) {
   const href = "#journals/" + id;
@@ -26,63 +43,151 @@ export function JournalLink({ id, children }: { id: string; children: ReactNode 
   }}>{children}</a>;
 }
 
-function AccountField({ id, choices }: { id: string; choices: Account[] }) {
+function AccountField({ id, choices, initial }: { id: string; choices: Account[]; initial?: string }) {
   return <div className="grid gap-2">
     <Label htmlFor={id}>Account</Label>
-    <Select name={id} required>
+    <Select name={id} required defaultValue={initial}>
       <SelectTrigger id={id} className="min-h-11 w-full"><SelectValue placeholder="Choose account" /></SelectTrigger>
       <SelectContent>{choices.map(account => <SelectItem key={account.code} value={account.code} className="min-h-11">{account.code} · {account.name}</SelectItem>)}</SelectContent>
     </Select>
   </div>;
 }
 
-export function OpenItemEntry({ kind, accounts, departments, load, refresh }: { kind: Item["kind"]; accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void> }) {
-  const [id, setId] = useState("");
-  const [saved, setSaved] = useState(0);
-  const [includeTax, setIncludeTax] = useState(false);
-  const receivable = kind === "receivable";
-  const document = receivable ? "invoice" : "bill";
-  return <WorkspaceForm key={saved} label={`Save ${document} draft`} onSubmit={async data => {
-    const itemId = id || crypto.randomUUID();
-    setId(itemId);
-    await load("open-item", {
-      ...Object.fromEntries(data), kind, id: itemId,
-      department: data.get("department") === "all" ? null : data.get("department"),
-      reportingVendor: data.get("reporting-vendor") === "on",
-      tax: includeTax ? {
-        jurisdiction: data.get("tax-jurisdiction"), reference: data.get("tax-reference"),
-        taxable: data.get("taxable"), charged: data.get("tax-charged"),
-      } : null,
-    });
-    setId("");
-    setIncludeTax(false);
-    await refresh();
-    setSaved(index => index + 1);
-  }}>
-    {saved > 0 && <p role="status" className="text-sm">Draft saved. It will appear in aging after a reviewer posts the journal.</p>}
-    <Field id="counterparty" label={receivable ? "Customer" : "Supplier"} />
-    <Field id="reference" label={receivable ? "Invoice reference" : "Bill reference"} />
+function openItemFormData(data: FormData) {
+  return {
+    ...Object.fromEntries(data),
+    department: data.get("department") === "all" ? null : data.get("department"),
+    reportingVendor: data.has("reporting-vendor"),
+    tax: data.has("include-tax") ? {
+      jurisdiction: data.get("tax-jurisdiction"), reference: data.get("tax-reference"),
+      taxable: data.get("taxable"), charged: data.get("tax-charged"),
+    } : null,
+  };
+}
+
+function OpenItemFields({ receivable, accounts, departments, draft }: {
+  receivable: boolean; accounts: Account[]; departments: Department[]; draft?: InvoiceDraft;
+}) {
+  const edit = draft?.edit;
+  const tax = edit?.tax;
+  const [includeTax, setIncludeTax] = useState(Boolean(tax));
+  return <>
+    <Field id="counterparty" label={receivable ? "Customer" : "Supplier"} initial={draft?.counterparty} />
+    <Field id="reference" label={receivable ? "Invoice reference" : "Bill reference"} initial={draft?.reference} />
     <div className="grid gap-4 sm:grid-cols-2">
-      <Field id="date" label="Document date" type="date" initial={today()} />
-      <Field id="due" label="Due date" type="date" initial={today()} />
-      <Field id="amount" label={receivable ? "Subtotal before tax (USD)" : "Amount (USD)"} />
-      <DepartmentField id="department" departments={departments} />
-      <AccountField id="account" choices={accounts.filter(row => row.kind === (receivable ? "income" : "expense") && !row.bank_account)} />
+      <Field id="date" label="Document date" type="date" initial={draft?.date ?? today()} />
+      <Field id="due" label="Due date" type="date" initial={draft?.due ?? today()} />
+      <Field id="amount" label={receivable ? "Subtotal before tax (USD)" : "Amount (USD)"} initial={edit ? dollars(edit.subtotalCents) : undefined} />
+      <DepartmentField id="department" departments={departments} initial={edit?.department ?? undefined} />
+      <AccountField id="account" choices={accounts.filter(row => row.kind === (receivable ? "income" : "expense") && !row.bank_account)} initial={edit?.account} />
     </div>
     {receivable ? <>
       <Label htmlFor="include-tax" className="min-h-11 w-fit">
-        <Checkbox id="include-tax" checked={includeTax} onCheckedChange={value => setIncludeTax(value === true)} /> Record sales tax from billing provider
+        <Checkbox id="include-tax" name="include-tax" checked={includeTax} onCheckedChange={value => setIncludeTax(value === true)} /> Record sales tax from billing provider
       </Label>
       {includeTax && <div className="grid gap-4 sm:grid-cols-2">
-        <Field id="tax-jurisdiction" label="Source jurisdiction" />
-        <Field id="tax-reference" label="Billing provider reference" />
-        <Field id="taxable" label="Taxable subtotal (USD)" />
-        <Field id="tax-charged" label="Tax charged (USD)" />
+        <Field id="tax-jurisdiction" label="Source jurisdiction" initial={tax?.jurisdiction} />
+        <Field id="tax-reference" label="Billing provider reference" initial={tax?.reference} />
+        <Field id="taxable" label="Taxable subtotal (USD)" initial={tax ? dollars(tax.taxableCents) : undefined} />
+        <Field id="tax-charged" label="Tax charged (USD)" initial={tax ? dollars(tax.chargedCents) : undefined} />
       </div>}
     </> : <Label htmlFor="reporting-vendor" className="min-h-11 w-fit">
       <Checkbox id="reporting-vendor" name="reporting-vendor" /> Include in contractor payment review
     </Label>}
+  </>;
+}
+
+export function OpenItemEntry({ kind, accounts, departments, load, refresh }: {
+  kind: Item["kind"]; accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void>;
+}) {
+  const [id, setId] = useState("");
+  const [saved, setSaved] = useState(0);
+  const receivable = kind === "receivable";
+  return <WorkspaceForm key={saved} label={receivable ? "Save invoice draft" : "Save bill draft"} onSubmit={async data => {
+    const itemId = id || crypto.randomUUID();
+    setId(itemId);
+    await load("open-item", { ...openItemFormData(data), kind, id: itemId });
+    setId("");
+    await refresh();
+    setSaved(index => index + 1);
+  }}>
+    {saved > 0 && <div>
+      <p role="status" className="text-sm">Draft saved. It will appear in aging after a reviewer posts the journal.</p>
+      {receivable && <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Find invoice drafts in Receivables</a>}
+    </div>}
+    <OpenItemFields receivable={receivable} accounts={accounts} departments={departments} />
   </WorkspaceForm>;
+}
+
+export function InvoiceDrafts({ accounts, departments, load, refresh }: {
+  accounts: Account[]; departments: Department[]; load: Load; refresh: () => Promise<void>;
+}) {
+  const [drafts, setDrafts] = useState<InvoiceDraft[]>();
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState("");
+  const [selected, setSelected] = useState<InvoiceDraft>();
+  const [reload, setReload] = useState(0);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const editor = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    let active = true;
+    void load<InvoiceDraft[]>("invoice-drafts").then(rows => {
+      if (active) setDrafts(rows);
+    }).catch((cause: Error) => {
+      if (active) setError(cause.message);
+    });
+    return () => { active = false; };
+  }, [load, reload]);
+  useEffect(() => {
+    if (selected) editor.current?.focus();
+  }, [selected]);
+
+  function reloadDrafts() {
+    setDrafts(undefined);
+    setError("");
+    setReload(value => value + 1);
+  }
+  function closeEditor() {
+    setSelected(undefined);
+    reloadDrafts();
+    heading.current?.focus();
+  }
+
+  return <section className="grid min-w-0 gap-3" aria-labelledby="invoice-drafts-heading">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 id="invoice-drafts-heading" ref={heading} tabIndex={-1} className="text-lg font-semibold scroll-m-4">Invoice drafts</h2>
+      <a href="?view=new-invoice" className="inline-flex min-h-11 w-fit items-center underline">New invoice</a>
+    </div>
+    {saved && <p role="status" className="text-sm">{saved}</p>}
+    {error ? <div>
+      <p role="alert" className="text-sm text-destructive">{error}</p>
+      <Button variant="outline" className="min-h-11 w-fit" onClick={reloadDrafts}>Retry loading drafts</Button>
+    </div> : !drafts ? <p role="status" className="text-sm">Loading invoice drafts…</p>
+      : !drafts.length ? <p className="text-sm text-muted-foreground">No invoices awaiting review.</p>
+        : <ul className="grid divide-y">{drafts.map(draft => <li key={draft.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+          <div className="min-w-0">
+            <p className="font-medium wrap-anywhere">{draft.reference} · {draft.counterparty}</p>
+            <p className="text-sm text-muted-foreground">Dated {draft.date} · Due {draft.due}</p>
+            {draft.restriction && <p className="text-sm text-muted-foreground">{draft.restriction}</p>}
+          </div>
+          {draft.edit && <Button variant="outline" className="min-h-11" disabled={Boolean(selected)} onClick={() => {
+            setSaved("");
+            setSelected(draft);
+          }}>Edit draft<span className="sr-only"> {draft.reference}</span></Button>}
+        </li>)}</ul>}
+    {selected?.edit && <section className="grid min-w-0 gap-4 border-t pt-4" aria-labelledby="edit-invoice-heading">
+      <h3 id="edit-invoice-heading" ref={editor} tabIndex={-1} className="text-base font-semibold scroll-m-4 wrap-anywhere">Edit invoice draft {selected.reference}</h3>
+      <WorkspaceForm key={selected.id} label="Save invoice changes" onCancel={closeEditor} onSubmit={async data => {
+        const reference = String(data.get("reference")).trim();
+        await load("invoice-draft-update", { ...openItemFormData(data), id: selected.id, revision: selected.edit?.revision });
+        closeEditor();
+        setSaved(`Invoice ${reference} updated. A different reviewer must post it.`);
+        await refresh().catch(() => setSaved(`Invoice ${reference} updated. Reload the workspace to refresh the journal list.`));
+      }}>
+        <OpenItemFields receivable accounts={accounts} departments={departments} draft={selected} />
+      </WorkspaceForm>
+    </section>}
+  </section>;
 }
 
 function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
@@ -186,7 +291,7 @@ export function Aging({ kind, accounts, load, refresh, money }: {
   const [id, setId] = useState("");
   async function read(asOf: string) {
     const all = await load<Item[]>("open-items?date=" + encodeURIComponent(asOf));
-    setRows(all.filter(row => row.kind === kind && (!row.posted || BigInt(row.outstanding_cents) > 0n)));
+    setRows(all.filter(row => row.kind === kind && (row.posted ? BigInt(row.outstanding_cents) > 0n : kind === "payable")));
     setDate(asOf);
   }
   const posted = rows?.filter(row => row.posted);
@@ -207,6 +312,7 @@ export function Aging({ kind, accounts, load, refresh, money }: {
           <div className="min-w-0">
             <p className="font-medium wrap-anywhere">{row.counterparty} · {row.reference}</p>
             <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
+            {kind === "receivable" && row.posted && <p className="text-sm text-muted-foreground">{postedInvoiceGuidance(row.tax_bearing)}</p>}
           </div>
           {row.posted && <Button variant="outline" className="min-h-11" onClick={event => { trigger.current = event.currentTarget; setId(""); setSelected(row); }}>Record settlement</Button>}
         </li>)}</ul>}
@@ -216,7 +322,10 @@ export function Aging({ kind, accounts, load, refresh, money }: {
       <WorkspaceForm key={selected.id} label="Save settlement draft" onSubmit={async data => {
         const settlementId = id || crypto.randomUUID();
         setId(settlementId);
-        await load("settlement", { ...Object.fromEntries(data), kind: mode, item: selected.id, id: settlementId });
+        await load("settlement", {
+          kind: mode, item: selected.id, id: settlementId, date: data.get("settlement-date"),
+          amount: data.get("settlement-amount"), account: data.get("settlement-account"), method: data.get("method"),
+        });
         setId("");
         await Promise.all([refresh(), read(date)]);
         closeSettlement();
@@ -229,9 +338,9 @@ export function Aging({ kind, accounts, load, refresh, money }: {
           </Select>
         </div>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field id="date" label="Settlement date" type="date" initial={today()} />
-          <Field id="amount" label="Amount (USD)" />
-          <AccountField key={mode} id="account" choices={accounts.filter(row => mode === "payment" ? row.bank_account : row.kind === (kind === "receivable" ? "income" : "expense"))} />
+          <Field id="settlement-date" label="Settlement date" type="date" initial={today()} />
+          <Field id="settlement-amount" label="Amount (USD)" />
+          <AccountField key={mode} id="settlement-account" choices={accounts.filter(row => mode === "payment" ? row.bank_account : row.kind === (kind === "receivable" ? "income" : "expense"))} />
         </div>
         {selected.reporting_vendor && mode === "payment" && <div className="grid gap-2">
           <Label htmlFor="method">Payment method</Label>
