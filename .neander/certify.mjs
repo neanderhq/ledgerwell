@@ -181,8 +181,8 @@ export async function manualStatementFixtures(request, { controller, preparer, r
         opening: "0", closing, csv, csvFormat: "debit-negative" };
       assert.match((await request("bank-import-preview", { actor: preparer, status: 400,
         data: { ...input, csv: csv.replace("2027/06/10", "06/10/2027") } })).message, /ambiguous/);
-      assert.match((await request("bank-import-preview", { actor: preparer, status: 409,
-        data: { ...input, closing: "51" } })).message, /do not tie/);
+      assert.match((await request("bank-import-preview", { actor: preparer,
+        data: { ...input, closing: "51" } })).problem, /do not tie/);
       assert.deepEqual(await statements(), [], "Rejected previews left no statement");
     }
     fixtures.push({
@@ -201,6 +201,67 @@ export async function manualStatementFixtures(request, { controller, preparer, r
     });
   }
   return fixtures;
+}
+
+export async function statementExclusionFixture(request, { controller, preparer, reviewer }) {
+  const account = "1054", name = "Fictional duplicate review", opening = "8615.00", closing = "8465.00";
+  const start = "2027-06-01", end = "2027-06-30", date = "2027-06-16";
+  const reason = "Duplicate debit confirmed against the statement";
+  const headers = ["reference", "date", "description", "amount"];
+  const duplicate = ["duplicate-debit", date, "  Fictional debit  ", "-150.00"];
+  const csv = [headers.join(","), ["debit", date, "Fictional debit", "-150.00"].join(","), duplicate.join(",")].join("\n");
+  await request("account", { actor: controller, status: 201, data: { code: account, name, kind: "asset", bankAccount: true } });
+  const input = { id: randomUUID(), account, start, end, opening, closing, csv, csvFormat: "signed" };
+  const preview = data => request("bank-import-preview", { actor: preparer, data });
+  const confirm = (data, status = 201) => request("bank-import", { actor: preparer, data, status });
+  const statements = async () => (await request("statements", { actor: reviewer })).filter(row => row.account_code === account);
+  const original = await preview(input);
+  assert.equal(original.movement, "-30000");
+  assert.equal(original.difference, "-15000");
+  assert.match((await confirm({ ...input, previewHash: original.hash }, 409)).message, /do not tie/);
+
+  const priorId = randomUUID();
+  await confirm({
+    id: priorId, account, start: "2027-05-01", end: "2027-05-31", opening: "8765.00", closing: opening,
+    csv: [headers.join(","), [duplicate[0], "2027-05-16", "Prior statement debit", duplicate[3]].join(",")].join("\n"),
+  });
+  const balancedWithDuplicate = { ...input, closing: "8315.00" };
+  const conflict = await preview(balancedWithDuplicate);
+  assert.equal(conflict.difference, "0");
+  assert.match(conflict.problem, /already present on another statement/);
+  assert.deepEqual(conflict.lines.map(row => [row.row, row.referenceConflict]), [[2, false], [3, true]]);
+  assert.match((await confirm({ ...balancedWithDuplicate, previewHash: conflict.hash }, 409)).message, /already present on another statement/);
+
+  const exclusions = [{ row: 3, reason }];
+  const corrected = await preview({ ...input, exclusions });
+  assert.equal(corrected.difference, "0");
+  assert.equal(corrected.problem, null);
+  assert.match((await confirm({ ...input, exclusions: [{ row: 3, reason: " " }], previewHash: corrected.hash }, 400)).message, /reason/);
+  assert.match((await confirm({ ...input, exclusions, closing: "8466.00", previewHash: corrected.hash }, 409)).message, /do not tie/);
+  assert.match((await confirm({ ...input, exclusions: [{ row: 3, reason: "Changed reason" }], previewHash: corrected.hash }, 409)).message, /preview/i);
+  assert.deepEqual((await statements()).map(row => row.id), [priorId]);
+  async function verifyImport(data, id) {
+    assert.equal((await confirm(data)).id, id, "A retry returns the original import");
+    const rows = (await statements()).filter(row => row.id !== priorId);
+    assert.deepEqual(rows.map(row => [row.id, row.closing_cents, row.unmatched]), [[id, "846500", 1]]);
+    const detail = await request("statement?id=" + id, { actor: reviewer });
+    assert.deepEqual(detail.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [["debit", "-15000", null]]);
+    assert.deepEqual(detail.importExclusions, { headers, rows: [{
+      row: 3, reference: duplicate[0], date, label: duplicate[2].trim(), cents: "-15000", reason, cells: duplicate,
+    }] });
+    const prior = await request("statement?id=" + priorId, { actor: reviewer });
+    assert.deepEqual(prior.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [[duplicate[0], "-15000", null]]);
+    const journals = await request("journals", { actor: reviewer });
+    assert.ok(journals.every(journal => journal.lines.every(line => line.account !== account)), "Import created no journal entries");
+  }
+  return {
+    name, start, end, date, opening, closing, csv, reason, verifyImport,
+    async confirmByApi() {
+      const data = { ...input, exclusions, previewHash: corrected.hash };
+      const { id } = await confirm(data);
+      await verifyImport(data, id);
+    },
+  };
 }
 
 export async function suggestedMatchFixture(request, { controller, preparer, reviewer }) {
@@ -678,17 +739,19 @@ async function certify() {
   const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
   const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
   const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
+  const exclusions = await statementExclusionFixture(request, actors);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv, runInvoiceDraft });
+      controllerCookie: controller.cookie, fixture, statements, exclusions, bankRules, suggestions, runAch, runJournalCsv, runInvoiceDraft });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
   ach ??= await runAch();
   if (!runBrowser) {
+    await exclusions.confirmByApi();
     await runJournalCsv();
     await runInvoiceDraft();
   }
@@ -699,7 +762,9 @@ async function certify() {
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch. A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits." },
+    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch. " +
+      "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits. " +
+      "Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt." },
   }));
 }
 

@@ -5,8 +5,14 @@ import { getAuth } from "firebase-admin/auth";
 import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
-import { checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport, checkInvoiceDraftCorrection, postInvoiceFixture } from "../.neander/certify.mjs";
-import { payoutBrowserJourney, manualJournalJourney, manualStatementJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney, invoiceDraftJourney } from "../.neander/certify-browser.mjs";
+import {
+  checkPayoutAndReceivables, checkSavedReconciliation, manualStatementFixtures, statementExclusionFixture, bankRuleFixtures,
+  suggestedMatchFixture, checkHostedAch, checkJournalCsvImport, checkInvoiceDraftCorrection, postInvoiceFixture,
+} from "../.neander/certify.mjs";
+import {
+  payoutBrowserJourney, manualJournalJourney, manualStatementJourney, statementExclusionJourney, bankRuleJourney,
+  suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney, invoiceDraftJourney,
+} from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -630,16 +636,26 @@ try {
     await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
     console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
   }
+  const exclusions = await statementExclusionFixture(call, { controller, preparer, reviewer });
+  await statementExclusionJourney(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(name);
+  }, exclusions, preparer.cookie, reviewer.cookie);
   const importDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
   await importDb.connect();
   try {
     const { rows } = await importDb.query(`
-      select s.account_code, count(a.id)::int as imports
+      select s.account_code, s.starts_on::text, count(a.id)::int as imports
       from bank_statements s left join audit_events a
         on a.workspace_id=s.workspace_id and a.target=s.id::text and a.action='statement.imported'
-      where s.workspace_id=$1 and s.account_code in ('1024', '2016')
-      group by s.account_code order by s.account_code`, [workspaceId]);
-    assert.deepEqual(rows, [{ account_code: "1024", imports: 1 }, { account_code: "2016", imports: 1 }]);
+      where s.workspace_id=$1 and s.account_code in ('1024', '1054', '2016')
+      group by s.account_code, s.starts_on order by s.account_code, s.starts_on`, [workspaceId]);
+    assert.deepEqual(rows, [
+      { account_code: "1024", starts_on: "2027-06-01", imports: 1 },
+      { account_code: "1054", starts_on: "2027-05-01", imports: 1 },
+      { account_code: "1054", starts_on: "2027-06-01", imports: 1 },
+      { account_code: "2016", starts_on: "2027-06-01", imports: 1 },
+    ]);
   } finally {
     await importDb.end();
   }
