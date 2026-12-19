@@ -676,17 +676,6 @@ async function certify() {
     return status === 204 ? undefined : response.json();
   }
 
-  async function createInbox(actor) {
-    const domains = await mailRequest("/domains");
-    const domain = domains["hydra:member"].find(item => item.isActive && !item.isPrivate)?.domain;
-    assert.ok(domain, "A disposable mail domain is available");
-    actor.email = `ledgerwell-${actor.role}-${suffix}@${domain}`;
-    const body = { address: actor.email, password: randomUUID() + "aD9#" };
-    const account = await mailRequest("/accounts", { body, status: 201 });
-    actor.inboxId = account.id;
-    ({ token: actor.mailToken } = await mailRequest("/token", { body }));
-  }
-
   async function emailLink(actor, entry) {
     if (local) {
       const emulator = process.env.FIREBASE_AUTH_EMULATOR_HOST;
@@ -735,25 +724,26 @@ async function certify() {
   assert.ok(code, "The first publisher received the normal verification link");
   await request("setup", { actor: controller, data: { email: controller.email, code, name: "Northline Systems" }, status: 201 });
   await request("setup", { data: { email: controller.email, code, name: "Another workspace" }, status: 409 });
+  if (!local) {
+    preparer.email = process.env.NEANDER_CERTIFICATION_EDITOR_INBOX;
+    preparer.mailToken = process.env.NEANDER_CERTIFICATION_EDITOR_MAIL_TOKEN;
+    reviewer.email = process.env.NEANDER_CERTIFICATION_REVIEWER_INBOX;
+    reviewer.mailToken = process.env.NEANDER_CERTIFICATION_REVIEWER_MAIL_TOKEN;
+    assert.ok(preparer.email && preparer.mailToken && reviewer.email && reviewer.mailToken,
+      "Require separate run-scoped preparer and reviewer inboxes");
+    assert.equal(new Set([controller.email, preparer.email, reviewer.email]).size, 3);
+  }
   for (const actor of [preparer, reviewer]) {
-    try {
-      if (!local) await createInbox(actor);
-      const data = { email: actor.email, role: actor.role };
-      assert.deepEqual(await request("member", { actor: controller, data, status: 201 }), { invited: true, linkSent: true });
-      const pending = (await request("team", { actor: controller })).find(row => row.email === actor.email);
-      assert.ok(pending?.pending && !pending.active);
-      await request("workspace", { actor, status: 401 });
-      await request("sign-in", { data: { email: actor.email, password: randomUUID() }, status: 401 });
-      const code = await emailLink(actor, "sign-in");
-      assert.ok(code, "The invited member received a sign-in link");
-      await request("redeem-sign-in-link", { actor, data: { email: actor.email, code } });
-      assert.equal((await request("workspace", { actor })).role, actor.role);
-    } finally {
-      if (actor.mailToken && actor.inboxId) {
-        await mailRequest("/accounts/" + encodeURIComponent(actor.inboxId), { token: actor.mailToken, method: "DELETE", status: 204 })
-          .catch(() => console.warn("Could not delete the disposable certification inbox."));
-      }
-    }
+    const data = { email: actor.email, role: actor.role };
+    assert.deepEqual(await request("member", { actor: controller, data, status: 201 }), { invited: true, linkSent: true });
+    const pending = (await request("team", { actor: controller })).find(row => row.email === actor.email);
+    assert.ok(pending?.pending && !pending.active);
+    await request("workspace", { actor, status: 401 });
+    await request("sign-in", { data: { email: actor.email, password: randomUUID() }, status: 401 });
+    const code = await emailLink(actor, "sign-in");
+    assert.ok(code, "The invited member received a sign-in link");
+    await request("redeem-sign-in-link", { actor, data: { email: actor.email, code } });
+    assert.equal((await request("workspace", { actor })).role, actor.role);
   }
 
   const date = "2026-09-15";
