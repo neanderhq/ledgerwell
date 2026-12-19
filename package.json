@@ -10,6 +10,7 @@
     "dev": "next dev --hostname 127.0.0.1",
     "build": "next build && node .neander/prepare-standalone.mjs",
     "start": "node .next/standalone/server.js",
+    "gallery": "pnpm run build && node scripts/capture-gallery.mjs",
     "check": "tsc --noEmit",
     "lint": "eslint .",
     "test": "node --test tests/*.test.mjs",
