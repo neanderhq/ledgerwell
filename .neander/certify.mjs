@@ -661,12 +661,18 @@ async function certify() {
   }
 
   async function mailRequest(path, { token, body, method = body ? "POST" : "GET", status = 200 } = {}) {
-    const response = await fetch(new URL(path, "https://api.mail.tm"), {
+    const send = () => fetch(new URL(path, "https://api.mail.tm"), {
       method, redirect: "error", signal: AbortSignal.timeout(10000),
       headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { "content-type": "application/json" }) },
       ...(body && { body: JSON.stringify(body) }),
     });
-    assert.equal(response.status, status, "Disposable certification inbox request");
+    let response = await send();
+    for (let attempt = 0; method === "GET" && (response.status === 429 || response.status >= 500) && attempt < 3; attempt++) {
+      await response.body?.cancel();
+      await pause(3000 * (attempt + 1));
+      response = await send();
+    }
+    assert.equal(response.status, status, `Disposable certification inbox ${method} ${path.split("/")[1]}`);
     return status === 204 ? undefined : response.json();
   }
 
