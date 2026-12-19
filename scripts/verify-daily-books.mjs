@@ -74,6 +74,9 @@ async function invite(actor, role = actor.role, department) {
 
 await call("send-setup-link", { data: { email: controller.email } });
 await call("setup", { actor: controller, data: { email: controller.email, code: await emailCode(controller.email), name: "Northline Systems" }, status: 201 });
+const claimedWorkspace = await call("workspace", { actor: controller });
+assert.equal(claimedWorkspace.role, "controller");
+assert.equal(claimedWorkspace.email, controller.email);
 await invite(preparer);
 await redeem(preparer);
 
