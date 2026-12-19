@@ -3,6 +3,7 @@ import { chromium } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { waitForJournals } from "./ledger-browser-journey.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const email = process.env.LEDGERWELL_TEST_EMAIL;
@@ -42,7 +43,7 @@ try {
     await page.goto(origin + "/?" + new URLSearchParams({ entry: "sign-in", oobCode: code }));
     await page.getByLabel("Email").fill(email);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await page.getByText("All Journals", { exact: true }).first().waitFor();
+    await waitForJournals(page);
     await audit("journals");
     await page.screenshot({ path: resolve(evidence, `journals-${width}.png`) });
     if (width > 768) {
