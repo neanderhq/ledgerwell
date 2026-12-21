@@ -223,7 +223,7 @@ export async function lockPeriod(member: Member, input: unknown) {
       [member.workspace_id, date]);
     if (drafts.rowCount) throw new Problem(409, "Resolve the outstanding journals before closing this period.");
     const openStatements = await client.query(
-      "select 1 from bank_statements where workspace_id=$1 and ends_on <= $2 and reconciled_at is null limit 1",
+      "select 1 from bank_statements where workspace_id=$1 and ends_on <= $2 and reconciled_at is null and voided_at is null limit 1",
       [member.workspace_id, date]);
     if (openStatements.rowCount) throw new Problem(409, "Reconcile outstanding statements before closing this period.");
     await client.query("update workspaces set locked_through=$2 where id=$1", [member.workspace_id, date]);
