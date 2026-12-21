@@ -1,6 +1,10 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,10 +22,13 @@ type BankLine = {
   reference: string; bank_date: string; description: string; amount_cents: string;
   journal_id: string | null; memo: string | null; payout_sources: PayoutSource[];
 };
-type StatementDetails = { lines: BankLine[]; matchRevision: number; importExclusions: ImportExclusions | null };
+type StatementDetails = {
+  lines: BankLine[]; matchRevision: number; importExclusions: ImportExclusions | null;
+  voidedAt: string | null; voidReason: string | null;
+};
 export type Statement = {
   id: string; name: string; starts_on: string; ends_on: string; unmatched: number;
-  opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null;
+  opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null; voided_at: string | null;
 };
 
 const sampleStatement = "reference,date,description,amount\r\nexample-deposit,2027-01-05,Fictional deposit,20.00\r\nexample-fee,2027-01-12,Fictional fee,-5.00\r\n";
@@ -241,6 +248,9 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
   const [details, setDetails] = useState<StatementDetails>();
   const lines = details?.lines;
   const importExclusions = details?.importExclusions;
+  const voided = Boolean(details?.voidedAt || statement.voided_at);
+  const isOpen = !voided && !statement.reconciled_at;
+  const status = useRef<HTMLParagraphElement>(null);
   const [reviewLine, setReviewLine] = useState<{ reference: string; mode: "single" | "payout" }>();
   const [page, setPage] = useState(0);
   const [error, setError] = useState("");
@@ -263,12 +273,15 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
   }
   const start = page * 25;
   return <div className="grid gap-5">
-    <p className="text-sm text-muted-foreground">{statement.starts_on} to {statement.ends_on} · {statement.reconciled_at ? "Reconciled" : "Open statement"}</p>
+    <p ref={status} tabIndex={-1} role="status" className="text-sm text-muted-foreground">
+      {statement.starts_on} to {statement.ends_on} · {voided ? "Voided" : statement.reconciled_at ? "Reconciled" : "Open statement"}
+    </p>
     <dl className="grid gap-2 sm:grid-cols-3">
       <div><dt className="text-sm text-muted-foreground">Opening balance</dt><dd>{money(statement.opening_cents)}</dd></div>
       <div><dt className="text-sm text-muted-foreground">Closing balance</dt><dd>{money(statement.closing_cents)}</dd></div>
-      <div><dt className="text-sm text-muted-foreground">Unmatched</dt><dd>{statement.unmatched}</dd></div>
+      {!voided && <div><dt className="text-sm text-muted-foreground">Unmatched</dt><dd>{statement.unmatched}</dd></div>}
     </dl>
+    {voided && details?.voidReason && <p className="text-sm wrap-anywhere">Void reason · {details.voidReason}</p>}
     {importExclusions && <section aria-label="Import receipt" className="grid gap-2">
       <h3 className="font-semibold">Excluded import rows</h3>
       <ul className="grid divide-y rounded-md border">
@@ -288,7 +301,7 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
         </li>)}
       </ul>
     </section>}
-    {lines && !statement.reconciled_at && <>
+    {lines && isOpen && <>
       <p className="text-sm">Unmatched transaction total {money(String(lines.filter(line => !line.journal_id)
         .reduce((sum, line) => sum + BigInt(line.amount_cents), 0n)))}</p>
       <SuggestedMatches statement={statement.id} matchRevision={details.matchRevision} load={load} money={money}
@@ -302,8 +315,8 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       {lines?.slice(start, start + 25).map(line => <li key={line.reference} className="grid gap-3 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div><p className="font-medium">{line.description}</p><p className="text-sm text-muted-foreground">{line.bank_date} · {money(line.amount_cents)}</p></div>
-          {line.journal_id ? <p className="text-sm">Matched · {line.payout_sources.length ?
-            <a className="underline" href={"#journals/" + line.journal_id}>{line.memo}</a> : line.memo}</p> :
+          {line.journal_id ? <p className="text-sm">{voided ? "Previously matched" : "Matched"} · {line.payout_sources.length ?
+            <a className="underline" href={"#journals/" + line.journal_id}>{line.memo}</a> : line.memo}</p> : isOpen &&
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" className="min-h-11" onClick={() => void select(line, "single")} disabled={Boolean(statement.reconciled_at)}>Find match</Button>
               {BigInt(line.amount_cents) > 0n && <Button type="button" variant="outline" className="min-h-11"
@@ -319,11 +332,11 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
             </li>)}
           </ul>
         </>}
-        {!statement.reconciled_at && line.journal_id && <WorkspaceForm label="Clear match" onSubmit={async () => {
+        {isOpen && line.journal_id && <WorkspaceForm label="Clear match" onSubmit={async () => {
           await load("bank-match", { id: statement.id, reference: line.reference, journal: null, matchRevision: details?.matchRevision });
           await Promise.all([read(), refresh()]);
         }} />}
-        {!line.journal_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" && options?.reference === line.reference && (options.choices.length ? <WorkspaceForm label="Match transaction" onSubmit={async data => {
+        {isOpen && !line.journal_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" && options?.reference === line.reference && (options.choices.length ? <WorkspaceForm label="Match transaction" onSubmit={async data => {
           const choice = options.choices.find(option => `${option.id}:${option.line_no}` === data.get("match-choice"));
           if (!choice) throw new Error("Select a posted journal line.");
           await load("bank-match", { id: statement.id, reference: line.reference, journal: choice.id, line: choice.line_no, matchRevision: details?.matchRevision });
@@ -338,14 +351,14 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
             </Select>
           </div>
         </WorkspaceForm> : <p className="text-sm text-muted-foreground">No available posted lines have this amount.</p>)}
-        {!line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
+        {isOpen && !line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
           options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
             statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}
             load={load} money={money} saved={async () => {
               setReviewLine(undefined);
               await Promise.all([read(), refresh()]);
             }} />}
-        {reviewLine?.reference === line.reference && !options && !error &&
+        {isOpen && reviewLine?.reference === line.reference && !options && !error &&
           <p role="status" className="text-sm text-muted-foreground">Loading posted journal lines…</p>}
       </li>)}
     </ul>
@@ -355,11 +368,75 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       <Button type="button" variant="outline" className="min-h-11" onClick={() => setPage(page + 1)} disabled={start + 25 >= lines.length}>Next</Button>
     </div>}
     {canReadReport && statement.reconciled_at && <SavedReport key={statement.id} id={statement.id} load={load} money={money} />}
-    {canReview && !statement.reconciled_at && details && <WorkspaceForm label="Reconcile statement" onSuccess="Statement reconciled." onSubmit={async () => {
-      await load("bank-reconcile", { id: statement.id, matchRevision: details.matchRevision });
-      await refresh();
-    }} />}
+    {canReview && isOpen && details && <>
+      <WorkspaceForm label="Reconcile statement" onSuccess="Statement reconciled." onSubmit={async () => {
+        await load("bank-reconcile", { id: statement.id, matchRevision: details.matchRevision });
+        await refresh();
+      }} />
+      <VoidStatement onSubmit={async reason => {
+        await load("bank-void", { id: statement.id, matchRevision: details.matchRevision, reason });
+        await Promise.all([read(), refresh()]);
+      }} focusStatus={() => status.current?.focus()} />
+    </>}
   </div>;
+}
+
+function VoidStatement({ onSubmit, focusStatus }: { onSubmit: (reason: FormDataEntryValue | null) => Promise<void>; focusStatus: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const saved = useRef(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    const reason = new FormData(event.currentTarget).get("void-reason");
+    setPending(true);
+    setError("");
+    try {
+      saved.current = true;
+      await onSubmit(reason);
+      setOpen(false);
+    } catch (cause) {
+      saved.current = false;
+      setError(cause instanceof Error ? cause.message : "The statement could not be voided.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <AlertDialog open={open} onOpenChange={next => {
+    if (pending) return;
+    setError("");
+    setOpen(next);
+  }}>
+    <AlertDialogTrigger asChild><Button type="button" variant="outline" className="w-fit min-h-11">Void statement</Button></AlertDialogTrigger>
+    <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto motion-reduce:animate-none"
+      onEscapeKeyDown={event => { if (pending) event.preventDefault(); }}
+      onCloseAutoFocus={event => {
+        if (!saved.current) return;
+        event.preventDefault();
+        focusStatus();
+      }}>
+      <AlertDialogHeader>
+        <AlertDialogTitle>Void this statement?</AlertDialogTitle>
+        <AlertDialogDescription>
+          The statement and its matches will stay in history. Voiding releases the matches and lets you import a corrected statement.
+        </AlertDialogDescription>
+      </AlertDialogHeader>
+      <form className="grid gap-4" onSubmit={submit}>
+        <div className="grid gap-2">
+          <Label htmlFor="void-reason">Reason for voiding</Label>
+          <Input id="void-reason" name="void-reason" required maxLength={200} disabled={pending} className="min-h-11" />
+        </div>
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending} className="min-h-11">Cancel</AlertDialogCancel>
+          <Button type="submit" variant="destructive" disabled={pending} className="min-h-11">{pending ? "Voiding…" : "Confirm void"}</Button>
+        </AlertDialogFooter>
+      </form>
+    </AlertDialogContent>
+  </AlertDialog>;
 }
 
 function SuggestedMatches({ statement, matchRevision, load, money, readStatement, refresh }: {
