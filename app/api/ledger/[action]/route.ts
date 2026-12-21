@@ -1,6 +1,6 @@
 import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
 import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signInWithLink, signOut } from "@/server/auth";
-import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewStatement, reconcile, statementDetails, updateMatch } from "@/server/banking";
+import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewStatement, reconcile, statementDetails, updateMatch, voidStatement } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listInvoiceDrafts, listOpenItems, recordAchBatch, recordSettlement, updateInvoiceDraft } from "@/server/open-items";
@@ -173,6 +173,7 @@ export function POST(request: Request, context: Context) {
     if (action === "bank-match-confirm") return response(await confirmMatches(member, body));
     if (action === "bank-rule-match") return response(await updateMatch(member, body, true));
     if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
+    if (action === "bank-void") return response(await voidStatement(member, body));
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "store-location") return response(await addStoreLocation(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);

@@ -513,7 +513,8 @@ export default function Page() {
       ],
       records: statements.map(statement => ({
         id: statement.id, name: `${statement.name} · ${statement.starts_on} to ${statement.ends_on}`,
-        fields: { start: statement.starts_on, end: statement.ends_on, unmatched: String(statement.unmatched), status: statement.reconciled_at ? "Reconciled" : "Open" },
+        fields: { start: statement.starts_on, end: statement.ends_on, unmatched: statement.voided_at ? "—" : String(statement.unmatched),
+          status: statement.voided_at ? "Voided" : statement.reconciled_at ? "Reconciled" : "Open" },
         recordPage: {
           tabs: [{ id: "overview", label: "Transactions", icon: "note" }],
           sections: [{ id: "reconcile", title: "Statement reconciliation", content: <StatementPanel key={statement.id}
