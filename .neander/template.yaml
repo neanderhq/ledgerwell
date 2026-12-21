@@ -1,6 +1,6 @@
 contract_version: 1
 id: ledgerwell
-title: Ledgerwell
+title: Accounts
 description: |
   Track invoices, bills and statement reconciliation in a shared accounting workspace.
   Review imported journals, close periods and export company financial statements.

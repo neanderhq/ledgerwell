@@ -1,6 +1,6 @@
 {
   "slug": "ledgerwell",
-  "name": "Ledgerwell",
+  "name": "Accounts",
   "lifecycle": "in_development",
   "initialRepositoryVisibility": "private",
   "deliveryAccepted": true,
