@@ -598,7 +598,19 @@ await checkPayoutAndReceivables(call, { controller, preparer, reviewer }, async 
 });
 console.log("Single invoice receipt and grouped card payout, source links, replay, undo, one-to-one matching, and $75 allocated receivables trace passed.");
 
-const close = await checkSavedReconciliation(call, { controller, preparer, reviewer });
+const close = await checkSavedReconciliation(call, { controller, preparer, reviewer }, async id => {
+  const auditDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await auditDb.connect();
+  try {
+    const { rowCount } = await auditDb.query(
+      "select 1 from audit_events where workspace_id=$1 and target=$2 and action='statement.reconciled'",
+      [workspaceId, id],
+    );
+    assert.equal(rowCount, 0, "A discrepancy must leave no reconciliation audit event");
+  } finally {
+    await auditDb.end();
+  }
+});
 const exportResponse = await fetch(origin + "/api/ledger/reconciliation-export?id=" + close.first, {
   headers: { cookie: reviewer.cookie }, signal: AbortSignal.timeout(5000),
 });
@@ -631,7 +643,7 @@ try {
 } finally {
   await closeBrowser.close();
 }
-console.log("Saved close, next-period clearing, private export and as-of journal drill-down passed.");
+console.log("Reconciliation discrepancy blocked without a saved report or audit event. Saved close, next-period clearing, private export and as-of journal drill-down passed.");
 
 const manualFixtures = await manualStatementFixtures(call, { controller, preparer, reviewer });
 const manualPhone = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE === "iphone-webkit";
