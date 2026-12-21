@@ -637,7 +637,9 @@ const manualFixtures = await manualStatementFixtures(call, { controller, prepare
 const manualPhone = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE === "iphone-webkit";
 const manualBrowser = await (manualPhone ? webkit : chromium).launch();
 try {
-  const page = await manualBrowser.newPage({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  // Axe opens a second page in this context during the store location scans.
+  const context = await manualBrowser.newContext({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  const page = await context.newPage();
   await page.goto("/");
   for (const fixture of manualFixtures) {
     await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
