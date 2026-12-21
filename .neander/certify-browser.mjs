@@ -9,7 +9,7 @@ export async function payoutBrowserJourney(page, check, { statement, first, seco
   const statementRoute = "/#statements/" + statement;
   await page.goto(statementRoute);
   const row = page.getByRole("listitem").filter({ has: page.getByText("Processor settlement", { exact: true }) });
-  await row.getByRole("button", { name: "Group card payout" }).click();
+  await row.getByRole("button", { name: "Group card processor payout", exact: true }).click();
   await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
   await page.getByRole("option", { name: /Settled card payout/ }).click();
   for (const name of ["First card sale", "Different card sale", "Card processing fee"]) {
@@ -96,7 +96,7 @@ export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, 
       const row = page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem")
         .filter({ has: page.getByText("Single invoice payout", { exact: true }) });
       await row.waitFor();
-      await row.getByRole("button", { name: "Group card payout" }).click();
+      await row.getByRole("button", { name: "Group card processor payout", exact: true }).click();
       await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
       await page.getByRole("option", { name: /Single receipt net deposit/ }).click();
       await row.getByRole("checkbox", { name: new RegExp("Payment for " + invoice.reference) }).check();
@@ -432,7 +432,8 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await matchStatementLine(page, row("Supported CSV match"), fixture.candidate, fixture.alternate);
   const exception = row("Unposted fee exception");
   await exception.getByRole("button", { name: "Find match" }).click();
-  await exception.getByText("No available posted lines have this amount.").waitFor();
+  await exception.getByRole("status").filter({ hasText: "No available posted lines have this amount." })
+    .filter({ hasText: "A reviewer must post drafts before matching." }).waitFor();
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
@@ -630,8 +631,51 @@ async function saveAchDraft(page, fixture, preparerCookie) {
   return (await link.getAttribute("href")).split("/").at(-1);
 }
 
-export async function achBatchJourney(page, check, runAch, preparerCookie) {
-  const { id, invoices } = await runAch(fixture => saveAchDraft(page, fixture, preparerCookie));
+async function matchAchStatement(page, check, { statement, reference, description, journal, date, memo }, preparerCookie, reviewerCookie) {
+  const route = "/#statements/" + statement;
+  await asActor(page, preparerCookie, route);
+  const row = page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem")
+    .filter({ has: page.getByText(description, { exact: true }) });
+  await row.getByRole("button", { name: "Group card processor payout", exact: true }).waitFor();
+  check("ach-statement-identifies-card-processor-action", true);
+  const origin = new URL(page.url()).origin;
+  const [response] = await Promise.all([page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === origin && url.pathname === "/api/ledger/bank-candidates" && response.request().method() === "GET"
+      && url.searchParams.get("id") === statement && url.searchParams.get("reference") === reference;
+  }), row.getByRole("button", { name: "Find match", exact: true }).click()]);
+  check("ach-find-match-candidate-request-ok", response.ok());
+  assert.equal(response.status(), 200, "GET /api/ledger/bank-candidates");
+  const candidates = await response.json();
+  const hasSingleCandidate = candidates.length === 1 && candidates[0].id === journal;
+  check("ach-find-match-returns-single-posted-cash-line", hasSingleCandidate);
+  assert(hasSingleCandidate, "Find match must return the one posted ACH cash line");
+
+  await row.getByRole("combobox", { name: "Posted journal line", exact: true }).click();
+  const option = page.getByRole("option", { name: `${date} · ${memo}`, exact: true });
+  await option.waitFor();
+  assert.equal(await page.getByRole("option").count(), 1);
+  await option.click();
+  await row.getByRole("button", { name: "Match transaction", exact: true }).click();
+  const matched = row.getByText("Matched · " + memo, { exact: true });
+  await matched.waitFor();
+  await page.reload();
+  await matched.waitFor();
+  check("ach-statement-match-persists-after-reload", true);
+
+  await asActor(page, reviewerCookie, route);
+  await page.getByRole("button", { name: "Reconcile statement", exact: true }).click();
+  await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
+  const difference = page.getByText("Unexplained difference", { exact: true }).locator("..");
+  await difference.getByText("$0.00", { exact: true }).waitFor();
+  check("ach-statement-review-reconciles-at-zero-difference", true);
+}
+
+export async function achBatchJourney(page, check, runAch, preparerCookie, reviewerCookie) {
+  const { id, invoices } = await runAch({
+    saveDraft: fixture => saveAchDraft(page, fixture, preparerCookie),
+    matchAndReconcile: fixture => matchAchStatement(page, check, fixture, preparerCookie, reviewerCookie),
+  });
   await asActor(page, preparerCookie, "/#journals/" + id);
   for (const invoice of invoices) {
     const target = page.getByRole("link", { name: invoice.reference, exact: true });
@@ -855,7 +899,7 @@ export async function checkHostedPayout({
     await statementExclusionJourney(page, check, exclusions, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
-    await achBatchJourney(page, check, runAch, cookie);
+    await achBatchJourney(page, check, runAch, cookie, reviewerCookie);
     await journalCsvBrowserJourney(page, check, runJournalCsv);
     await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
     await invoiceDraftJourney(page, check, runInvoiceDraft, cookie, reviewerCookie);

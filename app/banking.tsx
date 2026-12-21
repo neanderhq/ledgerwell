@@ -320,7 +320,7 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" className="min-h-11" onClick={() => void select(line, "single")} disabled={Boolean(statement.reconciled_at)}>Find match</Button>
               {BigInt(line.amount_cents) > 0n && <Button type="button" variant="outline" className="min-h-11"
-                onClick={() => void select(line, "payout")} disabled={Boolean(statement.reconciled_at)}>Group card payout</Button>}
+                onClick={() => void select(line, "payout")} disabled={Boolean(statement.reconciled_at)}>Group card processor payout</Button>}
             </div>}
         </div>
         {line.payout_sources.length > 0 && <>
@@ -350,7 +350,9 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
               <SelectContent>{options.choices.map(option => <SelectItem key={`${option.id}:${option.line_no}`} value={`${option.id}:${option.line_no}`}>{option.book_date} · {option.memo}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-        </WorkspaceForm> : <p className="text-sm text-muted-foreground">No available posted lines have this amount.</p>)}
+        </WorkspaceForm> : <p role="status" className="text-sm text-muted-foreground">
+          No available posted lines have this amount. Check the journal account and date. A reviewer must post drafts before matching.
+        </p>)}
         {isOpen && !line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
           options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
             statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}

@@ -738,8 +738,10 @@ try {
   } finally {
     await suggestionDb.end();
   }
-  await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
-    save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
+  await achBatchJourney(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(name);
+  }, browser => checkHostedAch(call, { controller, preparer, reviewer }, browser), preparer.cookie, reviewer.cookie);
   for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
     await page.setViewportSize(viewport);
     await manualJournalJourney(page, (name, result) => assert.equal(result, true, name),

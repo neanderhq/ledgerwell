@@ -602,7 +602,7 @@ export async function bankRuleFixtures(request, { controller, preparer, reviewer
   return { accountName, memo, periods, importPeriod, detail, closeFirst, addCompetingJournal, matchOther };
 }
 
-export async function checkHostedAch(request, { controller, preparer, reviewer }, saveInBrowser) {
+export async function checkHostedAch(request, { controller, preparer, reviewer }, browser) {
   const account = "1049", date = "2027-08-12", through = "2027-08-31";
   const name = "Fictional ACH settlements", customer = "Fictional ACH tester customer";
   const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
@@ -620,9 +620,9 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   const allocations = invoices.map(({ item, amount }) => ({ item, amount }));
   const newBatch = { id: randomUUID(), account, date, allocations };
   await create("batch-ach", { ...newBatch, allocations: [{ ...allocations[0], amount: "101.00" }, allocations[1]] }, 409);
-  const id = saveInBrowser ? await saveInBrowser({ date, through, name, customer, invoices }) : newBatch.id;
+  const id = browser ? await browser.saveDraft({ date, through, name, customer, invoices }) : newBatch.id;
   const batch = { ...newBatch, id };
-  if (!saveInBrowser) await create("batch-ach", batch);
+  if (!browser) await create("batch-ach", batch);
   await create("batch-ach", { ...batch, allocations: [...allocations].reverse() });
   await create("batch-ach", { ...batch, id: randomUUID() }, 409);
   await request("post", { actor: preparer, status: 403, data: { id } });
@@ -634,14 +634,20 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   assert.deepEqual(cash.allocations.map(row => row.id).sort(), invoices.map(row => row.item).sort());
 
   const statement = randomUUID();
+  const reference = "cert-ach", description = "Fictional ACH receipt";
   await create("bank-import", { id: statement, account, start: "2027-08-01", end: through,
-    opening: "0.00", closing: "250.00", csv: "reference,date,description,amount\ncert-ach,2027-08-12,Fictional ACH receipt,250.00" });
-  const candidates = await request(`bank-candidates?id=${statement}&reference=cert-ach`, { actor: preparer });
-  assert.equal(candidates.length, 1);
-  assert.equal(candidates[0].id, id);
-  await create("bank-match", { id: statement, reference: "cert-ach", journal: id, line: candidates[0].line_no }, 200);
+    opening: "0.00", closing: "250.00", csv: `reference,date,description,amount\n${reference},${date},${description},250.00` });
+  if (browser) {
+    await browser.matchAndReconcile({ statement, reference, description, journal: id, date, memo: cash.memo });
+  } else {
+    const candidates = await request(`bank-candidates?id=${statement}&reference=${reference}`, { actor: preparer });
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].id, id);
+    await create("bank-match", { id: statement, reference, journal: id, line: candidates[0].line_no }, 200);
+  }
   const matched = await request("statement?id=" + statement, { actor: reviewer });
-  await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: matched.matchRevision } });
+  assert.deepEqual(matched.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [[reference, "25000", id]]);
+  if (!browser) await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: matched.matchRevision } });
   const saved = await request("reconciliation-report?id=" + statement, { actor: reviewer });
   assert.equal(saved.unexplained, "0");
   return { id, invoices };
@@ -965,7 +971,7 @@ async function certify() {
   await checkStatementVoid(request, actors);
   let ach;
   let singleReceipt;
-  const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
+  const runAch = async browser => ach = await checkHostedAch(request, actors, browser);
   const runSingleReceipt = async browser => singleReceipt = await checkSingleReceiptPayout(request, actors, browser);
   const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
   const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
