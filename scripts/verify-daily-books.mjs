@@ -6,7 +6,7 @@ import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
 import {
-  checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, manualStatementFixtures,
+  checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, checkStatementVoid, manualStatementFixtures,
   statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport,
   checkInvoiceDraftCorrection, postInvoiceFixture,
 } from "../.neander/certify.mjs";
@@ -489,7 +489,46 @@ assert.equal(octoberMatches.length,1);
 assert.equal(octoberMatches[0].id,payrollJournals[0].id);
 await create("bank-match", { id: octoberBank.id, reference: "pp-oct-4", journal: octoberMatches[0].id, line: octoberMatches[0].line_no }, 200);
 await approveBank(octoberBank.id, (await readBank(octoberBank.id)).matchRevision);
-await call("lock", { actor: controller, data: { date: oct } });
+const voidedStatement = await checkStatementVoid(call, { controller, preparer, reviewer }, async (id, reason) => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 } });
+    const name = "ledgerwell_session";
+    await context.addCookies([{ name, value: reviewer.cookie.slice(name.length + 1), url: origin }]);
+    const page = await context.newPage();
+    await page.goto("/#statements/" + id);
+    const trigger = page.getByRole("button", { name: "Void statement", exact: true });
+    const dialog = page.getByRole("alertdialog", { name: "Void this statement?" });
+    await trigger.focus();
+    await trigger.press("Enter");
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await trigger.click();
+    await expect(dialog).toBeVisible();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Void confirmation fits on mobile");
+    await dialog.getByLabel("Reason for voiding").fill(reason);
+    await dialog.getByRole("button", { name: "Confirm void" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("status").filter({ hasText: "Voided" })).toBeFocused();
+    await expect(page.getByText("Void reason · " + reason)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Reconcile statement" })).toHaveCount(0);
+  } finally {
+    await browser.close();
+  }
+});
+const voidAudit = new pg.Pool({ connectionString });
+try {
+  const { rows } = await voidAudit.query(
+    "select actor from audit_events where workspace_id=$1 and target=$2 and action='statement.voided'",
+    [workspaceId, voidedStatement],
+  );
+  assert.deepEqual(rows, [{ actor: reviewerId }], "Voiding and retrying records exactly one reviewer audit event");
+} finally {
+  await voidAudit.end();
+}
+console.log("Independent statement void preserved history, released the corrected import and cleared the period close.");
 
 const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });
 assert.equal(october.netIncome, "-3734");
