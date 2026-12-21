@@ -528,7 +528,7 @@ try {
 } finally {
   await voidAudit.end();
 }
-console.log("Independent statement void preserved history, released the corrected import and cleared the period close.");
+console.log("The controller could not void their own import. Independent statement void preserved history, released the corrected import and cleared the period close.");
 
 const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });
 assert.equal(october.netIncome, "-3734");
@@ -635,7 +635,7 @@ await checkPayoutAndReceivables(call, { controller, preparer, reviewer }, async 
     await browser.close();
   }
 });
-console.log("Single invoice receipt and grouped card payout, source links, replay, undo, one-to-one matching, and $75 allocated receivables trace passed.");
+console.log("Single invoice receipt and grouped card payout, source links, replay, undo, grouped void and component reuse, one-to-one matching, and $75 allocated receivables trace passed.");
 
 const close = await checkSavedReconciliation(call, { controller, preparer, reviewer });
 const exportResponse = await fetch(origin + "/api/ledger/reconciliation-export?id=" + close.first, {
