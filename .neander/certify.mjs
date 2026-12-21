@@ -177,7 +177,7 @@ export async function checkSingleReceiptPayout(request, { preparer, reviewer }, 
   return statement;
 }
 
-export async function checkSavedReconciliation(request, { controller, preparer, reviewer }) {
+export async function checkSavedReconciliation(request, { controller, preparer, reviewer }, checkNoApprovalAudit) {
   const cashAccount = "1019";
   await request("account", { actor: controller, data: {
     code: cashAccount, name: "Close report bank", kind: "asset", bankAccount: true,
@@ -190,10 +190,9 @@ export async function checkSavedReconciliation(request, { controller, preparer, 
     await request("post", { actor: reviewer, data: { id } });
     return id;
   };
-  await post("Fictional report opening balance", "2027-03-31", "100.00");
   const deposit = await post("Fictional matched deposit", "2027-04-10", "60.00");
   const check = await post("Fictional check in transit", "2027-04-25", "-20.00");
-  async function close({ start, end, opening, closing, date, description, amount, journal, reference }) {
+  async function matchForClose({ start, end, opening, closing, date, description, amount, journal, reference }) {
     const id = randomUUID();
     await create("bank-import", {
       id, account: cashAccount, start, end, opening, closing,
@@ -202,12 +201,24 @@ export async function checkSavedReconciliation(request, { controller, preparer, 
     await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: 0 }, status: 409 });
     await create("bank-match", { id, reference, journal, line: 1 }, 200);
     const statement = await request("statement?id=" + id, { actor: reviewer });
-    await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: statement.matchRevision } });
-    return id;
+    return { id, matchRevision: statement.matchRevision };
   }
-  const first = await close({ start: "2027-04-01", end: "2027-04-30", opening: "100", closing: "160",
+  const approve = (data, status = 200) => request("bank-reconcile", { actor: reviewer, data, status });
+  const aprilApproval = await matchForClose({ start: "2027-04-01", end: "2027-04-30", opening: "100", closing: "160",
     date: "2027-04-10", description: "Deposit", amount: "60", journal: deposit, reference: "first-deposit" });
-  const read = id => request("reconciliation-report?id=" + id, { actor: reviewer });
+  const first = aprilApproval.id;
+  const read = (id, status = 200) => request("reconciliation-report?id=" + id, { actor: reviewer, status });
+  const statement = async () => (await request("statements", { actor: reviewer })).find(row => row.id === first);
+  assert.equal((await statement()).unmatched, 0, "All bank transactions are matched before approval");
+  const conflict = await approve(aprilApproval, 409);
+  assert.equal(conflict.message, "Resolve the unexplained ledger difference before reconciling.");
+  assert.equal((await statement()).reconciled_at, null, "The discrepancy leaves the statement open");
+  await read(first, 404);
+  await checkNoApprovalAudit?.(first);
+
+  await post("Fictional report opening balance", "2027-03-31", "100.00");
+  await approve(aprilApproval);
+  assert.ok((await statement()).reconciled_at, "The statement closes once the difference is explained");
   const april = await read(first);
   assert.deepEqual([april.statementClose, april.ledgerClose, april.outstandingNet, april.unexplained], ["16000", "14000", "-2000", "0"]);
   assert.equal(april.matched[0].journal_id, deposit);
@@ -215,8 +226,10 @@ export async function checkSavedReconciliation(request, { controller, preparer, 
   await request("reconciliation-report?id=" + first, { actor: preparer, status: 403 });
   await request("reconciliation-export?id=" + first, { status: 401 });
 
-  const second = await close({ start: "2027-05-01", end: "2027-05-31", opening: "160", closing: "140",
+  const mayApproval = await matchForClose({ start: "2027-05-01", end: "2027-05-31", opening: "160", closing: "140",
     date: "2027-05-04", description: "Check cleared", amount: "-20", journal: check, reference: "later-check" });
+  await approve(mayApproval);
+  const second = mayApproval.id;
   const may = await read(second);
   assert.equal(may.matched[0].journal_id, check);
   assert.deepEqual([may.statementClose, may.ledgerClose, may.outstandingNet, may.unexplained], ["14000", "14000", "0", "0"]);
@@ -842,6 +855,7 @@ async function certify() {
       `Payout ${payout.statement} tied 100 + 150 - 5 to 245.`,
       `Single-receipt payout ${singleReceipt} tied 2500 - 75 to 2425 with invoice and fee links and no duplicate postings after rematch.`,
       `Invoice ${payout.invoice} tied 300 - 200 - 25 to 75. Close ${close.first} retained the outstanding 20.`,
+      "A fully matched statement with an unexplained difference stayed open without a saved report, then closed after the opening balance posted.",
       `ACH ${ach.id} recorded one 250 cash entry with two invoice links.`,
       "The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch.",
       "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits.",
