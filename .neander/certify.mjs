@@ -11,6 +11,72 @@ export async function postInvoiceFixture(request, reviewer, id) {
   return request("post", { actor: reviewer, data: { id, revision: journal.revision } });
 }
 
+export async function checkStoreLocations(request, { controller, preparer, reviewer }, browser) {
+  const date = "2028-02-02";
+  const reportQuery = `financial-statements?from=${date}&through=${date}`;
+  const read = (action, status = 200) => request(action, { actor: reviewer, status });
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const sales = [
+    { name: "Fictional Harbor Store", memo: "Harbor store card sales", amount: "100.00", cents: "10000" },
+    { name: "Fictional Hill Store", memo: "Hill store card sales", amount: "150.00", cents: "15000" },
+  ];
+  const saleDraft = (memo, location, amount) => ({ id: randomUUID(), date, memo, location, lines: [
+    { account: "1150", amount }, { account: "4000", amount: "-" + amount, department: "FIN" },
+  ] });
+  const departments = await read("departments");
+  await create("store-location", { name: "Preparer cannot create a store" }, 403);
+  await request("store-location", { actor: reviewer, data: { name: "Reviewer cannot create a store" }, status: 403 });
+  await request("store-locations", { status: 401 });
+  const locations = [];
+  for (const sale of sales) {
+    locations.push(browser ? await browser.addLocation(sale.name)
+      : await request("store-location", { actor: controller, data: { name: sale.name }, status: 201 }));
+  }
+  assert.deepEqual(await read("store-locations"), locations);
+  assert.deepEqual(await read("departments"), departments, "Locations do not change the department taxonomy");
+  const unknown = randomUUID();
+  await create("draft", saleDraft("Unknown store sale", unknown, "99.00"), 400);
+  await read(reportQuery + "&location=" + unknown, 404);
+  const untagged = saleDraft("Untagged card sales", undefined, "25.00");
+  await create("draft", untagged);
+  await request("post", { actor: reviewer, data: { id: untagged.id } });
+  assert.equal((await read("journal?id=" + untagged.id)).location, null);
+  const journals = [];
+  for (const [index, sale] of sales.entries()) {
+    const location = locations[index];
+    const draft = saleDraft(sale.memo, location.id, sale.amount);
+    const id = browser ? await browser.save({ ...sale, date }) : (await create("draft", draft)).id;
+    await create("draft", { ...draft, id });
+    await create("draft", { ...draft, id, location: locations[1 - index].id }, 409);
+    assert.equal((await read("journal?id=" + id)).location, location.id);
+    await create("post", { id }, 403);
+    assert.equal((await read(reportQuery + "&location=" + location.id)).netIncome, "0", "Drafts are excluded from location reports");
+    if (browser) await browser.post(id, sale);
+    else await request("post", { actor: reviewer, data: { id } });
+    const posted = await read("journal?id=" + id);
+    assert.ok(posted.posted_at);
+    assert.equal(posted.location, location.id);
+    journals.push(id);
+  }
+  for (const [index, sale] of sales.entries()) {
+    const location = locations[index];
+    const report = await read(reportQuery + "&location=" + location.id);
+    assert.deepEqual(report.location, location);
+    assert.equal(report.balanceSheet, null);
+    assert.equal(report.netIncome, sale.cents);
+    assert.equal((await read(reportQuery + "&department=FIN&location=" + location.id)).netIncome, sale.cents);
+    assert.equal((await read(reportQuery + "&department=SAL&location=" + location.id)).netIncome, "0");
+    await browser?.report(sale, date);
+  }
+  assert.equal((await read(reportQuery)).netIncome, "27500", "Company-wide statements include both stores and untagged sales");
+  const reversal = { id: randomUUID(), source: journals[0], date: "2028-02-03" };
+  await create("reverse", reversal);
+  await request("post", { actor: reviewer, data: { id: reversal.id } });
+  assert.equal((await read("journal?id=" + reversal.id)).location, locations[0].id);
+  assert.equal((await read(`financial-statements?from=${date}&through=${reversal.date}&location=${locations[0].id}`)).netIncome, "0");
+  return { locations, reportQuery, foreignDraft: untagged, date };
+}
+
 export async function checkStatementVoid(request, { controller, preparer, reviewer }, reviewBrowser) {
   const date = "2026-10-31";
   const account = "1057";
@@ -903,6 +969,7 @@ async function certify() {
   const runSingleReceipt = async browser => singleReceipt = await checkSingleReceiptPayout(request, actors, browser);
   const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
   const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
+  const runStoreLocations = browser => checkStoreLocations(request, actors, browser);
   const exclusions = await statementExclusionFixture(request, actors);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
@@ -910,7 +977,7 @@ async function certify() {
     const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({
       origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, controllerCookie: controller.cookie,
-      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft,
+      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft, runStoreLocations,
     });
   }));
 
@@ -921,6 +988,7 @@ async function certify() {
     await exclusions.confirmByApi();
     await runJournalCsv();
     await runInvoiceDraft();
+    await runStoreLocations();
   }
 
   await request("sign-out", { actor: reviewer, data: {} });
@@ -939,6 +1007,7 @@ async function certify() {
       `ACH ${ach.id} recorded one 250 cash entry with two invoice links.`,
       "The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch.",
       "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits.",
+      "Two fictional card-sales journals retained their store locations through independent posting and appeared separately in location-filtered profit and loss. Untagged sales remained valid.",
       "Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt.",
     ].join(" ") },
   }));

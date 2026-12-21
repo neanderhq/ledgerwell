@@ -10,7 +10,7 @@ import { taxReport, vendorReport } from "@/server/jurisdictions/us";
 import { listAttachments } from "@/server/attachments";
 import { db } from "@/server/db";
 import { Problem, uuid } from "@/server/http";
-import { addAccount, addDepartment, draft, entries, lockPeriod, post, reject, reverse, trialBalance } from "@/server/ledger";
+import { addAccount, addDepartment, addStoreLocation, draft, entries, lockPeriod, post, reject, reverse, storeLocations, trialBalance } from "@/server/ledger";
 
 type Context = { params: Promise<{ action: string }> };
 export const dynamic = "force-dynamic";
@@ -48,9 +48,11 @@ export function GET(request: Request, context: Context) {
       if (params.has("department") && params.get("department") !== member.department_code) {
         throw new Problem(403, "This account is assigned to a different department.");
       }
+      if (params.has("location")) throw new Problem(403, "This account can view its department report only.");
       return response(await financialStatements(member,params.get("from"),params.get("through"),member.department_code));
     }
     if (action === "journals") return response(await entries(member));
+    if (action === "store-locations") return response(await storeLocations(member));
     if (action === "journal") {
       const [journal] = await entries(member, uuid(new URL(request.url).searchParams.get("id")));
       if (!journal) throw new Problem(404, "This journal is unavailable.");
@@ -73,7 +75,7 @@ export function GET(request: Request, context: Context) {
     }
     if (action === "financial-statements") {
       const params = new URL(request.url).searchParams;
-      return response(await financialStatements(member, params.get("from"), params.get("through"), params.get("department")));
+      return response(await financialStatements(member, params.get("from"), params.get("through"), params.get("department"), params.get("location")));
     }
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
     if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
@@ -173,6 +175,7 @@ export function POST(request: Request, context: Context) {
     if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
     if (action === "bank-void") return response(await voidStatement(member, body));
     if (action === "department") return response(await addDepartment(member, body), 201);
+    if (action === "store-location") return response(await addStoreLocation(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member-access") return response(await setMemberAccess(member,body));
     if (action === "member") return response(await inviteMember(member, body, expected), 201);

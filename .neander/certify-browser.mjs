@@ -248,6 +248,89 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   check("manual-journal-separate-reviewer-posts", true);
 }
 
+export async function storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie, reviewerCookie }, audit) {
+  async function openPage(cookie, name) {
+    await asActor(page, cookie, "/");
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    const target = page.getByRole("button", { name, exact: true });
+    await navigation.or(target).first().waitFor();
+    if (await navigation.isVisible()) await navigation.click();
+    await target.click();
+  }
+  async function choose(field, option) {
+    await page.getByRole("combobox", { name: field, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  }
+  async function submit(action, label, status, region = page) {
+    const response = page.waitForResponse(reply => {
+      const url = new URL(reply.url());
+      return url.origin === new URL(page.url()).origin && url.pathname === `/api/ledger/${action}` && reply.request().method() === "POST";
+    });
+    await region.getByRole("button", { name: label, exact: true }).click();
+    const reply = await response;
+    assert.equal(reply.status(), status);
+    return reply.json();
+  }
+  async function assertLayout(selector) {
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Store location workflow fits the viewport");
+    await audit?.(page, selector);
+  }
+
+  return runStoreLocations({
+    async addLocation(name) {
+      await openPage(controllerCookie, "New store location");
+      await page.getByLabel("Store location name", { exact: true }).fill(name);
+      const location = await submit("store-location", "Create store location", 201);
+      await page.getByRole("status").filter({ hasText: "Store location created." }).waitFor();
+      await assertLayout("form:has(#name)");
+      check("controller-creates-store-location", true);
+      return location;
+    },
+    async save({ date, memo, name, amount }) {
+      await openPage(preparerCookie, "New journal");
+      await page.getByLabel("Journal date", { exact: true }).fill(date);
+      await page.getByLabel("Memo", { exact: true }).fill(memo);
+      await choose("Store location", name);
+      await choose("Account 1", "1150 · Card clearing");
+      await choose("Account 2", "4000 · Service revenue");
+      await page.locator("#department-1").click();
+      await page.getByRole("option", { name: "Finance", exact: true }).click();
+      await page.getByLabel("Debit 1", { exact: true }).fill(amount);
+      await page.getByLabel("Credit 2", { exact: true }).fill(amount);
+      await assertLayout("form:has(#location)");
+      const { id } = await submit("draft", "Save draft", 201);
+      await page.getByRole("status").filter({ hasText: "Draft saved. Ask a reviewer to post it." }).waitFor();
+      check("preparer-tags-card-sale-draft", true);
+      return id;
+    },
+    async post(id, { memo, name }) {
+      const path = "/#journals/" + id;
+      await asActor(page, reviewerCookie, path);
+      const details = page.getByRole("region", { name: memo + " record panel" });
+      await details.getByText(name, { exact: true }).waitFor();
+      await submit("post", "Post journal", 200, details);
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await page.reload();
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await details.getByText(name, { exact: true }).waitFor();
+      await assertLayout('[aria-label="Record details"]');
+      check("independent-posting-retains-store-location", true);
+    },
+    async report({ name, amount }, date) {
+      await openPage(reviewerCookie, "Financial statements");
+      await page.getByLabel("Period start", { exact: true }).fill(date);
+      await page.getByLabel("Period end", { exact: true }).fill(date);
+      await choose("Store location", name);
+      await page.getByRole("button", { name: "Run statements", exact: true }).click();
+      const report = page.getByRole("region", { name: "Profit and loss", exact: true });
+      await report.getByText(`${name} · ${date} to ${date}`, { exact: true }).waitFor();
+      await report.getByRole("row", { name: /Net income/ }).getByText("$" + amount, { exact: true }).waitFor();
+      await assertLayout('form:has(#location), [aria-label="Profit and loss"]');
+      check("location-filtered-profit-and-loss-matches-card-sales", true);
+    },
+  });
+}
+
 async function openStatementImporter(page, account, preparerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
@@ -761,7 +844,7 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
 
 export async function checkHostedPayout({
   origin, cookie, reviewerCookie, controllerCookie, fixture, statements, exclusions,
-  bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft,
+  bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft, runStoreLocations,
 }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
@@ -776,5 +859,6 @@ export async function checkHostedPayout({
     await journalCsvBrowserJourney(page, check, runJournalCsv);
     await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
     await invoiceDraftJourney(page, check, runInvoiceDraft, cookie, reviewerCookie);
+    await storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie: cookie, reviewerCookie });
   });
 }
