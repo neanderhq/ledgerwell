@@ -6,7 +6,8 @@ import { bookDate, field, Problem, uuid } from "./http";
 export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
 export type Line = { account: string; cents: string; department: string | null };
-export type Entry = { id: string; book_date: string; memo: string; lines: Line[] };
+export type Entry = { id: string; book_date: string; memo: string; lines: Line[]; location?: string | null };
+export type StoreLocation = { id: string; name: string };
 const invoiceJournal = "exists (select 1 from open_items i where (i.workspace_id,i.id)=(j.workspace_id,j.id) and i.kind='receivable')";
 const standaloneJournal = `j.reverses is null
   and not exists (select 1 from journal_batch_items b where b.workspace_id=j.workspace_id and b.journal_id=j.id)
@@ -72,15 +73,16 @@ export async function audit(client: PoolClient, member: Member, action: string, 
 }
 
 export async function insertDraft(client: PoolClient, member: Member, entry: Entry, reverses: string | null = null) {
+  const location = entry.location ?? null;
   const { rows: [prior] } = await client.query(
-    "select book_date::text, memo, created_by, reverses, rejected_at from journals where workspace_id=$1 and id=$2",
+    "select book_date::text, memo, created_by, reverses, rejected_at, location_id from journals where workspace_id=$1 and id=$2",
     [member.workspace_id, entry.id]);
   if (prior) {
     if (prior.rejected_at) throw new Problem(409, "This journal has been rejected.");
     const previous = await client.query(
       `select account_code as account,amount_cents::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no`, [member.workspace_id, entry.id]);
     if (prior.created_by === member.uid && prior.book_date === entry.book_date && prior.memo === entry.memo &&
-      prior.reverses === reverses && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
+      prior.reverses === reverses && prior.location_id === location && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
     throw new Problem(409, "That journal reference is already in use.");
   }
   const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [
@@ -89,9 +91,10 @@ export async function insertDraft(client: PoolClient, member: Member, entry: Ent
   const codes = new Set(accounts.rows.map(row => row.code));
   if (entry.lines.some(line => !codes.has(line.account))) throw new Problem(400, "Select accounts from this workspace.");
   await requireJournalDepartments(client, member, entry.lines);
+  if (location && !await findStoreLocation(member, location, client)) throw new Problem(400, "Select a store location from this workspace.");
   await client.query(
-    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses) values ($1,$2,$3,$4,$5,$6)",
-    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses]);
+    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses,location_id) values ($1,$2,$3,$4,$5,$6,$7)",
+    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses, location]);
   await insertJournalLines(client, member, entry.id, entry.lines);
   await audit(client, member, reverses ? "journal.reversal_drafted" : "journal.drafted", entry.id);
 }
@@ -112,7 +115,8 @@ export async function insertJournalLines(client: PoolClient, member: Member, id:
 }
 
 export async function draft(member: Member, body: Record<string, unknown>) {
-  const entry = { id: uuid(body.id), book_date: bookDate(body.date), memo: field(body.memo, "memo", 180), lines: parseLines(body.lines) };
+  const entry = { id: uuid(body.id), book_date: bookDate(body.date), memo: field(body.memo, "memo", 180),
+    lines: parseLines(body.lines), location: body.location == null ? null : uuid(body.location) };
   if (entry.lines.some(line => line.account === "1100")) {
     throw new Problem(400, "The Accounts Receivable control account is updated by invoices and their settlements. Record customer invoices in Receivables.", "receivables-control-account");
   }
@@ -193,7 +197,7 @@ export async function reverse(member: Member, body: Record<string, unknown>) {
   const date = bookDate(body.date);
   return transaction(async (client) => {
     await requireOpen(client, member, date);
-    const original = await client.query("select book_date::text, memo from journals where workspace_id=$1 and id=$2 and posted_at is not null",
+    const original = await client.query("select book_date::text, memo, location_id from journals where workspace_id=$1 and id=$2 and posted_at is not null",
       [member.workspace_id, source]);
     if (!original.rowCount) throw new Problem(404, "Posted journal unavailable.");
     if (date < original.rows[0].book_date) throw new Problem(400, "The reversal date cannot precede the original journal.");
@@ -206,7 +210,8 @@ export async function reverse(member: Member, body: Record<string, unknown>) {
     const { rows: lines } = await client.query<Line>(
       "select account_code as account,(-amount_cents)::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no",
       [member.workspace_id, source]);
-    await insertDraft(client, member, { id, book_date: date, memo: `Reversal of ${original.rows[0].memo}`.slice(0, 180), lines }, source);
+    await insertDraft(client, member, { id, book_date: date, memo: `Reversal of ${original.rows[0].memo}`.slice(0, 180),
+      lines, location: original.rows[0].location_id }, source);
     return { id };
   });
 }
@@ -234,7 +239,7 @@ export async function lockPeriod(member: Member, input: unknown) {
 
 export async function entries(member: Member, id: string | null = null) {
   const result = await db().query(
-    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,j.revision,
+    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,j.revision,j.location_id as location,
       ${invoiceJournal} as is_invoice,
       exists (select 1 from sales_tax_details t where (t.workspace_id,t.item_id)=(j.workspace_id,j.id)) as tax_bearing,
       (${standaloneJournal}) as standalone,
@@ -247,7 +252,7 @@ export async function entries(member: Member, id: string | null = null) {
            order by book_date desc,created_at desc,id limit 200) j
      join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
      left join journal_batch_items b on b.workspace_id=j.workspace_id and b.journal_id=j.id
-     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.created_at,b.batch_id,j.revision
+     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.created_at,b.batch_id,j.revision,j.location_id
      order by j.book_date desc,j.created_at desc,j.id`, [member.workspace_id, id]);
   return result.rows;
 }
@@ -300,5 +305,31 @@ export async function addDepartment(member: Member, body: Record<string, unknown
     if (!created.rowCount) throw new Problem(409, "This department code already exists.");
     await audit(client, member, "department.added", code);
     return { code };
+  });
+}
+
+export async function storeLocations(member: Member) {
+  const { rows } = await db().query<StoreLocation>(
+    "select id,name from store_locations where workspace_id=$1 order by name,id", [member.workspace_id]);
+  return rows;
+}
+
+export async function findStoreLocation(member: Member, id: string, client: Pick<PoolClient, "query"> = db()) {
+  const { rows: [location] } = await client.query<StoreLocation>(
+    "select id,name from store_locations where workspace_id=$1 and id=$2", [member.workspace_id,id]);
+  return location;
+}
+
+export async function addStoreLocation(member: Member, body: Record<string, unknown>) {
+  if (member.role !== "controller") throw new Problem(403, "Only a controller can add store locations.");
+  const name = field(body.name, "store location name", 100);
+  return transaction(async client => {
+    await requireOpen(client, member);
+    const { rows: [location] } = await client.query<StoreLocation>(
+      "insert into store_locations (workspace_id,name) values ($1,$2) on conflict do nothing returning id,name",
+      [member.workspace_id,name]);
+    if (!location) throw new Problem(409, "This store location already exists.");
+    await audit(client, member, "store_location.added", location.id);
+    return location;
   });
 }

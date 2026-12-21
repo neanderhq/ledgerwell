@@ -6,14 +6,17 @@ import { spreadsheetText } from "./forms";
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { DepartmentField, type Department } from "./departments";
 import { Field, WorkspaceForm } from "./forms";
+import type { StoreLocation } from "@/server/ledger";
+import { StoreLocationField } from "./store-locations";
 
 type Row = { code: string; name: string; kind: string; cents: string };
-type Report = { profitLoss: Row[]; balanceSheet: Row[] | null; department: string | null; start: string; end: string; netIncome: string; totalAssets: string | null; totalLiabilitiesAndEquity: string | null };
+type Report = { profitLoss: Row[]; balanceSheet: Row[] | null; department: string | null; location?: StoreLocation; start: string; end: string; netIncome: string; totalAssets: string | null; totalLiabilitiesAndEquity: string | null };
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 
-export function Statements({ load, money, departments, selectedDepartment }: { load: Load; money: (cents: string) => string; departments: Department[]; selectedDepartment?: string }) {
+export function Statements({ load, money, departments, selectedDepartment, locations = [] }: { load: Load; money: (cents: string) => string; departments: Department[]; selectedDepartment?: string; locations?: StoreLocation[] }) {
   const [report, setReport] = useState<Report>();
-  const scope = report?.department ? departments.find(item => item.code === report.department)?.name ?? report.department : "Company-wide";
+  const departmentName = report?.department ? departments.find(item => item.code === report.department)?.name ?? report.department : null;
+  const scope = [departmentName, report?.location?.name].filter(Boolean).join(" · ") || "Company-wide";
   const today = new Date().toISOString().slice(0, 10);
   function exportReport(rows: Row[], title: string) {
     if (!report) return;
@@ -26,7 +29,8 @@ export function Statements({ load, money, departments, selectedDepartment }: { l
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     link.href = url;
     const dateLabel = title === "balance-sheet" ? report.end : `${report.start}-to-${report.end}`;
-    link.download = `ledgerwell-${title}-${report.department?.toLowerCase() ?? "company"}-${dateLabel}.csv`;
+    const scopeLabel = [report.department?.toLowerCase(), report.location?.id].filter(Boolean).join("-") || "company";
+    link.download = `ledgerwell-${title}-${scopeLabel}-${dateLabel}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   }
@@ -35,6 +39,8 @@ export function Statements({ load, money, departments, selectedDepartment }: { l
       const params = new URLSearchParams({ from: String(data.get("from")), through: String(data.get("through")) });
       const department = selectedDepartment ?? data.get("department");
       if (department && department !== "all") params.set("department",String(department));
+      const location = data.get("location");
+      if (location && location !== "all") params.set("location",String(location));
       setReport(await load<Report>("financial-statements?" + params));
     }}>
       <div className="grid gap-4 sm:grid-cols-2">
@@ -42,6 +48,7 @@ export function Statements({ load, money, departments, selectedDepartment }: { l
         <Field id="through" label="Period end" type="date" initial={today} />
       </div>
       {!selectedDepartment && <DepartmentField id="department" departments={departments} />}
+      {locations.length > 0 && <StoreLocationField locations={locations} allLabel="All store locations" />}
     </WorkspaceForm>
     {report && <>
       <StatementTable title="Profit and loss" subtitle={`${scope} · ${report.start} to ${report.end}`} rows={report.profitLoss}

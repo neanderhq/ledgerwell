@@ -8,12 +8,12 @@ import pg from "pg";
 import {
   checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, manualStatementFixtures,
   statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport,
-  checkInvoiceDraftCorrection, postInvoiceFixture,
+  checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture,
 } from "../.neander/certify.mjs";
 import {
   payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourney,
   statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
-  invoiceDraftJourney,
+  invoiceDraftJourney, storeLocationJourney,
 } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
@@ -711,6 +711,46 @@ try {
     await invoiceDb.end();
   }
   console.log("Invoice draft correction retained its creation audit, recorded one correction, and preserved separate posting.");
+  const { locations, reportQuery, foreignDraft, date } = await storeLocationJourney(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(name);
+  }, browser => checkStoreLocations(call, { controller, preparer, reviewer }, browser), {
+    controllerCookie: controller.cookie, preparerCookie: preparer.cookie, reviewerCookie: reviewer.cookie,
+  }, async (screen, selector) => {
+    const { violations } = await new AxeBuilder({ page: screen }).include(selector)
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+    assert.deepEqual(violations.map(({ id, nodes }) => ({ id, targets: nodes.map(node => node.target) })), []);
+  });
+  const foreignWorkspace = randomUUID();
+  const foreignLocation = randomUUID();
+  const foreignJournal = randomUUID();
+  const isolationDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await isolationDb.connect();
+  try {
+    await isolationDb.query("insert into workspaces (id,name) values ($1,'Fictional other company')", [foreignWorkspace]);
+    await isolationDb.query(`insert into store_locations (workspace_id,id,name)
+      values ($1,$2,'Private store'),($1,$3,'Private store with a shared location ID')`, [foreignWorkspace, foreignLocation, locations[0].id]);
+    await isolationDb.query(`insert into members (workspace_id,uid,email,role)
+      values ($1,'foreign-preparer','foreign-preparer@ledgerwell.example','preparer'),
+        ($1,'foreign-reviewer','foreign-reviewer@ledgerwell.example','reviewer')`, [foreignWorkspace]);
+    await isolationDb.query(`insert into accounts (workspace_id,code,name,kind)
+      values ($1,'1150','Card clearing','asset'),($1,'4000','Service revenue','income')`, [foreignWorkspace]);
+    await isolationDb.query(`insert into journals (workspace_id,id,book_date,memo,created_by,posted_by,posted_at,location_id)
+      values ($1,$2,$3,'Private card sale','foreign-preparer','foreign-reviewer',now(),$4)`, [foreignWorkspace, foreignJournal, date, locations[0].id]);
+    await isolationDb.query(`insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents)
+      values ($1,$2,1,'1150',99900),($1,$2,2,'4000',-99900)`, [foreignWorkspace, foreignJournal]);
+    assert.deepEqual(await call("store-locations", { actor: reviewer }), locations);
+    assert(!(await call("journals", { actor: reviewer })).some(entry => entry.id === foreignJournal));
+    await call("journal?id=" + foreignJournal, { actor: reviewer, status: 404 });
+    await call("draft", { actor: preparer, data: { ...foreignDraft, id: randomUUID(), location: foreignLocation }, status: 400 });
+    await call(reportQuery + "&location=" + foreignLocation, { actor: reviewer, status: 404 });
+    assert.equal((await call(reportQuery + "&location=" + locations[0].id, { actor: reviewer })).netIncome, "10000");
+    await call("store-locations", { actor: departmentReader, status: 403 });
+    await call(reportQuery + "&location=" + locations[0].id, { actor: departmentReader, status: 403 });
+  } finally {
+    await isolationDb.end();
+  }
+  console.log("Store locations and location totals stayed isolated from a second fictional company.");
 } finally {
   await manualBrowser.close();
 }
