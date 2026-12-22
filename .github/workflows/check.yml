@@ -53,6 +53,7 @@ jobs:
           sudo mount --bind "$PWD/tests/fixtures/publisher.cjs" /run/secrets/publisher.cjs
           trap 'sudo umount /run/secrets/publisher.cjs && sudo rm -f /run/secrets/publisher.cjs' EXIT
           printf '%s\n' '{"emulators":{"auth":{"host":"127.0.0.1","port":9099},"ui":{"enabled":false}}}' > "$RUNNER_TEMP/ledgerwell-firebase.json"
+          node scripts/verify-receipt-migration.mjs
           node .neander/migrate.mjs
           npx --yes --package firebase-tools@14.12.0 firebase emulators:exec --non-interactive \
             --config "$RUNNER_TEMP/ledgerwell-firebase.json" --project "$NEANDER_AUTH_PROJECT_ID" --only auth \
