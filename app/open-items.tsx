@@ -39,8 +39,12 @@ export function JournalLink({ id, children }: { id: string; children: ReactNode 
   const href = "#journals/" + id;
   return <a className="inline-flex min-h-11 w-fit max-w-full items-center wrap-anywhere underline" href={href} onClick={event => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || window.location.hash !== href) return;
-    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    event.preventDefault();
+    // Reset the record router before reopening a journal from another view.
+    window.addEventListener("hashchange", () => {
+      requestAnimationFrame(() => { window.location.hash = href; });
+    }, { once: true });
+    window.location.replace("#");
   }}>{children}</a>;
 }
 

@@ -375,21 +375,24 @@ async function saveReviewBill(page, date) {
   await page.getByRole("button", { name: "Save bill draft", exact: true }).click();
   await page.getByText("Draft saved and pending review. Ask a separate reviewer to post the journal.", { exact: true }).waitFor();
   const journal = page.getByRole("link", { name: "Open bill journal", exact: true });
-  const path = "/" + await journal.getAttribute("href");
+  const hash = await journal.getAttribute("href");
+  assert.match(hash, /^#journals\/[0-9a-f-]{36}$/);
   await journal.click();
+  await page.waitForURL(url => url.hash === hash);
   const record = page.getByRole("region", { name: "Record details" });
   await record.getByText(/Ask a separate reviewer/).waitFor();
-  assert.equal(new URL(page.url()).hash, path.slice(1));
   assert.equal(await record.getByRole("button", { name: "Post journal", exact: true }).count(), 0);
   await openWorkspacePage(page, "Payables");
   await page.getByLabel("As of", { exact: true }).fill(date);
   await page.getByRole("button", { name: "Show aging", exact: true }).click();
   const bill = page.getByRole("listitem").filter({ hasText: "REVIEW-HANDOFF" });
   await bill.getByText("Pending review · A separate reviewer must post the journal.").waitFor();
-  await bill.getByRole("link", { name: "Open bill journal", exact: true }).click();
-  await page.getByRole("region", { name: "Record details" }).getByText(/Ask a separate reviewer/).waitFor();
-  assert.equal(new URL(page.url()).hash, path.slice(1));
-  return path;
+  const agingLink = bill.getByRole("link", { name: "Open bill journal", exact: true });
+  assert.equal(await agingLink.getAttribute("href"), hash);
+  await agingLink.click();
+  await page.waitForURL(url => url.hash === hash);
+  await record.getByText(/Ask a separate reviewer/).waitFor();
+  return "/" + hash;
 }
 
 async function saveMatchingJournal(page, fixture, date) {
