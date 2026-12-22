@@ -329,6 +329,126 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   return { statement: corrected.id, cash, invoice: invoice.id, receipt: receipt.id, credit: credit.id };
 }
 
+function assertAgingMatchesReceivables(report) {
+  const outstanding = report.items.filter(item => item.posted)
+    .reduce((total, item) => total + BigInt(item.outstanding_cents), 0n);
+  assert.equal(outstanding.toString(), report.accounts.find(account => account.code === "1100").balance,
+    "Posted aging and the receivables control use the same snapshot");
+}
+
+export async function checkUnappliedReceipts(request, { controller, preparer, reviewer }, {
+  first, second, lockedThrough, saveReceipt, saveAllocation, approveWhileReading,
+} = {}) {
+  const early = first ?? "2026-11-30";
+  const late = second ?? "2026-12-31";
+  const next = new Date(late + "T00:00:00Z");
+  next.setUTCDate(next.getUTCDate() + 1);
+  const exceptionDate = next.toISOString().slice(0, 10);
+  const counterparty = "Fictional Indigo Workshop";
+  const bank = "1050";
+  const read = action => request(action, { actor: reviewer });
+  const report = date => read("receivables-tie-out?date=" + date);
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const post = id => request("post", { actor: reviewer, data: { id } });
+  const baseline = await report(early);
+  const laterBaseline = await report(late);
+  const [ar, control] = baseline.accounts;
+  assert.equal(ar.code, "1100");
+  for (const account of [...baseline.accounts, ...laterBaseline.accounts]) {
+    assert.equal(account.difference, "0");
+    if (!first && !second) assert.equal(account.balance, "0", "The hosted fixture starts with empty controls on these dates.");
+  }
+  await request("account", { actor: controller, data: {
+    code: bank, kind: "asset", name: "Fictional receipts cash", bankAccount: true,
+  }, status: 201 });
+
+  const invoice = { id: randomUUID(), date: early, due: early, counterparty, reference: "INDIGO-120", kind: "receivable",
+    account: "4000", amount: "120.00" };
+  await create("open-item", invoice);
+  await postInvoiceFixture(request, reviewer, invoice.id);
+  const receipt = { id: randomUUID(), date: early, counterparty, reference: "INDIGO-50", account: bank, amount: "50.00" };
+  if (saveReceipt) receipt.id = await saveReceipt(receipt);
+  else await create("customer-receipt", receipt);
+  await create("customer-receipt", receipt);
+  assert.ok(!(await report(early)).receipts.some(row => row.id === receipt.id), "Unreviewed receipts stay out of the tie-out");
+  await request("post", { actor: preparer, data: { id: receipt.id }, status: 403 });
+  await post(receipt.id);
+  if (!lockedThrough) {
+    await request("lock", { actor: controller, data: { date: early } });
+  }
+
+  const assertBalances = async (date, open, unapplied, original) => {
+    const result = await report(date);
+    assert.equal(result.items.find(row => row.id === invoice.id).outstanding_cents, String(open));
+    assertAgingMatchesReceivables(result);
+    assert.equal(result.receipts.find(row => row.id === receipt.id).remaining, String(unapplied));
+    for (const [index, expected] of [[0, open], [1, unapplied]]) {
+      const account = result.accounts[index];
+      assert.equal(BigInt(account.balance) - BigInt(original.accounts[index].balance), BigInt(expected));
+      assert.equal(account.balance, account.ledger);
+      assert.equal(account.difference, "0");
+    }
+    return result;
+  };
+  const before = await assertBalances(early, 12000, 5000, baseline);
+  const approval = await request("workspace", { actor: reviewer });
+  const other = { ...invoice, id: randomUUID(), counterparty: "Other fictional customer", reference: "OTHER-120",
+    date: exceptionDate, due: exceptionDate };
+  const allocation = { id: randomUUID(), receipt: receipt.id, invoice: invoice.id, date: late, amount: "30.00" };
+  assert.match((await create("receipt-allocation", { ...allocation, amount: "51.00" }, 409)).message, /exceeds/);
+  assert.match((await create("receipt-allocation", { ...allocation, date: lockedThrough ?? early }, 409)).message, /locked/);
+  if (saveAllocation) allocation.id = await saveAllocation({ ...allocation, early });
+  else await create("receipt-allocation", allocation);
+  await assertBalances(late, 12000, 5000, laterBaseline);
+  assert.match((await create("receipt-allocation", { ...allocation, id: randomUUID(), amount: "21.00" }, 409)).message, /exceeds/);
+  await request("post", { actor: preparer, data: { id: allocation.id }, status: 403 });
+  const approve = () => post(allocation.id);
+  if (approveWhileReading) {
+    await approveWhileReading(late, approve);
+  } else {
+    const [overlappingReport] = await Promise.all([report(late), approve()]);
+    assertAgingMatchesReceivables(overlappingReport);
+  }
+  await create("receipt-allocation", allocation);
+  await post(allocation.id);
+  await create("receipt-allocation", { ...allocation, amount: "31.00" }, 409);
+  const after = await assertBalances(late, 9000, 2000, laterBaseline);
+  assert.deepEqual(await report(early), before, "The next-period allocation leaves the earlier tie-out unchanged.");
+  const receiptJournal = await read("journal?id=" + receipt.id);
+  assert.deepEqual(receiptJournal.lines.map(line => [line.account, line.cents]), [[bank, "5000"], [control.code, "-5000"]]);
+  assert.equal(receiptJournal.posted_by, approval.uid);
+  const allocationJournal = await read("journal?id=" + allocation.id);
+  assert.deepEqual(allocationJournal.lines.map(line => [line.account, line.cents]), [[control.code, "3000"], [ar.code, "-3000"]]);
+  assert.equal(allocationJournal.posted_by, approval.uid);
+  assert.equal(allocationJournal.receipt_reviewer, approval.email);
+  assert.deepEqual(allocationJournal.receipt_allocation, { receipt: receipt.id, receiptReference: receipt.reference,
+    invoice: invoice.id, invoiceReference: invoice.reference });
+  assert.deepEqual(after.activity.filter(row => row.id === allocation.id).map(row => [row.code,row.expected,row.ledger]),
+    [[ar.code,"-3000","-3000"], [control.code,"-3000","-3000"]].sort(([a],[b]) => a.localeCompare(b)));
+  await create("open-item", other);
+  await postInvoiceFixture(request, reviewer, other.id);
+  assert.match((await create("receipt-allocation", { ...allocation, id: randomUUID(), invoice: other.id, date: exceptionDate }, 400)).message, /same customer/);
+
+  const small = { ...invoice, id: randomUUID(), reference: "INDIGO-10", amount: "10.00", date: exceptionDate, due: exceptionDate };
+  await create("open-item", small);
+  await postInvoiceFixture(request, reviewer, small.id);
+  assert.match((await create("receipt-allocation", {
+    ...allocation, id: randomUUID(), invoice: small.id, date: exceptionDate, amount: "11.00",
+  }, 409)).message, /exceeds/);
+
+  const adjustment = { id: randomUUID(), date: exceptionDate, memo: "Fictional unmatched receipts adjustment",
+    lines: [{ account: bank, amount: "1.00" }, { account: control.code, amount: "-1.00" }] };
+  await create("draft", adjustment);
+  await post(adjustment.id);
+  const unmatched = await report(exceptionDate);
+  assert.equal(unmatched.accounts[1].difference, "-100");
+  assert.deepEqual(unmatched.activity.find(row => row.id === adjustment.id), {
+    id: adjustment.id, date: exceptionDate, memo: adjustment.memo, code: control.code,
+    expected: "0", ledger: "100", difference: "-100", hasExpected: false, hasPosting: true,
+  });
+  return { early, late, exceptionDate, invoice, receipt, allocation, adjustment };
+}
+
 export async function checkSingleReceiptPayout(request, { preparer, reviewer }, { saveReceipt, reviewMatch } = {}) {
   const date = "2027-05-20";
   const through = "2027-05-31";
@@ -806,6 +926,10 @@ export async function checkInvoiceDraftCorrection(request, { preparer, reviewer 
   const postedInvoice = aging.find(row => row.id === id);
   assert.equal(postedInvoice.outstanding_cents, "4525");
   assert.equal(postedInvoice.tax_bearing, true);
+  const tieOut = await request("receivables-tie-out?date=" + correction.due, { actor: reviewer });
+  assert.deepEqual(tieOut.items.find(row => row.id === id), postedInvoice);
+  assertAgingMatchesReceivables(tieOut);
+  check("corrected-invoice-visible-in-receivables-tie-out", true);
   check("corrected-invoice-separately-posted-and-immutable", true);
   return id;
 }
@@ -1051,6 +1175,9 @@ async function certify() {
     ? (await import(browserPath)).checkHostedPayout : undefined;
   const actors = { controller, preparer, reviewer };
   await checkStatementVoid(request, actors);
+  let receipts;
+  const runReceipts = async callbacks => receipts = await checkUnappliedReceipts(request, actors, callbacks);
+
   let ach;
   let opening;
   let singleReceipt;
@@ -1062,6 +1189,7 @@ async function certify() {
   const runStoreLocations = browser => checkStoreLocations(request, actors, browser);
   const exclusions = await statementExclusionFixture(request, actors);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
+    Object.assign(fixture, { runReceipts });
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     const suggestions = await suggestedMatchFixture(request, actors);
@@ -1071,6 +1199,7 @@ async function certify() {
     });
   }));
 
+  receipts ??= await runReceipts();
   const close = await checkSavedReconciliation(request, actors);
   singleReceipt ??= await runSingleReceipt();
   ach ??= await runAch();
@@ -1085,7 +1214,12 @@ async function certify() {
   await request("sign-out", { actor: reviewer, data: {} });
   await request("workspace", { actor: reviewer, status: 401 });
 
-  await writeFile(process.argv[2], JSON.stringify({
+  const receiptEvidence = `As of ${receipts.early} USD 120 open/50 unapplied and ${receipts.late} USD 90 open/20 unapplied tied to ledger. Invoice ${receipts.invoice.id}, receipt ${receipts.receipt.id}, reviewed allocation ${receipts.allocation.id}, unmatched adjustment ${receipts.adjustment.id}.`;
+  const encodeEvidence = ({ database, ...other }) => JSON.stringify({
+    ...other,
+    database: { ...database, reference: database.reference + " " + receiptEvidence },
+  });
+  await writeFile(process.argv[2], encodeEvidence({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
     database: { status: "passed", reference: [
