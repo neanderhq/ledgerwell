@@ -549,6 +549,7 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await verifyOpen(statement.id);
   check(`${fixture.kind}-csv-retry-opens-original-${width}px`, true);
 
+  await asActor(page, preparerCookie, "/");
   const date = "2027-06-16";
   const bill = fixture.kind === "asset" ? await saveReviewBill(page, date) : undefined;
   if (bill) {
