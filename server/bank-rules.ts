@@ -65,7 +65,7 @@ export async function bankRulePreview(member: Member, value: unknown, client?: P
   const { rows: [result] } = await (client ?? db()).query(
     `with statement as (
         select workspace_id,id,ends_on,match_revision from bank_statements
-        where workspace_id=$1 and id=$2 and reconciled_at is null
+        where workspace_id=$1 and id=$2 and reconciled_at is null and voided_at is null
       ), eligible as (
         select s.workspace_id,s.ends_on,sl.reference,sl.bank_date,sl.description,sl.amount_cents,
                sl.account_code,r.name as rule,r.journal_text,r.date_window

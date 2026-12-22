@@ -1,11 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import type { MatchPreview, previewStatement } from "@/server/banking";
+import type { ImportExclusions, MatchPreview, previewStatement } from "@/server/banking";
 import type { ReconciliationReport } from "@/server/reconciliation-report";
 import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
@@ -18,10 +22,13 @@ type BankLine = {
   reference: string; bank_date: string; description: string; amount_cents: string;
   journal_id: string | null; memo: string | null; payout_sources: PayoutSource[];
 };
-type StatementDetails = { lines: BankLine[]; matchRevision: number };
+type StatementDetails = {
+  lines: BankLine[]; matchRevision: number; importExclusions: ImportExclusions | null;
+  voidedAt: string | null; voidReason: string | null;
+};
 export type Statement = {
   id: string; name: string; starts_on: string; ends_on: string; unmatched: number;
-  opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null;
+  opening_cents: string; closing_cents: string; imported_by: string; reconciled_at: string | null; voided_at: string | null;
 };
 
 const sampleStatement = "reference,date,description,amount\r\nexample-deposit,2027-01-05,Fictional deposit,20.00\r\nexample-fee,2027-01-12,Fictional fee,-5.00\r\n";
@@ -33,13 +40,48 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
     input: Record<string, unknown>; account: string; result: Awaited<ReturnType<typeof previewStatement>>;
   }>();
   const [pending, setPending] = useState(false);
+  const [page, setPage] = useState(0);
+  const [editingRow, setEditingRow] = useState<number>();
+  const [reason, setReason] = useState("");
+  const [exclusionError, setExclusionError] = useState("");
   const previewHeading = useRef<HTMLHeadingElement>(null);
   const submitButton = useRef<HTMLButtonElement>(null);
+  const reasonInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (preview) previewHeading.current?.focus();
   }, [preview]);
+  useEffect(() => {
+    if (editingRow !== undefined) reasonInput.current?.focus();
+  }, [editingRow]);
 
+  async function updateExclusion(row: number, reason: string | null) {
+    if (!preview || pending) return;
+    setExclusionError("");
+    if (reason !== null && !reason.trim()) {
+      setExclusionError("Enter a reason for the exclusion.");
+      reasonInput.current?.focus();
+      return;
+    }
+    const exclusions = preview.result.lines.flatMap(line =>
+      line.row !== row && line.reason ? [{ row: line.row, reason: line.reason }] : []);
+    if (reason !== null) exclusions.push({ row, reason });
+    const input = { ...preview.input, exclusions };
+    setPending(true);
+    try {
+      const result = await load<Awaited<ReturnType<typeof previewStatement>>>("bank-import-preview", input);
+      setPreview({ ...preview, input, result });
+      setEditingRow(undefined);
+    } catch (error) {
+      setExclusionError(error instanceof Error ? error.message : "Could not update the statement preview.");
+      if (reason !== null) requestAnimationFrame(() => reasonInput.current?.focus());
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const start = page * 10;
   return <WorkspaceForm label={preview ? "Confirm import" : "Preview statement"} buttonRef={submitButton}
+    disabled={pending || Boolean(preview?.result.problem) || editingRow !== undefined}
     onSuccess={preview ? "Statement imported. Open Bank statements to match its transactions." : undefined}
     onSubmit={async data => {
       setPending(true);
@@ -58,6 +100,7 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
           opening: data.get("opening"), closing: data.get("closing"), csv: await file.text(), csvFormat: data.get("csv-format"),
         };
         const result = await load<Awaited<ReturnType<typeof previewStatement>>>("bank-import-preview", input);
+        setPage(0);
         setPreview({ input, account: accounts.find(item => item.code === account)?.name ?? account, result });
       } finally {
         setPending(false);
@@ -122,7 +165,9 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
       <dl className="grid gap-3 text-sm sm:grid-cols-3">
         {[["Opening balance", preview.result.opening], ["Net movement", preview.result.movement], ["Closing balance", preview.result.closing]].map(([label, value]) =>
           <div key={label}><dt className="text-muted-foreground">{label}</dt><dd>{money(value)}</dd></div>)}
+        <div><dt className="text-muted-foreground">Difference</dt><dd>{money(preview.result.difference)}</dd></div>
       </dl>
+      {preview.result.problem && <p role="status" className="text-sm text-destructive">{preview.result.problem}</p>}
       <div className="grid gap-2 text-sm">
         <p>{preview.result.amountRule} Dates are shown as YYYY-MM-DD.</p>
         <dl aria-label="Column mapping" className="grid gap-1">
@@ -131,18 +176,66 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
         </dl>
       </div>
       <div className="grid gap-2 text-sm">
-        <p>{preview.result.count > preview.result.lines.length
-          ? `Showing the first ${preview.result.lines.length} of ${preview.result.count} validated transactions.`
+        <p>{preview.result.problem || preview.result.count !== preview.result.lines.length
+          ? `Included: ${preview.result.count} · Excluded: ${preview.result.lines.length - preview.result.count}`
           : `Validated transactions: ${preview.result.count}`}</p>
         <ul aria-label="Normalized transactions" className="grid divide-y rounded-md border">
-          {preview.result.lines.map(line => <li className="grid min-w-0 gap-1 p-3 sm:grid-cols-[minmax(0,1fr)_auto]" key={line.reference}>
-            <div className="break-words">{line.label}<div className="text-muted-foreground">{line.date} · {line.reference}</div></div>
-            <div className="tabular-nums">{money(line.cents)}</div>
+          {preview.result.lines.slice(start, start + 10).map(line => <li className="grid min-w-0 gap-2 p-3" key={line.row}>
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 wrap-anywhere">
+                {line.label}
+                <div className="text-muted-foreground">{line.date} · {line.reference}</div>
+                <div className="text-muted-foreground">Row {line.row}</div>
+              </div>
+              <div className="tabular-nums">{money(line.cents)}</div>
+            </div>
+            {line.referenceConflict && <p className="text-destructive">Reference already imported</p>}
+            {line.reason && <p className="wrap-anywhere">Excluded · {line.reason}</p>}
+            {editingRow === line.row ? <div className="grid min-w-0 gap-2">
+              <Label htmlFor="statement-exclusion-reason">Reason for excluding row {line.row}</Label>
+              <Input id="statement-exclusion-reason" ref={reasonInput} value={reason} maxLength={200} disabled={pending}
+                aria-invalid={Boolean(exclusionError) && !reason.trim()}
+                aria-describedby={exclusionError ? "statement-exclusion-error" : undefined}
+                className="min-h-11" onChange={event => {
+                  setReason(event.target.value);
+                  setExclusionError("");
+                }} />
+              {exclusionError && <p id="statement-exclusion-error" role="alert" className="text-destructive">{exclusionError}</p>}
+              <div className="flex flex-wrap gap-2">
+                <Button type="button" className="min-h-11" disabled={pending}
+                  onClick={() => void updateExclusion(line.row, reason)}>Apply exclusion</Button>
+                <Button type="button" variant="outline" className="min-h-11" disabled={pending} onClick={() => {
+                  setEditingRow(undefined);
+                  setExclusionError("");
+                  previewHeading.current?.focus();
+                }}>Cancel</Button>
+              </div>
+            </div> : !preview.result.alreadyImported && <Button type="button" variant="outline" className="w-fit min-h-11"
+              disabled={pending || editingRow !== undefined}
+              onClick={() => {
+                if (line.reason) void updateExclusion(line.row, null);
+                else {
+                  setExclusionError("");
+                  setReason("");
+                  setEditingRow(line.row);
+                }
+              }}>{line.reason ? `Restore row ${line.row}` : `Exclude row ${line.row}`}</Button>}
           </li>)}
         </ul>
+        {editingRow === undefined && exclusionError && <p role="alert" className="text-destructive">{exclusionError}</p>}
+        {pending && <p role="status">Updating statement…</p>}
+        {preview.result.lines.length > 10 && <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" className="min-h-11" onClick={() => setPage(page - 1)}
+            disabled={page === 0 || pending || editingRow !== undefined}>Previous rows</Button>
+          <span role="status">Rows {start + 2}–{Math.min(start + 10, preview.result.lines.length) + 1}</span>
+          <Button type="button" variant="outline" className="min-h-11" onClick={() => setPage(page + 1)}
+            disabled={start + 10 >= preview.result.lines.length || pending || editingRow !== undefined}>Next rows</Button>
+        </div>}
       </div>
       <Button type="button" variant="outline" className="w-fit min-h-11" disabled={pending} onClick={() => {
         setPreview(undefined);
+        setEditingRow(undefined);
+        setExclusionError("");
         requestAnimationFrame(() => submitButton.current?.focus());
       }}>Edit statement details</Button>
     </section>}
@@ -154,6 +247,10 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
 }) {
   const [details, setDetails] = useState<StatementDetails>();
   const lines = details?.lines;
+  const importExclusions = details?.importExclusions;
+  const voided = Boolean(details?.voidedAt || statement.voided_at);
+  const isOpen = !voided && !statement.reconciled_at;
+  const status = useRef<HTMLParagraphElement>(null);
   const [reviewLine, setReviewLine] = useState<{ reference: string; mode: "single" | "payout" }>();
   const [page, setPage] = useState(0);
   const [error, setError] = useState("");
@@ -176,13 +273,35 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
   }
   const start = page * 25;
   return <div className="grid gap-5">
-    <p className="text-sm text-muted-foreground">{statement.starts_on} to {statement.ends_on} · {statement.reconciled_at ? "Reconciled" : "Open statement"}</p>
+    <p ref={status} tabIndex={-1} role="status" className="text-sm text-muted-foreground">
+      {statement.starts_on} to {statement.ends_on} · {voided ? "Voided" : statement.reconciled_at ? "Reconciled" : "Open statement"}
+    </p>
     <dl className="grid gap-2 sm:grid-cols-3">
       <div><dt className="text-sm text-muted-foreground">Opening balance</dt><dd>{money(statement.opening_cents)}</dd></div>
       <div><dt className="text-sm text-muted-foreground">Closing balance</dt><dd>{money(statement.closing_cents)}</dd></div>
-      <div><dt className="text-sm text-muted-foreground">Unmatched</dt><dd>{statement.unmatched}</dd></div>
+      {!voided && <div><dt className="text-sm text-muted-foreground">Unmatched</dt><dd>{statement.unmatched}</dd></div>}
     </dl>
-    {lines && !statement.reconciled_at && <>
+    {voided && details?.voidReason && <p className="text-sm wrap-anywhere">Void reason · {details.voidReason}</p>}
+    {importExclusions && <section aria-label="Import receipt" className="grid gap-2">
+      <h3 className="font-semibold">Excluded import rows</h3>
+      <ul className="grid divide-y rounded-md border">
+        {importExclusions.rows.map(line => <li key={line.row} className="grid min-w-0 gap-1 p-3 text-sm wrap-anywhere">
+          <p className="font-medium">Row {line.row} · {line.label} · {money(line.cents)}</p>
+          <p>{line.date} · {line.reference}</p>
+          <p>Reason · {line.reason}</p>
+          <details>
+            <summary className="min-h-11 cursor-pointer py-3">Original CSV values</summary>
+            <dl className="grid gap-2">
+              {importExclusions.headers.map((header, index) => <div key={index}>
+                <dt className="text-muted-foreground">{header.trim() || `Column ${index + 1}`}</dt>
+                <dd className="whitespace-pre-wrap">{line.cells[index]}</dd>
+              </div>)}
+            </dl>
+          </details>
+        </li>)}
+      </ul>
+    </section>}
+    {lines && isOpen && <>
       <p className="text-sm">Unmatched transaction total {money(String(lines.filter(line => !line.journal_id)
         .reduce((sum, line) => sum + BigInt(line.amount_cents), 0n)))}</p>
       <SuggestedMatches statement={statement.id} matchRevision={details.matchRevision} load={load} money={money}
@@ -196,12 +315,12 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       {lines?.slice(start, start + 25).map(line => <li key={line.reference} className="grid gap-3 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div><p className="font-medium">{line.description}</p><p className="text-sm text-muted-foreground">{line.bank_date} · {money(line.amount_cents)}</p></div>
-          {line.journal_id ? <p className="text-sm">Matched · {line.payout_sources.length ?
-            <a className="underline" href={"#journals/" + line.journal_id}>{line.memo}</a> : line.memo}</p> :
+          {line.journal_id ? <p className="text-sm">{voided ? "Previously matched" : "Matched"} · {line.payout_sources.length ?
+            <a className="underline" href={"#journals/" + line.journal_id}>{line.memo}</a> : line.memo}</p> : isOpen &&
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" className="min-h-11" onClick={() => void select(line, "single")} disabled={Boolean(statement.reconciled_at)}>Find match</Button>
               {BigInt(line.amount_cents) > 0n && <Button type="button" variant="outline" className="min-h-11"
-                onClick={() => void select(line, "payout")} disabled={Boolean(statement.reconciled_at)}>Group card payout</Button>}
+                onClick={() => void select(line, "payout")} disabled={Boolean(statement.reconciled_at)}>Group card processor payout</Button>}
             </div>}
         </div>
         {line.payout_sources.length > 0 && <>
@@ -213,11 +332,11 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
             </li>)}
           </ul>
         </>}
-        {!statement.reconciled_at && line.journal_id && <WorkspaceForm label="Clear match" onSubmit={async () => {
+        {isOpen && line.journal_id && <WorkspaceForm label="Clear match" onSubmit={async () => {
           await load("bank-match", { id: statement.id, reference: line.reference, journal: null, matchRevision: details?.matchRevision });
           await Promise.all([read(), refresh()]);
         }} />}
-        {!line.journal_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" && options?.reference === line.reference && (options.choices.length ? <WorkspaceForm label="Match transaction" onSubmit={async data => {
+        {isOpen && !line.journal_id && reviewLine?.reference === line.reference && reviewLine.mode === "single" && options?.reference === line.reference && (options.choices.length ? <WorkspaceForm label="Match transaction" onSubmit={async data => {
           const choice = options.choices.find(option => `${option.id}:${option.line_no}` === data.get("match-choice"));
           if (!choice) throw new Error("Select a posted journal line.");
           await load("bank-match", { id: statement.id, reference: line.reference, journal: choice.id, line: choice.line_no, matchRevision: details?.matchRevision });
@@ -231,15 +350,17 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
               <SelectContent>{options.choices.map(option => <SelectItem key={`${option.id}:${option.line_no}`} value={`${option.id}:${option.line_no}`}>{option.book_date} · {option.memo}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-        </WorkspaceForm> : <p className="text-sm text-muted-foreground">No available posted lines have this amount.</p>)}
-        {!line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
+        </WorkspaceForm> : <p role="status" className="text-sm text-muted-foreground">
+          No available posted lines have this amount. Check the journal account and date. A reviewer must post drafts before matching.
+        </p>)}
+        {isOpen && !line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
           options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
             statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}
             load={load} money={money} saved={async () => {
               setReviewLine(undefined);
               await Promise.all([read(), refresh()]);
             }} />}
-        {reviewLine?.reference === line.reference && !options && !error &&
+        {isOpen && reviewLine?.reference === line.reference && !options && !error &&
           <p role="status" className="text-sm text-muted-foreground">Loading posted journal lines…</p>}
       </li>)}
     </ul>
@@ -249,11 +370,75 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       <Button type="button" variant="outline" className="min-h-11" onClick={() => setPage(page + 1)} disabled={start + 25 >= lines.length}>Next</Button>
     </div>}
     {canReadReport && statement.reconciled_at && <SavedReport key={statement.id} id={statement.id} load={load} money={money} />}
-    {canReview && !statement.reconciled_at && details && <WorkspaceForm label="Reconcile statement" onSuccess="Statement reconciled." onSubmit={async () => {
-      await load("bank-reconcile", { id: statement.id, matchRevision: details.matchRevision });
-      await refresh();
-    }} />}
+    {canReview && isOpen && details && <>
+      <WorkspaceForm label="Reconcile statement" onSuccess="Statement reconciled." onSubmit={async () => {
+        await load("bank-reconcile", { id: statement.id, matchRevision: details.matchRevision });
+        await refresh();
+      }} />
+      <VoidStatement onSubmit={async reason => {
+        await load("bank-void", { id: statement.id, matchRevision: details.matchRevision, reason });
+        await Promise.all([read(), refresh()]);
+      }} focusStatus={() => status.current?.focus()} />
+    </>}
   </div>;
+}
+
+function VoidStatement({ onSubmit, focusStatus }: { onSubmit: (reason: FormDataEntryValue | null) => Promise<void>; focusStatus: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const saved = useRef(false);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (pending) return;
+    const reason = new FormData(event.currentTarget).get("void-reason");
+    setPending(true);
+    setError("");
+    try {
+      saved.current = true;
+      await onSubmit(reason);
+      setOpen(false);
+    } catch (cause) {
+      saved.current = false;
+      setError(cause instanceof Error ? cause.message : "The statement could not be voided.");
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <AlertDialog open={open} onOpenChange={next => {
+    if (pending) return;
+    setError("");
+    setOpen(next);
+  }}>
+    <AlertDialogTrigger asChild><Button type="button" variant="outline" className="w-fit min-h-11">Void statement</Button></AlertDialogTrigger>
+    <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto motion-reduce:animate-none"
+      onEscapeKeyDown={event => { if (pending) event.preventDefault(); }}
+      onCloseAutoFocus={event => {
+        if (!saved.current) return;
+        event.preventDefault();
+        focusStatus();
+      }}>
+      <AlertDialogHeader>
+        <AlertDialogTitle>Void this statement?</AlertDialogTitle>
+        <AlertDialogDescription>
+          The statement and its matches will stay in history. Voiding releases the matches and lets you import a corrected statement.
+        </AlertDialogDescription>
+      </AlertDialogHeader>
+      <form className="grid gap-4" onSubmit={submit}>
+        <div className="grid gap-2">
+          <Label htmlFor="void-reason">Reason for voiding</Label>
+          <Input id="void-reason" name="void-reason" required maxLength={200} disabled={pending} className="min-h-11" />
+        </div>
+        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={pending} className="min-h-11">Cancel</AlertDialogCancel>
+          <Button type="submit" variant="destructive" disabled={pending} className="min-h-11">{pending ? "Voiding…" : "Confirm void"}</Button>
+        </AlertDialogFooter>
+      </form>
+    </AlertDialogContent>
+  </AlertDialog>;
 }
 
 function SuggestedMatches({ statement, matchRevision, load, money, readStatement, refresh }: {
