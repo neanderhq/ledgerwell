@@ -53,7 +53,7 @@ async function asActor(page, cookie, path) {
 }
 
 export async function openingBalanceJourney(page, check, { entry, accounts }, controllerCookie, preparerCookie, inspect) {
-  const chartRows = page.locator(".at-framework__object-collection .at-data-table tbody > tr:visible");
+  const chartRows = page.getByRole("region", { name: "Chart of accounts", exact: true }).locator("tbody > tr:visible");
   async function openChart(cookie) {
     await asActor(page, cookie, "/");
     const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
