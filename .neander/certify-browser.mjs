@@ -411,7 +411,7 @@ async function postJournalAsReviewer(page, reviewerCookie, path) {
   await details.getByText("Posted", { exact: true }).first().waitFor();
 }
 
-async function importJuneStatement(page, check, fixture, preparerCookie) {
+async function previewJuneStatement(page, check, fixture, preparerCookie) {
   await openStatementImporter(page, fixture.name, preparerCookie);
   const preview = page.getByRole("region", { name: "Statement preview" });
   async function assertTotals(opening, movement, closing) {
@@ -466,8 +466,6 @@ async function importJuneStatement(page, check, fixture, preparerCookie) {
   assert.deepEqual(await fixture.statements(), [], "Preview did not import any statement");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement preview fits the viewport");
   check(fixture.kind + "-csv-normalized-preview-without-writes", true);
-  await page.getByRole("button", { name: "Confirm import", exact: true }).click();
-  await page.getByText(/Statement imported/).waitFor();
 }
 
 async function matchStatementLine(page, line, memo, alternate) {
@@ -480,12 +478,77 @@ async function matchStatementLine(page, line, memo, alternate) {
 }
 
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
-  await importJuneStatement(page, check, fixture, preparerCookie);
-  const { statement, detail: imported } = await fixture.state();
+  await previewJuneStatement(page, check, fixture, preparerCookie);
+  const confirm = page.getByRole("button", { name: "Confirm import", exact: true });
+  const receipt = page.getByRole("status").filter({ hasText: "Statement imported." });
+  const openStatement = page.getByRole("link", { name: "Open statement", exact: true });
+  const receiptText = `Statement imported. ${fixture.name} · 2027-06-01 to 2027-06-30 · ${fixture.expectedLines.length} lines`;
+  const record = page.getByRole("region", { name: "Record details" });
+  const width = await page.evaluate(() => innerWidth);
+  async function verifyOpen(id) {
+    await page.waitForURL(url => url.hash === "#statements/" + id);
+    await record.getByText("Supported CSV match", { exact: true }).waitFor();
+    await record.getByText("Unposted fee exception", { exact: true }).waitFor();
+  }
+
+  const journalBatches = "**/api/ledger/journal-batches";
+  let batchReads = 0;
+  const unavailable = request => {
+    batchReads++;
+    return request.fulfill({ status: 503, json: { message: "Journal batches unavailable in this fixture." } });
+  };
+  await page.route(journalBatches, unavailable);
+  let firstImport;
+  try {
+    await confirm.click();
+    await receipt.getByText(receiptText, { exact: true }).waitFor();
+    firstImport = await fixture.state();
+    assert.equal(await openStatement.getAttribute("href"), "#statements/" + firstImport.statement.id);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement receipt fits the viewport");
+    await openStatement.press("Enter");
+    await verifyOpen(firstImport.statement.id);
+    assert.equal(batchReads, 0, "Opening the receipt needs no Journal batches read");
+    check(`${fixture.kind}-csv-first-receipt-opens-${width}px`, true);
+    await record.getByText("A separate reviewer can reconcile this statement after every transaction is matched and the statement balances.", { exact: true }).waitFor();
+    assert.equal(await record.getByRole("button", { name: "Reconcile statement", exact: true }).count(), 0);
+    check(fixture.kind + "-preparer-sees-reconciliation-guidance", true);
+  } finally {
+    await page.unroute(journalBatches, unavailable);
+  }
+  const { statement, detail: imported } = firstImport;
   assert.deepEqual(imported.lines.map(line => line.amount_cents).sort(),
     fixture.expectedLines.map(([, , amount]) => String(Number(amount) * 100)).sort());
   check(fixture.kind + "-csv-confirmed-once", true);
   const route = "/#statements/" + statement.id;
+
+  await openStatementImporter(page, fixture.name, preparerCookie);
+  if (fixture.split) {
+    await page.getByRole("combobox", { name: "Amount convention" }).click();
+    await page.getByRole("option", { name: "Debit negative, credit positive" }).click();
+  }
+  await previewStatementCsv(page, {
+    start: "2027-06-01", end: "2027-06-30", opening: "0", closing: fixture.closing,
+    name: "fictional-statement.csv", buffer: Buffer.from(fixture.csv),
+  });
+  await page.getByText("This statement is already imported. Confirming will reuse it.", { exact: true }).waitFor();
+  const importApi = "**/api/ledger/bank-import";
+  const rejected = "Preview the current statement before confirming the import.";
+  await page.route(importApi, request => request.fulfill({ status: 409, json: { message: rejected } }), { times: 1 });
+  await confirm.click();
+  await page.getByRole("alert").filter({ hasText: rejected }).waitFor();
+  assert.equal(await receipt.count(), 0);
+  assert.equal(await openStatement.count(), 0);
+  check(fixture.kind + "-csv-rejected-confirmation-no-receipt", true);
+
+  await page.route("**/api/ledger/statements", request => request.fulfill({ json: [] }), { times: 1 });
+  await confirm.click();
+  await receipt.getByText(receiptText, { exact: true }).waitFor();
+  await page.getByRole("alert").filter({ hasText: "The statement was saved, but Bank statements could not be loaded." }).waitFor();
+  assert.equal((await fixture.state()).statement.id, statement.id);
+  await page.getByRole("button", { name: "Retry opening statement", exact: true }).press("Enter");
+  await verifyOpen(statement.id);
+  check(`${fixture.kind}-csv-retry-opens-original-${width}px`, true);
+
   const date = "2027-06-16";
   const bill = fixture.kind === "asset" ? await saveReviewBill(page, date) : undefined;
   if (bill) {
@@ -556,8 +619,23 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   check(fixture.kind + "-saved-close-and-journal-drilldown", true);
 }
 
+export async function manualStatementJourneys(page, check, fixtures, preparerCookie, reviewerCookie) {
+  const viewport = page.viewportSize();
+  const desktop = viewport && viewport.width >= 768;
+  try {
+    for (const [index, fixture] of fixtures.entries()) {
+      if (desktop) await page.setViewportSize(index === 0 ? { width: 1440, height: 900 } : { width: 375, height: 667 });
+      await manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie);
+    }
+  } finally {
+    if (desktop) await page.setViewportSize(viewport);
+  }
+}
+
 export async function suggestedMatchJourney(page, check, fixture, preparerCookie, reviewerCookie, auditCount) {
-  await importJuneStatement(page, check, fixture, preparerCookie);
+  await previewJuneStatement(page, check, fixture, preparerCookie);
+  await page.getByRole("button", { name: "Confirm import", exact: true }).click();
+  await page.getByRole("status").filter({ hasText: "Statement imported." }).waitFor();
   const statement = (await fixture.statements()).find(row => row.name === fixture.name);
   assert.ok(statement, "The fictional suggestions statement was imported");
   const { id } = statement;
@@ -969,7 +1047,7 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
   const response = await submitted;
   assert.equal(response.status(), 201);
   const { id } = await response.json();
-  await page.getByText(/Statement imported/).waitFor();
+  await page.getByRole("status").filter({ hasText: "Statement imported." }).getByText(/· 1 line$/).waitFor();
   await fixture.verifyImport(response.request().postDataJSON(), id);
   await asActor(page, reviewerCookie, "/#statements/" + id);
   const receipt = page.getByRole("region", { name: "Import receipt" });
@@ -988,11 +1066,19 @@ export async function checkHostedPayout({
 }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
-  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
+  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, reportCheck) => {
+    const labels = new Map();
+    function check(name, passed) {
+      // The shared browser receipt permits at most 50 characters per assertion name.
+      const label = name.slice(0, 50);
+      assert.equal(labels.get(label) ?? name, name, "Hosted browser assertion labels must be distinct");
+      labels.set(label, name);
+      reportCheck(label, passed);
+    }
     await payoutBrowserJourney(page, check, fixture);
     await receiptsJourney(page, check, fixture.runReceipts, cookie, reviewerCookie);
     await singleReceiptPayoutJourney(page, check, runSingleReceipt, cookie);
-    for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+    await manualStatementJourneys(page, check, statements, cookie, reviewerCookie);
     await statementExclusionJourney(page, check, exclusions, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);

@@ -155,7 +155,7 @@ function parseStatement(body: Record<string, unknown>) {
 const statementReferenceConflict = "A bank reference is already present on another statement.";
 
 async function checkStatement(client: Pick<PoolClient, "query">, member: Member, data: ReturnType<typeof parseStatement>, lock: string | null) {
-  const account = await client.query("select 1 from accounts where workspace_id=$1 and code=$2 and bank_account",
+  const account = await client.query<{ name: string }>("select name from accounts where workspace_id=$1 and code=$2 and bank_account",
     [member.workspace_id, data.account]);
   if (!account.rowCount) throw new Problem(404, "Choose a bank or card account.");
   const prior = await client.query<{ id: string; source_hash: string; voided_at: Date | null }>(
@@ -166,13 +166,14 @@ async function checkStatement(client: Pick<PoolClient, "query">, member: Member,
     throw new Problem(409, "Start a new import to replace a voided statement.");
   }
   const existing = prior.rows.find(row => row.source_hash === data.hash);
-  if (existing) return { existingId: existing.id, conflictingReferences: [] };
+  const accountName = account.rows[0].name;
+  if (existing) return { accountName, existingId: existing.id, conflictingReferences: [] };
   if (prior.rowCount) throw new Problem(409, "This account already has a statement covering those dates.");
   if (lock && data.startsOn <= lock) throw new Problem(409, "This statement overlaps a locked period.");
   const { rows } = await client.query<{ reference: string }>(
     "select reference from statement_lines where workspace_id=$1 and account_code=$2 and reference=any($3)",
     [member.workspace_id, data.account, data.lines.map(line => line.reference)]);
-  return { existingId: null, conflictingReferences: rows.map(row => row.reference) };
+  return { accountName, existingId: null, conflictingReferences: rows.map(row => row.reference) };
 }
 
 export async function previewStatement(member: Member, body: Record<string, unknown>) {
@@ -192,7 +193,15 @@ export async function previewStatement(member: Member, body: Record<string, unkn
   };
 }
 
-export async function importStatement(member: Member, body: Record<string, unknown>) {
+export type StatementImportReceipt = {
+  id: string;
+  accountName: string;
+  startsOn: string;
+  endsOn: string;
+  lineCount: number;
+};
+
+export async function importStatement(member: Member, body: Record<string, unknown>): Promise<StatementImportReceipt> {
   const data = parseStatement(body);
   if (data.problem) throw data.problem;
   if ((data.format || data.importExclusions || body.previewHash !== undefined) && body.previewHash !== data.hash) {
@@ -200,8 +209,9 @@ export async function importStatement(member: Member, body: Record<string, unkno
   }
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const { existingId, conflictingReferences } = await checkStatement(client, member, data, lock);
-    if (existingId) return { id: existingId };
+    const { accountName, existingId, conflictingReferences } = await checkStatement(client, member, data, lock);
+    const receipt = { id: existingId ?? data.id, accountName, startsOn: data.startsOn, endsOn: data.endsOn, lineCount: data.lines.length };
+    if (existingId) return receipt;
     if (conflictingReferences.length) throw new Problem(409, statementReferenceConflict);
     await client.query(
       `insert into bank_statements (workspace_id,id,account_code,starts_on,ends_on,opening_cents,closing_cents,source_hash,imported_by,import_exclusions)
@@ -213,7 +223,7 @@ export async function importStatement(member: Member, body: Record<string, unkno
        from jsonb_to_recordset($4) as l(reference text,date date,label text,cents bigint)`,
       [member.workspace_id, data.id, data.account, JSON.stringify(data.lines)]);
     await audit(client, member, "statement.imported", data.id);
-    return { id: data.id };
+    return receipt;
   });
 }
 
