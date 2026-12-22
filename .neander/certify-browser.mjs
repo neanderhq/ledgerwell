@@ -9,7 +9,7 @@ export async function payoutBrowserJourney(page, check, { statement, first, seco
   const statementRoute = "/#statements/" + statement;
   await page.goto(statementRoute);
   const row = page.getByRole("listitem").filter({ has: page.getByText("Processor settlement", { exact: true }) });
-  await row.getByRole("button", { name: "Group card payout" }).click();
+  await row.getByRole("button", { name: "Group card processor payout", exact: true }).click();
   await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
   await page.getByRole("option", { name: /Settled card payout/ }).click();
   for (const name of ["First card sale", "Different card sale", "Card processing fee"]) {
@@ -96,7 +96,7 @@ export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, 
       const row = page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem")
         .filter({ has: page.getByText("Single invoice payout", { exact: true }) });
       await row.waitFor();
-      await row.getByRole("button", { name: "Group card payout" }).click();
+      await row.getByRole("button", { name: "Group card processor payout", exact: true }).click();
       await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
       await page.getByRole("option", { name: /Single receipt net deposit/ }).click();
       await row.getByRole("checkbox", { name: new RegExp("Payment for " + invoice.reference) }).check();
@@ -248,6 +248,89 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   check("manual-journal-separate-reviewer-posts", true);
 }
 
+export async function storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie, reviewerCookie }, audit) {
+  async function openPage(cookie, name) {
+    await asActor(page, cookie, "/");
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    const target = page.getByRole("button", { name, exact: true });
+    await navigation.or(target).first().waitFor();
+    if (await navigation.isVisible()) await navigation.click();
+    await target.click();
+  }
+  async function choose(field, option) {
+    await page.getByRole("combobox", { name: field, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  }
+  async function submit(action, label, status, region = page) {
+    const response = page.waitForResponse(reply => {
+      const url = new URL(reply.url());
+      return url.origin === new URL(page.url()).origin && url.pathname === `/api/ledger/${action}` && reply.request().method() === "POST";
+    });
+    await region.getByRole("button", { name: label, exact: true }).click();
+    const reply = await response;
+    assert.equal(reply.status(), status);
+    return reply.json();
+  }
+  async function assertLayout(selector) {
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Store location workflow fits the viewport");
+    await audit?.(page, selector);
+  }
+
+  return runStoreLocations({
+    async addLocation(name) {
+      await openPage(controllerCookie, "New store location");
+      await page.getByLabel("Store location name", { exact: true }).fill(name);
+      const location = await submit("store-location", "Create store location", 201);
+      await page.getByRole("status").filter({ hasText: "Store location created." }).waitFor();
+      await assertLayout("form:has(#name)");
+      check("controller-creates-store-location", true);
+      return location;
+    },
+    async save({ date, memo, name, amount }) {
+      await openPage(preparerCookie, "New journal");
+      await page.getByLabel("Journal date", { exact: true }).fill(date);
+      await page.getByLabel("Memo", { exact: true }).fill(memo);
+      await choose("Store location", name);
+      await choose("Account 1", "1150 · Card clearing");
+      await choose("Account 2", "4000 · Service revenue");
+      await page.locator("#department-1").click();
+      await page.getByRole("option", { name: "Finance", exact: true }).click();
+      await page.getByLabel("Debit 1", { exact: true }).fill(amount);
+      await page.getByLabel("Credit 2", { exact: true }).fill(amount);
+      await assertLayout("form:has(#location)");
+      const { id } = await submit("draft", "Save draft", 201);
+      await page.getByRole("status").filter({ hasText: "Draft saved. Ask a reviewer to post it." }).waitFor();
+      check("preparer-tags-card-sale-draft", true);
+      return id;
+    },
+    async post(id, { memo, name }) {
+      const path = "/#journals/" + id;
+      await asActor(page, reviewerCookie, path);
+      const details = page.getByRole("region", { name: memo + " record panel" });
+      await details.getByText(name, { exact: true }).waitFor();
+      await submit("post", "Post journal", 200, details);
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await page.reload();
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await details.getByText(name, { exact: true }).waitFor();
+      await assertLayout('[aria-label="Record details"]');
+      check("independent-posting-retains-store-location", true);
+    },
+    async report({ name, amount }, date) {
+      await openPage(reviewerCookie, "Financial statements");
+      await page.getByLabel("Period start", { exact: true }).fill(date);
+      await page.getByLabel("Period end", { exact: true }).fill(date);
+      await choose("Store location", name);
+      await page.getByRole("button", { name: "Run statements", exact: true }).click();
+      const report = page.getByRole("region", { name: "Profit and loss", exact: true });
+      await report.getByText(`${name} · ${date} to ${date}`, { exact: true }).waitFor();
+      await report.getByRole("row", { name: /Net income/ }).getByText("$" + amount, { exact: true }).waitFor();
+      await assertLayout('form:has(#location), [aria-label="Profit and loss"]');
+      check("location-filtered-profit-and-loss-matches-card-sales", true);
+    },
+  });
+}
+
 async function openStatementImporter(page, account, preparerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
@@ -349,7 +432,8 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await matchStatementLine(page, row("Supported CSV match"), fixture.candidate, fixture.alternate);
   const exception = row("Unposted fee exception");
   await exception.getByRole("button", { name: "Find match" }).click();
-  await exception.getByText("No available posted lines have this amount.").waitFor();
+  await exception.getByRole("status").filter({ hasText: "No available posted lines have this amount." })
+    .filter({ hasText: "A reviewer must post drafts before matching." }).waitFor();
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
@@ -547,8 +631,51 @@ async function saveAchDraft(page, fixture, preparerCookie) {
   return (await link.getAttribute("href")).split("/").at(-1);
 }
 
-export async function achBatchJourney(page, check, runAch, preparerCookie) {
-  const { id, invoices } = await runAch(fixture => saveAchDraft(page, fixture, preparerCookie));
+async function matchAchStatement(page, check, { statement, reference, description, journal, date, memo }, preparerCookie, reviewerCookie) {
+  const route = "/#statements/" + statement;
+  await asActor(page, preparerCookie, route);
+  const row = page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem")
+    .filter({ has: page.getByText(description, { exact: true }) });
+  await row.getByRole("button", { name: "Group card processor payout", exact: true }).waitFor();
+  check("ach-statement-identifies-card-processor-action", true);
+  const origin = new URL(page.url()).origin;
+  const [response] = await Promise.all([page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === origin && url.pathname === "/api/ledger/bank-candidates" && response.request().method() === "GET"
+      && url.searchParams.get("id") === statement && url.searchParams.get("reference") === reference;
+  }), row.getByRole("button", { name: "Find match", exact: true }).click()]);
+  check("ach-find-match-candidate-request-ok", response.ok());
+  assert.equal(response.status(), 200, "GET /api/ledger/bank-candidates");
+  const candidates = await response.json();
+  const hasSingleCandidate = candidates.length === 1 && candidates[0].id === journal;
+  check("ach-find-match-returns-single-posted-cash-line", hasSingleCandidate);
+  assert(hasSingleCandidate, "Find match must return the one posted ACH cash line");
+
+  await row.getByRole("combobox", { name: "Posted journal line", exact: true }).click();
+  const option = page.getByRole("option", { name: `${date} · ${memo}`, exact: true });
+  await option.waitFor();
+  assert.equal(await page.getByRole("option").count(), 1);
+  await option.click();
+  await row.getByRole("button", { name: "Match transaction", exact: true }).click();
+  const matched = row.getByText("Matched · " + memo, { exact: true });
+  await matched.waitFor();
+  await page.reload();
+  await matched.waitFor();
+  check("ach-statement-match-persists-after-reload", true);
+
+  await asActor(page, reviewerCookie, route);
+  await page.getByRole("button", { name: "Reconcile statement", exact: true }).click();
+  await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
+  const difference = page.getByText("Unexplained difference", { exact: true }).locator("..");
+  await difference.getByText("$0.00", { exact: true }).waitFor();
+  check("ach-statement-review-reconciles-at-zero-difference", true);
+}
+
+export async function achBatchJourney(page, check, runAch, preparerCookie, reviewerCookie) {
+  const { id, invoices } = await runAch({
+    saveDraft: fixture => saveAchDraft(page, fixture, preparerCookie),
+    matchAndReconcile: fixture => matchAchStatement(page, check, fixture, preparerCookie, reviewerCookie),
+  });
   await asActor(page, preparerCookie, "/#journals/" + id);
   for (const invoice of invoices) {
     const target = page.getByRole("link", { name: invoice.reference, exact: true });
@@ -761,7 +888,7 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
 
 export async function checkHostedPayout({
   origin, cookie, reviewerCookie, controllerCookie, fixture, statements, exclusions,
-  bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft,
+  bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft, runStoreLocations,
 }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
@@ -772,9 +899,10 @@ export async function checkHostedPayout({
     await statementExclusionJourney(page, check, exclusions, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
-    await achBatchJourney(page, check, runAch, cookie);
+    await achBatchJourney(page, check, runAch, cookie, reviewerCookie);
     await journalCsvBrowserJourney(page, check, runJournalCsv);
     await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
     await invoiceDraftJourney(page, check, runInvoiceDraft, cookie, reviewerCookie);
+    await storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie: cookie, reviewerCookie });
   });
 }

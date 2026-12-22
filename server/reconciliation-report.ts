@@ -52,6 +52,7 @@ export async function saveReconciliationReport(client: PoolClient, member: Membe
   `, args);
   const outstandingNet = outstanding.reduce((net, row) => net + BigInt(row.cents), 0n);
   const unexplained = BigInt(statement.closing_cents) - BigInt(ledger.balance) + outstandingNet;
+  if (unexplained !== 0n) throw new Problem(409, "Resolve the unexplained ledger difference before reconciling.");
   const snapshot: ReconciliationReport = {
     account: statement.account_code, startsOn: statement.starts_on, endsOn: statement.ends_on,
     statementClose: statement.closing_cents, ledgerClose: ledger.balance,

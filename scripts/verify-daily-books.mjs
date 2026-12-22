@@ -6,14 +6,14 @@ import AxeBuilder from "@axe-core/playwright";
 import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
 import {
-  checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, manualStatementFixtures,
+  checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, checkStatementVoid, manualStatementFixtures,
   statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport,
-  checkInvoiceDraftCorrection, postInvoiceFixture,
+  checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture,
 } from "../.neander/certify.mjs";
 import {
   payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourney,
   statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
-  invoiceDraftJourney,
+  invoiceDraftJourney, storeLocationJourney,
 } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
@@ -489,7 +489,46 @@ assert.equal(octoberMatches.length,1);
 assert.equal(octoberMatches[0].id,payrollJournals[0].id);
 await create("bank-match", { id: octoberBank.id, reference: "pp-oct-4", journal: octoberMatches[0].id, line: octoberMatches[0].line_no }, 200);
 await approveBank(octoberBank.id, (await readBank(octoberBank.id)).matchRevision);
-await call("lock", { actor: controller, data: { date: oct } });
+const voidedStatement = await checkStatementVoid(call, { controller, preparer, reviewer }, async (id, reason) => {
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 } });
+    const name = "ledgerwell_session";
+    await context.addCookies([{ name, value: reviewer.cookie.slice(name.length + 1), url: origin }]);
+    const page = await context.newPage();
+    await page.goto("/#statements/" + id);
+    const trigger = page.getByRole("button", { name: "Void statement", exact: true });
+    const dialog = page.getByRole("alertdialog", { name: "Void this statement?" });
+    await trigger.focus();
+    await trigger.press("Enter");
+    await expect(dialog).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await trigger.click();
+    await expect(dialog).toBeVisible();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Void confirmation fits on mobile");
+    await dialog.getByLabel("Reason for voiding").fill(reason);
+    await dialog.getByRole("button", { name: "Confirm void" }).click();
+    await expect(dialog).toHaveCount(0);
+    await expect(page.getByRole("status").filter({ hasText: "Voided" })).toBeFocused();
+    await expect(page.getByText("Void reason · " + reason)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Reconcile statement" })).toHaveCount(0);
+  } finally {
+    await browser.close();
+  }
+});
+const voidAudit = new pg.Pool({ connectionString });
+try {
+  const { rows } = await voidAudit.query(
+    "select actor from audit_events where workspace_id=$1 and target=$2 and action='statement.voided'",
+    [workspaceId, voidedStatement],
+  );
+  assert.deepEqual(rows, [{ actor: reviewerId }], "Voiding and retrying records exactly one reviewer audit event");
+} finally {
+  await voidAudit.end();
+}
+console.log("The controller could not void their own import. Independent statement void preserved history, released the corrected import and cleared the period close.");
 
 const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });
 assert.equal(october.netIncome, "-3734");
@@ -596,9 +635,21 @@ await checkPayoutAndReceivables(call, { controller, preparer, reviewer }, async 
     await browser.close();
   }
 });
-console.log("Single invoice receipt and grouped card payout, source links, replay, undo, one-to-one matching, and $75 allocated receivables trace passed.");
+console.log("Single invoice receipt and grouped card payout, source links, replay, undo, grouped void and component reuse, one-to-one matching, and $75 allocated receivables trace passed.");
 
-const close = await checkSavedReconciliation(call, { controller, preparer, reviewer });
+const close = await checkSavedReconciliation(call, { controller, preparer, reviewer }, async id => {
+  const auditDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await auditDb.connect();
+  try {
+    const { rowCount } = await auditDb.query(
+      "select 1 from audit_events where workspace_id=$1 and target=$2 and action='statement.reconciled'",
+      [workspaceId, id],
+    );
+    assert.equal(rowCount, 0, "A discrepancy must leave no reconciliation audit event");
+  } finally {
+    await auditDb.end();
+  }
+});
 const exportResponse = await fetch(origin + "/api/ledger/reconciliation-export?id=" + close.first, {
   headers: { cookie: reviewer.cookie }, signal: AbortSignal.timeout(5000),
 });
@@ -631,13 +682,15 @@ try {
 } finally {
   await closeBrowser.close();
 }
-console.log("Saved close, next-period clearing, private export and as-of journal drill-down passed.");
+console.log("Reconciliation discrepancy blocked without a saved report or audit event. Saved close, next-period clearing, private export and as-of journal drill-down passed.");
 
 const manualFixtures = await manualStatementFixtures(call, { controller, preparer, reviewer });
 const manualPhone = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE === "iphone-webkit";
 const manualBrowser = await (manualPhone ? webkit : chromium).launch();
 try {
-  const page = await manualBrowser.newPage({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  // Axe opens a second page in this context during the store location scans.
+  const context = await manualBrowser.newContext({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  const page = await context.newPage();
   await page.goto("/");
   for (const fixture of manualFixtures) {
     await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
@@ -685,8 +738,10 @@ try {
   } finally {
     await suggestionDb.end();
   }
-  await achBatchJourney(page, (name, result) => assert.equal(result, true, name),
-    save => checkHostedAch(call, { controller, preparer, reviewer }, save), preparer.cookie);
+  await achBatchJourney(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(name);
+  }, browser => checkHostedAch(call, { controller, preparer, reviewer }, browser), preparer.cookie, reviewer.cookie);
   for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
     await page.setViewportSize(viewport);
     await manualJournalJourney(page, (name, result) => assert.equal(result, true, name),
@@ -711,6 +766,46 @@ try {
     await invoiceDb.end();
   }
   console.log("Invoice draft correction retained its creation audit, recorded one correction, and preserved separate posting.");
+  const { locations, reportQuery, foreignDraft, date } = await storeLocationJourney(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(name);
+  }, browser => checkStoreLocations(call, { controller, preparer, reviewer }, browser), {
+    controllerCookie: controller.cookie, preparerCookie: preparer.cookie, reviewerCookie: reviewer.cookie,
+  }, async (screen, selector) => {
+    const { violations } = await new AxeBuilder({ page: screen }).include(selector)
+      .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+    assert.deepEqual(violations.map(({ id, nodes }) => ({ id, targets: nodes.map(node => node.target) })), []);
+  });
+  const foreignWorkspace = randomUUID();
+  const foreignLocation = randomUUID();
+  const foreignJournal = randomUUID();
+  const isolationDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await isolationDb.connect();
+  try {
+    await isolationDb.query("insert into workspaces (id,name) values ($1,'Fictional other company')", [foreignWorkspace]);
+    await isolationDb.query(`insert into store_locations (workspace_id,id,name)
+      values ($1,$2,'Private store'),($1,$3,'Private store with a shared location ID')`, [foreignWorkspace, foreignLocation, locations[0].id]);
+    await isolationDb.query(`insert into members (workspace_id,uid,email,role)
+      values ($1,'foreign-preparer','foreign-preparer@ledgerwell.example','preparer'),
+        ($1,'foreign-reviewer','foreign-reviewer@ledgerwell.example','reviewer')`, [foreignWorkspace]);
+    await isolationDb.query(`insert into accounts (workspace_id,code,name,kind)
+      values ($1,'1150','Card clearing','asset'),($1,'4000','Service revenue','income')`, [foreignWorkspace]);
+    await isolationDb.query(`insert into journals (workspace_id,id,book_date,memo,created_by,posted_by,posted_at,location_id)
+      values ($1,$2,$3,'Private card sale','foreign-preparer','foreign-reviewer',now(),$4)`, [foreignWorkspace, foreignJournal, date, locations[0].id]);
+    await isolationDb.query(`insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents)
+      values ($1,$2,1,'1150',99900),($1,$2,2,'4000',-99900)`, [foreignWorkspace, foreignJournal]);
+    assert.deepEqual(await call("store-locations", { actor: reviewer }), locations);
+    assert(!(await call("journals", { actor: reviewer })).some(entry => entry.id === foreignJournal));
+    await call("journal?id=" + foreignJournal, { actor: reviewer, status: 404 });
+    await call("draft", { actor: preparer, data: { ...foreignDraft, id: randomUUID(), location: foreignLocation }, status: 400 });
+    await call(reportQuery + "&location=" + foreignLocation, { actor: reviewer, status: 404 });
+    assert.equal((await call(reportQuery + "&location=" + locations[0].id, { actor: reviewer })).netIncome, "10000");
+    await call("store-locations", { actor: departmentReader, status: 403 });
+    await call(reportQuery + "&location=" + locations[0].id, { actor: departmentReader, status: 403 });
+  } finally {
+    await isolationDb.end();
+  }
+  console.log("Store locations and location totals stayed isolated from a second fictional company.");
 } finally {
   await manualBrowser.close();
 }
