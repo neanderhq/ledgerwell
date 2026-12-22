@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import type { ImportExclusions, MatchPreview, previewStatement } from "@/server/banking";
+import type { ImportExclusions, MatchPreview, StatementImportReceipt, previewStatement } from "@/server/banking";
 import type { ReconciliationReport } from "@/server/reconciliation-report";
 import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
@@ -33,12 +33,30 @@ export type Statement = {
 
 const sampleStatement = "reference,date,description,amount\r\nexample-deposit,2027-01-05,Fictional deposit,20.00\r\nexample-fee,2027-01-12,Fictional fee,-5.00\r\n";
 
-export function ImportStatementForm({ accounts, load, refresh, money }: {
-  accounts: Account[]; load: Load; refresh: () => Promise<void>; money: (value: string) => string;
+export function ImportStatementForm({ accounts, load, refreshStatement, money }: {
+  accounts: Account[]; load: Load; refreshStatement: (id: string) => Promise<void>; money: (value: string) => string;
 }) {
   const [preview, setPreview] = useState<{
     input: Record<string, unknown>; account: string; result: Awaited<ReturnType<typeof previewStatement>>;
   }>();
+  const [receipt, setReceipt] = useState<StatementImportReceipt & { statementUnavailable: boolean }>();
+  const [retryingStatement, setRetryingStatement] = useState(false);
+  const receiptRegion = useRef<HTMLDivElement>(null);
+  const statementHref = receipt ? "#statements/" + encodeURIComponent(receipt.id) : "";
+  function openSavedStatement() {
+    if (window.location.hash !== statementHref) {
+      window.location.hash = statementHref;
+      return;
+    }
+    // Let the record router clear its previous selection before reopening the same hash.
+    window.addEventListener("hashchange", () => {
+      requestAnimationFrame(() => { window.location.hash = statementHref; });
+    }, { once: true });
+    window.location.replace("#");
+  }
+  useEffect(() => {
+    if (receipt) receiptRegion.current?.scrollIntoView({ block: "nearest" });
+  }, [receipt]);
   const [pending, setPending] = useState(false);
   const [page, setPage] = useState(0);
   const [editingRow, setEditingRow] = useState<number>();
@@ -80,16 +98,22 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
   }
 
   const start = page * 10;
-  return <WorkspaceForm label={preview ? "Confirm import" : "Preview statement"} buttonRef={submitButton}
-    disabled={pending || Boolean(preview?.result.problem) || editingRow !== undefined}
-    onSuccess={preview ? "Statement imported. Open Bank statements to match its transactions." : undefined}
+  return <div onInvalid={() => setReceipt(undefined)}>
+    <WorkspaceForm label={preview ? "Confirm import" : "Preview statement"} buttonRef={submitButton}
+    disabled={pending || retryingStatement || Boolean(preview?.result.problem) || editingRow !== undefined}
     onSubmit={async data => {
+      setReceipt(undefined);
       setPending(true);
       try {
         if (preview) {
-          await load("bank-import", { ...preview.input, previewHash: preview.result.hash });
-          await refresh();
+          const imported = await load<StatementImportReceipt>("bank-import", { ...preview.input, previewHash: preview.result.hash });
           setPreview(undefined);
+          try {
+            await refreshStatement(imported.id);
+            setReceipt({ ...imported, statementUnavailable: false });
+          } catch {
+            setReceipt({ ...imported, statementUnavailable: true });
+          }
           return;
         }
         const file = data.get("statement-file");
@@ -239,7 +263,36 @@ export function ImportStatementForm({ accounts, load, refresh, money }: {
         requestAnimationFrame(() => submitButton.current?.focus());
       }}>Edit statement details</Button>
     </section>}
-  </WorkspaceForm>;
+    </WorkspaceForm>
+    <div ref={receiptRegion} className={receipt ? "mt-4 grid w-full max-w-2xl gap-2 rounded-lg border bg-card p-4 text-card-foreground" : undefined}>
+      <p role="status" aria-atomic="true" className="text-sm wrap-anywhere">{receipt && <>
+        <strong className="font-medium">Statement imported.</strong>{" "}
+        {receipt.accountName} · {receipt.startsOn} to {receipt.endsOn} · {receipt.lineCount} {receipt.lineCount === 1 ? "line" : "lines"}
+      </>}</p>
+      {receipt?.statementUnavailable && <>
+        <p role="alert" className="text-sm text-destructive">The statement was saved, but Bank statements could not be loaded.</p>
+        <WorkspaceForm label="Retry opening statement" variant="outline" onSubmit={async () => {
+          setRetryingStatement(true);
+          try {
+            await refreshStatement(receipt.id);
+          } catch {
+            throw new Error("Bank statements are still unavailable. Try opening the saved statement again.");
+          } finally {
+            setRetryingStatement(false);
+          }
+          openSavedStatement();
+        }} />
+      </>}
+      {receipt && !receipt.statementUnavailable && <Button asChild variant="outline" className="min-h-11 w-fit">
+        <a href={statementHref} onClick={event => {
+          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          if (window.location.hash !== statementHref) return;
+          event.preventDefault();
+          openSavedStatement();
+        }}>Open statement</a>
+      </Button>}
+    </div>
+  </div>;
 }
 
 export function StatementPanel({ statement, load, money, refresh, canReview, canReadReport }: {
@@ -281,6 +334,9 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       <div><dt className="text-sm text-muted-foreground">Closing balance</dt><dd>{money(statement.closing_cents)}</dd></div>
       {!voided && <div><dt className="text-sm text-muted-foreground">Unmatched</dt><dd>{statement.unmatched}</dd></div>}
     </dl>
+    {isOpen && !canReview && <p className="text-sm text-muted-foreground">
+      A separate reviewer can reconcile this statement after every transaction is matched and the statement balances.
+    </p>}
     {voided && details?.voidReason && <p className="text-sm wrap-anywhere">Void reason · {details.voidReason}</p>}
     {importExclusions && <section aria-label="Import receipt" className="grid gap-2">
       <h3 className="font-semibold">Excluded import rows</h3>
@@ -350,9 +406,10 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
               <SelectContent>{options.choices.map(option => <SelectItem key={`${option.id}:${option.line_no}`} value={`${option.id}:${option.line_no}`}>{option.book_date} · {option.memo}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-        </WorkspaceForm> : <p role="status" className="text-sm text-muted-foreground">
-          No available posted lines have this amount. Check the journal account and date. A reviewer must post drafts before matching.
-        </p>)}
+        </WorkspaceForm> : <div role="status" className="grid gap-1 text-sm text-muted-foreground wrap-anywhere">
+          <p>No available posted journal lines for {statement.name} match {money(line.amount_cents)}.</p>
+          <p>Check the journal account and date. If the matching journal is pending review, ask a separate reviewer to post it. Then return to this statement and choose Find match again.</p>
+        </div>)}
         {isOpen && !line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
           options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
             statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}
