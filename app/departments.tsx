@@ -13,15 +13,15 @@ export function departmentLabel(code: string | null, departments: Department[]) 
   return department ? `${department.name} (${code})` : code;
 }
 
-export function DepartmentField({ id, departments, required = false, initial }: {
-  id: string; departments: Department[]; required?: boolean; initial?: string;
+export function DepartmentField({ id, departments, required = false, initial, emptyLabel = "No department selected" }: {
+  id: string; departments: Department[]; required?: boolean; initial?: string; emptyLabel?: string;
 }) {
   return <div className="grid gap-2">
     <Label htmlFor={id}>Department</Label>
     <Select name={id} required={required} defaultValue={initial ?? (required ? undefined : "all")}>
       <SelectTrigger id={id} className="min-h-11 w-full"><SelectValue placeholder="Choose department" /></SelectTrigger>
       <SelectContent>
-        {!required && <SelectItem value="all">No department selected</SelectItem>}
+        {!required && <SelectItem value="all">{emptyLabel}</SelectItem>}
         {departments.map(d => <SelectItem key={d.code} value={d.code}>{d.name}</SelectItem>)}
       </SelectContent>
     </Select>

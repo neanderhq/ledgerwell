@@ -9,13 +9,13 @@ import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
 import {
   checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, checkStatementVoid, manualStatementFixtures,
-  statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkJournalCsvImport,
+  statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkStructuredBills, checkJournalCsvImport,
   checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture,
 } from "../.neander/certify.mjs";
 import {
   payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourneys,
   statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
-  invoiceDraftJourney, storeLocationJourney,
+  invoiceDraftJourney, storeLocationJourney, structuredBillJourney,
 } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
@@ -773,6 +773,21 @@ try {
     assert.equal(result, true, name);
     console.log(name);
   }, browser => checkHostedAch(call, { controller, preparer, reviewer }, browser), preparer.cookie, reviewer.cookie);
+  await structuredBillJourney(page, (name, result) => assert.equal(result, true, name),
+    save => checkStructuredBills(call, { controller, preparer, reviewer }, save), preparer.cookie, reviewer.cookie);
+  if (!manualPhone) {
+    await page.setViewportSize({ width: 375, height: 812 });
+    await structuredBillJourney(page, (name, result) => assert.equal(result, true, name),
+      save => checkStructuredBills(call, { controller, preparer, reviewer }, save), preparer.cookie, reviewer.cookie);
+  }
+  console.log("Structured bills reused a supplier, balanced two expense lines, required independent posting, and aged from invoice terms.");
+  await journalCsvBrowserJourney(page, (name, passed) => assert(passed, name),
+    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), preparer.cookie, async () => {
+      const { violations } = await new AxeBuilder({ page }).include("form:has(#journal-file)")
+        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+      assert.deepEqual(violations.map(violation => violation.id), [], "Journal CSV form accessibility");
+    });
+  console.log("Journal CSV download round-tripped as a Preparer draft, unbalanced rows were rejected, and a separate Reviewer posted the valid batch.");
   for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
     await page.setViewportSize(viewport);
     await manualJournalJourney(page, (name, result) => assert.equal(result, true, name),
@@ -958,13 +973,6 @@ try {
   await page.getByRole("link", { name: longReference, exact: true }).click();
   await expect(page.getByRole("region", { name: "Record details" }).getByTitle(new RegExp(longReference))).toBeVisible();
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
-  await journalCsvBrowserJourney(page, (name, passed) => assert(passed, name),
-    browser => checkJournalCsvImport(call, { preparer, reviewer }, browser), async () => {
-      const { violations } = await new AxeBuilder({ page }).include("form:has(#journal-file)")
-        .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
-      assert.deepEqual(violations.map(violation => violation.id), [], "Journal CSV form accessibility");
-    });
-  console.log("Journal CSV download round-tripped as a Preparer draft, unbalanced rows were rejected, and a separate Reviewer posted the valid batch.");
 } finally {
   await achBrowser.close();
 }
