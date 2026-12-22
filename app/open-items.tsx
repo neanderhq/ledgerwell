@@ -317,7 +317,7 @@ export function Aging({ kind, accounts, load, refresh, money }: {
             <p className="font-medium wrap-anywhere">{row.counterparty} · {row.reference}</p>
             <p className="text-sm text-muted-foreground">{row.posted ? `Posted · Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` :
               "Pending review · A separate reviewer must post the journal."}</p>
-            {kind === "payable" && <JournalLink id={row.id}>Open bill journal</JournalLink>
+            {kind === "payable" && <JournalLink id={row.id}>Open bill journal</JournalLink>}
             {kind === "receivable" && row.posted && <p className="text-sm text-muted-foreground">{postedInvoiceGuidance(row.tax_bearing)}</p>}
           </div>
           {row.posted && <Button variant="outline" className="min-h-11" onClick={event => {
