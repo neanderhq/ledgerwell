@@ -334,6 +334,9 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       <div><dt className="text-sm text-muted-foreground">Closing balance</dt><dd>{money(statement.closing_cents)}</dd></div>
       {!voided && <div><dt className="text-sm text-muted-foreground">Unmatched</dt><dd>{statement.unmatched}</dd></div>}
     </dl>
+    {isOpen && !canReview && <p className="text-sm text-muted-foreground">
+      A separate reviewer can reconcile this statement after every transaction is matched and the statement balances.
+    </p>}
     {voided && details?.voidReason && <p className="text-sm wrap-anywhere">Void reason · {details.voidReason}</p>}
     {importExclusions && <section aria-label="Import receipt" className="grid gap-2">
       <h3 className="font-semibold">Excluded import rows</h3>
@@ -403,9 +406,10 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
               <SelectContent>{options.choices.map(option => <SelectItem key={`${option.id}:${option.line_no}`} value={`${option.id}:${option.line_no}`}>{option.book_date} · {option.memo}</SelectItem>)}</SelectContent>
             </Select>
           </div>
-        </WorkspaceForm> : <p role="status" className="text-sm text-muted-foreground">
-          No available posted lines have this amount. Check the journal account and date. A reviewer must post drafts before matching.
-        </p>)}
+        </WorkspaceForm> : <div role="status" className="grid gap-1 text-sm text-muted-foreground wrap-anywhere">
+          <p>No available posted journal lines for {statement.name} match {money(line.amount_cents)}.</p>
+          <p>Check the journal account and date. If the matching journal is pending review, ask a separate reviewer to post it. Then return to this statement and choose Find match again.</p>
+        </div>)}
         {isOpen && !line.journal_id && details && reviewLine?.reference === line.reference && reviewLine.mode === "payout" &&
           options?.reference === line.reference && <PayoutForm key={line.reference} choices={options.choices}
             statement={statement.id} reference={line.reference} amount={line.amount_cents} revision={details.matchRevision}

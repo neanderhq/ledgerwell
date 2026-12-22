@@ -38,9 +38,20 @@ export async function checkOpeningBalances(request, { controller, preparer, revi
   await request("opening-balance", { actor: controller, data: { ...entry, date: "2030-02-30" }, status: 400 });
   const controlLines = [{ account: "1100", amount: "100" }, { account: "2000", amount: "-100" }];
   await request("opening-balance", { actor: controller, data: { ...entry, lines: controlLines }, status: 400 });
+  const accountList = await request("accounts", { actor: controller });
+  const receiptsControl = accountList.find(account => account.unapplied_receipts);
+  assert.ok(receiptsControl, "The workspace has an unapplied customer receipts control account");
+  const tieOut = () => request("receivables-tie-out?date=" + date, { actor: reviewer });
+  const originalTieOut = await tieOut();
+  const receiptLines = [{ account: accounts[0].code, amount: "100" }, { account: receiptsControl.code, amount: "-100" }];
+  const rejected = await request("opening-balance", {
+    actor: controller, data: { ...entry, lines: receiptLines }, status: 400,
+  });
+  assert.equal(rejected.code, "receivables-control-account");
   await request("journal?id=" + entry.id, { actor: reviewer, status: 404 });
+  assert.deepEqual(await tieOut(), originalTieOut, "A rejected opening balance leaves the receivables tie-out unchanged");
 
-  const id = saveInBrowser ? await saveInBrowser({ entry, accounts }) : entry.id;
+  const id = saveInBrowser ? await saveInBrowser({ entry, accounts, receiptsControl }) : entry.id;
   const data = { ...entry, id };
   if (saveInBrowser) {
     assert.deepEqual((await journalIds()).filter(journal => !before.includes(journal)), [id],
@@ -63,6 +74,7 @@ export async function checkOpeningBalances(request, { controller, preparer, revi
   assert.ok((await read()).posted_at);
   assert.deepEqual(await balances("2030-01-01"), zero, "Posted balances respect the report date");
   assert.deepEqual(await balances(date), ["12000", "-2000", "-10000"]);
+  assert.deepEqual(await tieOut(), originalTieOut, "Posting eligible opening balances preserves the receivables tie-out");
 
   const cardDraft = {
     id: randomUUID(), date, memo: "Fictional card clearing setup",
@@ -591,12 +603,16 @@ export async function manualStatementFixtures(request, { controller, preparer, r
   ]) {
     const name = "Fictional June " + kind;
     await request("account", { actor: controller, data: { code: account, name, kind, bankAccount: true }, status: 201 });
-    const posted = async (day, memo, cash, offset) => {
+    const draft = async (day, memo, cash, offset, actor = preparer) => {
       const id = randomUUID();
       const inverse = cash.startsWith("-") ? cash.slice(1) : "-" + cash;
-      await request("draft", { actor: preparer, data: {
+      await request("draft", { actor, data: {
         id, memo, date: day, lines: [{ account, amount: cash }, { account: offset, amount: inverse }],
       }, status: 201 });
+      return id;
+    };
+    const posted = async (day, memo, cash, offset) => {
+      const id = await draft(day, memo, cash, offset);
       await request("post", { actor: reviewer, data: { id } });
       return id;
     };
@@ -619,7 +635,7 @@ export async function manualStatementFixtures(request, { controller, preparer, r
       assert.deepEqual(await statements(), [], "Rejected previews left no statement");
     }
     fixtures.push({
-      name, kind, candidate, alternate, feeMemo, closing, csv, split,
+      account, name, kind, candidate, alternate, feeMemo, fee, closing, csv, split,
       expectedLines: [["match", "2027-06-10", amount], ["fee", "2027-06-16", fee]],
       statements,
       async state() {
@@ -629,7 +645,17 @@ export async function manualStatementFixtures(request, { controller, preparer, r
         return request("statement?id=" + statement.id, { actor: reviewer }).then(detail => ({ statement, detail }));
       },
       matchedJournal,
-      postFee: () => posted("2027-06-16", feeMemo, fee, "6107"),
+      async draftOther(memo) {
+        const id = await draft("2027-06-16", memo, "-1", "6107", reviewer);
+        await request("post", { actor: reviewer, data: { id }, status: 403 });
+      },
+      available: id => request("bank-candidates?id=" + id + "&reference=fee", { actor: preparer }),
+      async rejectPendingMatch(id, journal, matchRevision) {
+        const result = await request("bank-match", {
+          actor: preparer, status: 409, data: { id, reference: "fee", journal, line: 1, matchRevision },
+        });
+        assert.equal(result.message, "Choose an available posted line with the same amount.");
+      },
       report: id => request("reconciliation-report?id=" + id, { actor: reviewer }),
     });
   }

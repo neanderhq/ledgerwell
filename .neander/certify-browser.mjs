@@ -52,7 +52,7 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
-export async function openingBalanceJourney(page, check, { entry, accounts }, controllerCookie, preparerCookie, inspect) {
+export async function openingBalanceJourney(page, check, { entry, accounts, receiptsControl }, controllerCookie, preparerCookie, inspect) {
   const chartRows = page.getByRole("region", { name: "Chart of accounts", exact: true }).locator("tbody > tr:visible");
   async function openChart(cookie) {
     await asActor(page, cookie, "/");
@@ -105,7 +105,10 @@ export async function openingBalanceJourney(page, check, { entry, accounts }, co
   await dialog.getByRole("button", { name: "Add line", exact: true }).click();
   for (const [index, account] of accounts.entries()) {
     await dialog.getByRole("combobox", { name: `Account ${index + 1}`, exact: true }).click();
-    await page.getByRole("option", { name: `${account.code} · ${account.name}`, exact: true }).click();
+    const option = page.getByRole("option", { name: `${account.code} · ${account.name}`, exact: true });
+    await option.waitFor();
+    assert.equal(await page.getByRole("option", { name: `${receiptsControl.code} · ${receiptsControl.name}`, exact: true }).count(), 0);
+    await option.click();
     const amount = entry.lines[index].amount;
     const side = amount.startsWith("-") ? "Credit" : "Debit";
     await dialog.getByLabel(`${side} ${index + 1}`, { exact: true }).fill(amount.replace(/^-/, ""));
@@ -141,6 +144,7 @@ export async function openingBalanceJourney(page, check, { entry, accounts }, co
   await journal.getByText(entry.date, { exact: true }).first().waitFor();
   assert.equal(await journal.getByRole("button", { name: "Post journal" }).count(), 0);
   check("opening-balance-controller-draft", true);
+  check("opening-balances-exclude-unapplied-receipts-control", true);
   return id;
 }
 
@@ -317,9 +321,11 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   const { id } = await saved.json();
   await page.getByText("Draft saved. Ask a reviewer to post it.", { exact: true }).waitFor();
   const recordPath = "/#journals/" + id;
-  await asActor(page, preparerCookie, recordPath);
+  const journalLink = page.getByRole("link", { name: "Open journal", exact: true });
+  assert.equal(await journalLink.getAttribute("href"), "#journals/" + id);
+  await journalLink.click();
   const details = page.getByRole("region", { name: memo + " record panel" });
-  await details.getByText("Draft", { exact: true }).first().waitFor();
+  await details.getByText("Pending review", { exact: true }).first().waitFor();
   const post = details.getByRole("button", { name: "Post journal", exact: true });
   assert.equal(await post.count(), 0);
   await details.getByRole("columnheader", { name: "Debit", exact: true }).waitFor();
@@ -444,6 +450,65 @@ async function previewStatementCsv(page, { start, end, opening, closing, name, b
   await page.getByRole("region", { name: "Statement preview" }).waitFor();
 }
 
+async function openWorkspacePage(page, name) {
+  const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+  const destination = page.getByRole("button", { name, exact: true });
+  await navigation.or(destination).first().waitFor();
+  if (await navigation.isVisible()) await navigation.click();
+  await destination.click();
+}
+
+async function saveReviewBill(page, date) {
+  await openWorkspacePage(page, "New bill");
+  for (const [label, value] of [
+    ["Supplier", "Fictional Office Supplies"], ["Bill reference", "REVIEW-HANDOFF"],
+    ["Document date", date], ["Due date", date], ["Amount (USD)", "20.00"],
+  ]) await page.getByLabel(label, { exact: true }).fill(value);
+  await page.getByRole("combobox", { name: "Account", exact: true }).click();
+  await page.getByRole("option", { name: /^6100 ·/ }).click();
+  await page.getByRole("button", { name: "Save bill draft", exact: true }).click();
+  await page.getByText("Draft saved and pending review. Ask a separate reviewer to post the journal.", { exact: true }).waitFor();
+  const journal = page.getByRole("link", { name: "Open bill journal", exact: true });
+  const path = "/" + await journal.getAttribute("href");
+  await openWorkspacePage(page, "Payables");
+  await page.getByLabel("As of", { exact: true }).fill(date);
+  await page.getByRole("button", { name: "Show aging", exact: true }).click();
+  const bill = page.getByRole("listitem").filter({ hasText: "REVIEW-HANDOFF" });
+  await bill.getByText("Pending review · A separate reviewer must post the journal.").waitFor();
+  await bill.getByRole("link", { name: "Open bill journal", exact: true }).click();
+  await page.getByRole("region", { name: "Record details" }).getByText(/Ask a separate reviewer/).waitFor();
+  assert.equal(new URL(page.url()).hash, path.slice(1));
+  return path;
+}
+
+async function saveMatchingJournal(page, fixture, date) {
+  await openWorkspacePage(page, "New journal");
+  await page.getByLabel("Journal date", { exact: true }).fill(date);
+  await page.getByLabel("Memo", { exact: true }).fill(fixture.feeMemo);
+  for (const [number, account, column] of [[1, fixture.account, "Credit"], [2, "6107", "Debit"]]) {
+    await page.getByRole("combobox", { name: "Account " + number, exact: true }).click();
+    await page.getByRole("option", { name: new RegExp("^" + account + " ·") }).click();
+    await page.getByLabel(column + " " + number, { exact: true }).fill(fixture.fee.slice(1));
+  }
+  await page.getByRole("button", { name: "Save draft", exact: true }).click();
+  const journal = page.getByRole("link", { name: "Open journal", exact: true });
+  const path = "/" + await journal.getAttribute("href");
+  await journal.click();
+  const details = page.getByRole("region", { name: "Record details" });
+  await details.getByText("Pending review", { exact: true }).first().waitFor();
+  await details.getByText("This draft is pending review. Ask a separate reviewer to open this journal and choose Post journal.").waitFor();
+  assert.equal(await details.getByRole("button", { name: "Post journal", exact: true }).count(), 0);
+  return path;
+}
+
+async function postJournalAsReviewer(page, reviewerCookie, path) {
+  await asActor(page, reviewerCookie, path);
+  const details = page.getByRole("region", { name: "Record details" });
+  await details.getByText("Review the draft below, then choose Post journal.").waitFor();
+  await details.getByRole("button", { name: "Post journal", exact: true }).click();
+  await details.getByText("Posted", { exact: true }).first().waitFor();
+}
+
 async function previewJuneStatement(page, check, fixture, preparerCookie) {
   await openStatementImporter(page, fixture.name, preparerCookie);
   const preview = page.getByRole("region", { name: "Statement preview" });
@@ -542,6 +607,9 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
     await verifyOpen(firstImport.statement.id);
     assert.equal(batchReads, 0, "Opening the receipt needs no Journal batches read");
     check(`${fixture.kind}-csv-first-receipt-opens-${width}px`, true);
+    await record.getByText("A separate reviewer can reconcile this statement after every transaction is matched and the statement balances.", { exact: true }).waitFor();
+    assert.equal(await record.getByRole("button", { name: "Reconcile statement", exact: true }).count(), 0);
+    check(fixture.kind + "-preparer-sees-reconciliation-guidance", true);
   } finally {
     await page.unroute(journalBatches, unavailable);
   }
@@ -578,12 +646,39 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByRole("button", { name: "Retry opening statement", exact: true }).press("Enter");
   await verifyOpen(statement.id);
   check(`${fixture.kind}-csv-retry-opens-original-${width}px`, true);
+
+  await asActor(page, preparerCookie, "/");
+  const date = "2027-06-16";
+  const bill = fixture.kind === "asset" ? await saveReviewBill(page, date) : undefined;
+  if (bill) {
+    check("bill-draft-links-to-journal-pending-review", true);
+    await page.goto("/");
+  }
+  const feePath = await saveMatchingJournal(page, fixture, date);
+  const fee = feePath.split("/").at(-1);
+  const otherMemo = "Unrelated pending journal " + fixture.kind;
+  await fixture.draftOther(otherMemo);
+  check(fixture.kind + "-reviewer-cannot-post-own-draft", true);
+  await page.goto(route);
   const row = text => page.getByRole("listitem").filter({ hasText: text });
   await matchStatementLine(page, row("Supported CSV match"), fixture.candidate, fixture.alternate);
   const exception = row("Unposted fee exception");
   await exception.getByRole("button", { name: "Find match" }).click();
-  await exception.getByRole("status").filter({ hasText: "No available posted lines have this amount." })
-    .filter({ hasText: "A reviewer must post drafts before matching." }).waitFor();
+  const empty = exception.getByRole("status");
+  await empty.getByText(`No available posted journal lines for ${fixture.name} match −$${fixture.fee.slice(1)}.00.`).waitFor();
+  await empty.getByText(/ask a separate reviewer to post it.*Find match again/).waitFor();
+  assert.equal(await exception.getByRole("combobox", { name: "Posted journal line" }).count(), 0);
+  for (const memo of [fixture.feeMemo, otherMemo, "REVIEW-HANDOFF", "Other company cash fixture"]) {
+    assert.equal(await exception.getByText(memo, { exact: false }).count(), 0);
+  }
+  assert.deepEqual(await fixture.available(statement.id), []);
+  check(fixture.kind + "-pending-journal-handoff-and-posted-only-candidates", true);
+  const { detail: beforeRejectedMatch } = await fixture.state();
+  await fixture.rejectPendingMatch(statement.id, fee, beforeRejectedMatch.matchRevision);
+  const { detail: afterRejectedMatch } = await fixture.state();
+  assert.equal(afterRejectedMatch.lines.find(line => line.reference === "fee").journal_id, null);
+  assert.equal(afterRejectedMatch.matchRevision, beforeRejectedMatch.matchRevision);
+  check(fixture.kind + "-pending-journal-cannot-be-saved-as-match", true);
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
@@ -592,9 +687,22 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   assert.equal(detail.lines.find(line => line.reference === "fee").journal_id, null);
   check(fixture.kind + "-csv-manual-match-and-open-exception", true);
 
-  const fee = await fixture.postFee();
+  if (bill) {
+    await postJournalAsReviewer(page, reviewerCookie, bill);
+    assert.deepEqual(await fixture.available(statement.id), [], "A posted bill does not create a bank line");
+    await asActor(page, preparerCookie, "/");
+    await openWorkspacePage(page, "Payables");
+    await page.getByLabel("As of", { exact: true }).fill(date);
+    await page.getByRole("button", { name: "Show aging", exact: true }).click();
+    await page.getByRole("listitem").filter({ hasText: "REVIEW-HANDOFF" }).getByText(/^Posted · Due/).waitFor();
+    check("bill-posted-by-separate-reviewer", true);
+  }
+  await postJournalAsReviewer(page, reviewerCookie, feePath);
   await asActor(page, preparerCookie, route);
+  assert.deepEqual((await fixture.available(statement.id)).map(candidate => candidate.id), [fee]);
   await matchStatementLine(page, exception, fixture.feeMemo);
+  assert.equal((await fixture.state()).detail.lines.find(line => line.reference === "fee").journal_id, fee);
+  check(fixture.kind + "-preparer-matches-same-line-after-reviewer-posts", true);
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();

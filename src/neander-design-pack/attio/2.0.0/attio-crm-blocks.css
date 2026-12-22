@@ -30,6 +30,7 @@
 .at-collection-toolbar>div{display:flex;align-items:center;gap:8px;min-width:0}
 .at-collection-toolbar .at-block-button,.at-collection-toolbar .at-block-select__trigger,.at-collection-toolbar .at-menu>.at-block-button{height:32px;font-size:var(--at-control-font)}
 .at-collection-toolbar__view{width:170px}
+.at-collection-toolbar .at-block-select__trigger,.at-filter-toolbar .at-filter-toolbar__filter{transition-property:box-shadow}
 .at-collection-toolbar__view .at-block-select__trigger>svg:first-child{width:18px;height:18px;padding:3px;border-radius:5px;background:var(--muted);color:var(--foreground)}
 .at-filter-toolbar{display:flex;align-items:center;gap:8px;min-height:42px;padding:5px 14px;border-bottom:1px solid var(--at-border);background:var(--at-surface)}
 .at-filter-toolbar__sort>.at-block-button{height:31px;gap:7px;padding:0 9px;color:var(--muted-foreground);font-size:var(--at-control-font)}

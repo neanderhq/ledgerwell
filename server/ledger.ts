@@ -94,11 +94,15 @@ export async function insertDraft(client: PoolClient, member: Member, entry: Ent
       JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
     throw new Problem(409, "That journal reference is already in use.");
   }
-  const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [
+  const accounts = await client.query<{ code: string; unapplied_receipts: boolean }>(
+    "select code,unapplied_receipts from accounts where workspace_id=$1 and code=any($2)", [
     member.workspace_id, entry.lines.map(line => line.account),
   ]);
   const codes = new Set(accounts.rows.map(row => row.code));
   if (entry.lines.some(line => !codes.has(line.account))) throw new Problem(400, "Select accounts from this workspace.");
+  if (openingBalance && accounts.rows.some(account => account.unapplied_receipts)) {
+    throw new Problem(400, "Record unapplied customer receipts in Receivables.", "receivables-control-account");
+  }
   await requireJournalDepartments(client, member, entry.lines);
   if (location && !await findStoreLocation(member, location, client)) throw new Problem(400, "Select a store location from this workspace.");
   await client.query(

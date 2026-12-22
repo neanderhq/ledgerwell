@@ -71,7 +71,7 @@ export function GET(request: Request, context: Context) {
         : await vendorReport(member, params.get("year")));
     }
     if (action === "accounts") {
-      const { rows } = await db().query("select code,name,kind,bank_account from accounts where workspace_id=$1 order by code", [member.workspace_id]);
+      const { rows } = await db().query("select code,name,kind,bank_account,unapplied_receipts from accounts where workspace_id=$1 order by code", [member.workspace_id]);
       return response(rows);
     }
     if (action === "financial-statements") {
