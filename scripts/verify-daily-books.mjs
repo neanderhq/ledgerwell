@@ -13,7 +13,7 @@ import {
   checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture,
 } from "../.neander/certify.mjs";
 import {
-  payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourney,
+  payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourneys,
   statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
   invoiceDraftJourney, storeLocationJourney,
 } from "../.neander/certify-browser.mjs";
@@ -367,9 +367,12 @@ assert.deepEqual(preview.mapping.map(column => column.header), ["Ref", "Posted D
 await create("bank-import", mappedBank, 409);
 await create("bank-import", { ...mappedBank, opening: "1.00", closing: "81.00", previewHash: preview.hash }, 409);
 assert.ok(!(await call("statements", { actor: reviewer })).some(row => row.account_code === bank.account && row.ends_on === bank.end));
-assert.equal((await create("bank-import", bank)).id, bank.id);
-assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
-assert.equal((await create("bank-import", { ...mappedBank, previewHash: preview.hash })).id, bank.id);
+const bankReceipt = await create("bank-import", bank);
+const storedBank = (await call("statements", { actor: reviewer })).find(row => row.id === bank.id);
+assert.ok(storedBank, "The receipt identifies a saved statement");
+assert.deepEqual(bankReceipt, { id: bank.id, accountName: storedBank.name, startsOn: bank.start, endsOn: bank.end, lineCount: 2 });
+assert.deepEqual(await create("bank-import", { ...bank, id: randomUUID() }), bankReceipt);
+assert.deepEqual(await create("bank-import", { ...mappedBank, previewHash: preview.hash }), bankReceipt);
 const unmatchedBank = await readBank(bank.id);
 const unmatchedApproval = await approveBank(bank.id, unmatchedBank.matchRevision, 409);
 assert.equal(unmatchedApproval.message, "Match every bank transaction and resolve the statement difference.");
@@ -694,10 +697,10 @@ try {
   const context = await manualBrowser.newContext({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
   const page = await context.newPage();
   await page.goto("/");
-  for (const fixture of manualFixtures) {
-    await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
-    console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
-  }
+  await manualStatementJourneys(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(`Verified ${name}.`);
+  }, manualFixtures, preparer.cookie, reviewer.cookie);
   const exclusions = await statementExclusionFixture(call, { controller, preparer, reviewer });
   await statementExclusionJourney(page, (name, result) => {
     assert.equal(result, true, name);
