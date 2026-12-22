@@ -1,6 +1,6 @@
 contract_version: 1
 id: ledgerwell
-title: Accounts
+title: Neander Accounts
 description: |
   Track invoices, bills and statement reconciliation in a shared accounting workspace.
   Review imported journals, close periods and export company financial statements.
