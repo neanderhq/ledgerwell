@@ -112,7 +112,7 @@ function JournalTotals({ totals, feedback }: { totals: ReturnType<typeof journal
 function DraftForm({ accounts, departments, locations, refresh }: { accounts: Account[]; departments: Department[]; locations: StoreLocation[]; refresh: () => Promise<void> }) {
   const [rows, setRows] = useState(() => [draftLine(0), draftLine(1)]);
   const [next, setNext] = useState(2);
-  const [version, setVersion] = useState(0);
+  const [savedId, setSavedId] = useState("");
   const [id, setId] = useState("");
   const [showErrors, setShowErrors] = useState(false);
   const amounts = rows.map(readDraftAmount);
@@ -121,7 +121,7 @@ function DraftForm({ accounts, departments, locations, refresh }: { accounts: Ac
   const feedback = incomplete ? "Totals include valid amounts only." :
     totals.difference > 0n ? "Debits exceed credits." :
       totals.difference < 0n ? "Credits exceed debits." : "Debits and credits balance.";
-  return <WorkspaceForm key={version} label="Save draft" errorAction={error =>
+  return <WorkspaceForm key={savedId} label="Save draft" errorAction={error =>
     error instanceof RequestError && error.code === "receivables-control-account"
       ? <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Open Receivables</a>
       : null
@@ -139,9 +139,12 @@ function DraftForm({ accounts, departments, locations, refresh }: { accounts: Ac
     setRows([draftLine(0), draftLine(1)]);
     setNext(2);
     setShowErrors(false);
-    setVersion(value => value + 1);
+    setSavedId(journalId);
   }}>
-    {version > 0 && <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>}
+    {savedId && <div>
+      <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>
+      <JournalLink id={savedId}>Open journal</JournalLink>
+    </div>}
     <Field id="date" label="Journal date" type="date" initial={today()} />
     <Field id="memo" label="Memo" />
     {locations.length > 0 && <StoreLocationField locations={locations} allLabel="No store location" />}
@@ -438,8 +441,9 @@ export default function Page() {
     ? journals.map(journal => journal.id === linkedJournal.id ? linkedJournal : journal)
     : [...journals, linkedJournal];
   const records: FrameworkRecord[] = visibleJournals.map(entry => {
-    const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
-    const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
+    const pending = !entry.rejected_at && !entry.posted_at;
+    const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Pending review";
+    const canReview = pending && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
     const batchAllocation = (entry.allocations?.length ?? 0) > 1;
     const canReject = canReview && (entry.standalone || entry.receipt_journal || batchAllocation) && (!member.locked_through || entry.book_date > member.locked_through);
     const totals = journalTotals(entry.lines.map(line => BigInt(line.cents)));
@@ -459,6 +463,11 @@ export default function Page() {
         primaryAction: canReview && !entry.batch_id ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
         sections: [
+          ...(pending ? [{ id: "posting", title: "Posting", content: <p className="text-sm text-muted-foreground">
+            {entry.batch_id ? "This draft is pending review. A separate reviewer must post the journal batch." :
+              canReview ? "Review the draft below, then choose Post journal." :
+                "This draft is pending review. Ask a separate reviewer to open this journal and choose Post journal."}
+          </p> }] : []),
           ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
           ...(entry.receipt_allocation ? [{ id: "receipt-allocation", title: "Allocation sources", content:
             <ul className="grid divide-y">
@@ -496,7 +505,7 @@ export default function Page() {
             </Table>
             <JournalTotals totals={totals} />
           </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
-          allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
+          allowUpload={pending && (member.uid === entry.created_by || member.role === "controller")} /> },
         ...(entry.is_invoice ? [{
           id: "invoice", title: "Invoice corrections", content: <div className="grid gap-2">
             <p className="text-sm">{entry.posted_at

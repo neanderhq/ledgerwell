@@ -97,17 +97,17 @@ function InvoiceFields({ accounts, departments, draft }: {
 
 export function InvoiceEntry({ accounts, departments, load, refresh }: EntryProps) {
   const [id, setId] = useState("");
-  const [saved, setSaved] = useState(0);
-  return <WorkspaceForm key={saved} label="Save invoice draft" onSubmit={async data => {
+  const [savedId, setSavedId] = useState("");
+  return <WorkspaceForm key={savedId} label="Save invoice draft" onSubmit={async data => {
     const itemId = id || crypto.randomUUID();
     setId(itemId);
     await load("open-item", { ...invoiceFormData(data), kind: "receivable", id: itemId });
     setId("");
     await refresh();
-    setSaved(index => index + 1);
+    setSavedId(itemId);
   }}>
-    {saved > 0 && <div>
-      <p role="status" className="text-sm">Draft saved. It will appear in aging after a reviewer posts the journal.</p>
+    {savedId && <div>
+      <p role="status" className="text-sm">Draft saved and pending review. Ask a separate reviewer to post the journal.</p>
       <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Find invoice drafts in Receivables</a>
     </div>}
     <InvoiceFields accounts={accounts} departments={departments} />
@@ -118,15 +118,15 @@ export function BillEntry({ accounts, departments, suppliers, load, refresh }: E
   const id = useRef("");
   const nextLine = useRef(1);
   const [lines, setLines] = useState([0]);
-  const [saved, setSaved] = useState(0);
+  const [savedId, setSavedId] = useState("");
   const [supplier, setSupplier] = useState("");
   const [dueMethod, setDueMethod] = useState("date");
   const supplierChoice = supplier || (suppliers.length ? "" : "new");
   const expenses = accounts.filter(account => account.kind === "expense" && !account.bank_account);
-  return <WorkspaceForm key={saved} label="Save bill draft" onSubmit={async data => {
-    id.current ||= crypto.randomUUID();
+  return <WorkspaceForm key={savedId} label="Save bill draft" onSubmit={async data => {
+    const billId = id.current ||= crypto.randomUUID();
     await load("open-item", {
-      id: id.current, kind: "payable", reference: data.get("bill-reference"),
+      id: billId, kind: "payable", reference: data.get("bill-reference"),
       ...(supplierChoice === "new" ? { counterparty: data.get("supplier-name") } : { supplierId: supplierChoice }),
       invoiceDate: data.get("invoice-date"), postingDate: data.get("posting-date"),
       ...(dueMethod === "terms" ? { termsDays: Number(data.get("terms-days")) } : { due: data.get("due") }),
@@ -142,9 +142,12 @@ export function BillEntry({ accounts, departments, suppliers, load, refresh }: E
     setLines([0]);
     setSupplier("");
     setDueMethod("date");
-    setSaved(value => value + 1);
+    setSavedId(billId);
   }}>
-    {saved > 0 && <p role="status" className="text-sm">Draft saved. It will appear in aging after a reviewer posts the journal.</p>}
+    {savedId && <div>
+      <p role="status" className="text-sm">Draft saved and pending review. Ask a separate reviewer to post the journal.</p>
+      <JournalLink id={savedId}>Open bill journal</JournalLink>
+    </div>}
     <div className="grid min-w-0 gap-2">
       <Label htmlFor="bill-supplier">Supplier</Label>
       <Select name="supplier" required value={supplierChoice} onValueChange={setSupplier}>
@@ -521,7 +524,9 @@ export function Aging({ kind, accounts, departments, load, refresh, money }: Ent
               Invoice {row.invoice_on} · GL date {row.posting_on}
               {row.posted && row.age_days !== null && row.age_days >= 0 && ` · Age ${row.age_days} ${row.age_days === 1 ? "day" : "days"}`}
             </p>}
-            <p className="text-sm text-muted-foreground">{row.posted ? `Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` : "Draft awaiting review"}</p>
+            <p className="text-sm text-muted-foreground">{row.posted ? `Posted · Due ${row.due_on} · ${money(row.outstanding_cents)} outstanding` :
+              "Pending review · A separate reviewer must post the journal."}</p>
+            {kind === "payable" && <JournalLink id={row.id}>Open bill journal</JournalLink>}
             {kind === "receivable" && row.posted && <p className="text-sm text-muted-foreground">{postedInvoiceGuidance(row.tax_bearing)}</p>}
           </div>
           {row.posted && <Button variant="outline" className="min-h-11" onClick={event => {

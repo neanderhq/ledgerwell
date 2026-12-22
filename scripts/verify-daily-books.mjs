@@ -690,6 +690,32 @@ try {
 console.log("Reconciliation discrepancy blocked without a saved report or audit event. Saved close, next-period clearing, private export and as-of journal drill-down passed.");
 
 const manualFixtures = await manualStatementFixtures(call, { controller, preparer, reviewer });
+// The hosted setup admits one company. Seed a second one only in CI's disposable database.
+const otherBooks = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+const foreignWorkspace = randomUUID();
+const foreignJournal = randomUUID();
+const foreignPreparer = randomUUID();
+const foreignReviewer = randomUUID();
+const [bankFixture] = manualFixtures;
+await otherBooks.connect();
+try {
+  await otherBooks.query("insert into workspaces (id,name) values ($1,'Fictional Other Company')", [foreignWorkspace]);
+  await otherBooks.query(`insert into members (workspace_id,uid,email,role) values
+    ($1,$2,'preparer@other.example','preparer'),($1,$3,'reviewer@other.example','reviewer')`,
+  [foreignWorkspace, foreignPreparer, foreignReviewer]);
+  await otherBooks.query(`insert into accounts (workspace_id,code,name,kind,bank_account) values
+    ($1,$2,'Other operating cash','asset',true),($1,'6107','Other processing fees','expense',false)`,
+  [foreignWorkspace, bankFixture.account]);
+  await otherBooks.query(`insert into journals (workspace_id,id,book_date,memo,created_by,posted_by,posted_at)
+    values ($1,$2,'2027-06-16','Other company cash fixture',$3,$4,now())`,
+  [foreignWorkspace, foreignJournal, foreignPreparer, foreignReviewer]);
+  await otherBooks.query(`insert into journal_lines (workspace_id,journal_id,line_no,account_code,amount_cents)
+    values ($1,$2,1,$3,$4::bigint),($1,$2,2,'6107',-($4::bigint))`,
+  [foreignWorkspace, foreignJournal, bankFixture.account, Number(bankFixture.fee) * 100]);
+} finally {
+  await otherBooks.end();
+}
+await call("journal?id=" + foreignJournal, { actor: preparer, status: 404 });
 const manualPhone = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE === "iphone-webkit";
 const manualBrowser = await (manualPhone ? webkit : chromium).launch();
 try {
