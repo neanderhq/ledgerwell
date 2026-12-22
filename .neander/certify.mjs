@@ -84,6 +84,8 @@ export async function checkOpeningBalances(request, { controller, preparer, revi
   await request("post", { actor: reviewer, data: { id: cardDraft.id, revision: draft.revision } });
   assert.ok((await request("journal?id=" + cardDraft.id, { actor: reviewer })).posted_at);
   return { id, ownerId: owner.uid };
+}
+
 export async function postInvoiceFixture(request, reviewer, id) {
   const journal = await request("journal?id=" + id, { actor: reviewer });
   assert.equal(journal.is_invoice, true);

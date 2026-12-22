@@ -143,7 +143,6 @@ export async function openingBalanceJourney(page, check, { entry, accounts }, co
   return id;
 }
 
-export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
 export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, preparerCookie) {
   const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
   await runSingleReceipt({
