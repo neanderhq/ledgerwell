@@ -5,10 +5,11 @@ import { hasReversibleLines } from "@/lib/journal-lines";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
 import { BankRules } from "./bank-rules";
-import { Aging, JournalLink, OpenItemEntry } from "./open-items";
+import { Aging, InvoiceDrafts, JournalLink, OpenItemEntry, postedInvoiceGuidance } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
 import { AddDepartment, DepartmentField, departmentLabel, type Department } from "./departments";
+import { AddStoreLocation, StoreLocationField } from "./store-locations";
 import { Attachments } from "./attachments";
 import { TaxHandoff } from "./tax-handoff";
 import { AccountForm } from "./account-form";
@@ -25,12 +26,12 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import type { Line } from "@/server/ledger";
+import type { Line, StoreLocation } from "@/server/ledger";
 import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "@/src/neander-design-pack/attio/2.0.0/AttioFramework";
 
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 type PaymentAllocation = { id: string; reference: string; cents: string };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; receipt_journal: boolean; receipt_reviewer: string | null; receipt_allocation: { receipt: string; receiptReference: string; invoice: string; invoiceReference: string } | null; allocations?: PaymentAllocation[] | null; lines: Line[] };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; receipt_journal: boolean; receipt_reviewer: string | null; receipt_allocation: { receipt: string; receiptReference: string; invoice: string; invoiceReference: string } | null; is_invoice: boolean; tax_bearing: boolean; revision: string; allocations?: PaymentAllocation[] | null; lines: Line[]; location: string | null };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; pending: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -38,7 +39,7 @@ type Balance = Account & { cents: string };
 const today = () => new Date().toISOString().slice(0, 10);
 
 class RequestError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public code?: string) {
     super(message);
   }
 }
@@ -50,7 +51,7 @@ async function load<T>(action: string, body?: Record<string, unknown>): Promise<
     body: JSON.stringify(body),
   } : undefined);
   const value = await result.json();
-  if (!result.ok) throw new RequestError(result.status, value.message);
+  if (!result.ok) throw new RequestError(result.status, value.message, value.code);
   return value;
 }
 
@@ -108,7 +109,7 @@ function JournalTotals({ totals, feedback }: { totals: ReturnType<typeof journal
   </section>;
 }
 
-function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; departments: Department[]; refresh: () => Promise<void> }) {
+function DraftForm({ accounts, departments, locations, refresh }: { accounts: Account[]; departments: Department[]; locations: StoreLocation[]; refresh: () => Promise<void> }) {
   const [rows, setRows] = useState(() => [draftLine(0), draftLine(1)]);
   const [next, setNext] = useState(2);
   const [version, setVersion] = useState(0);
@@ -120,12 +121,17 @@ function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; de
   const feedback = incomplete ? "Totals include valid amounts only." :
     totals.difference > 0n ? "Debits exceed credits." :
       totals.difference < 0n ? "Credits exceed debits." : "Debits and credits balance.";
-  return <WorkspaceForm key={version} label="Save draft" onSubmit={async data => {
+  return <WorkspaceForm key={version} label="Save draft" errorAction={error =>
+    error instanceof RequestError && error.code === "receivables-control-account"
+      ? <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Open Receivables</a>
+      : null
+  } onSubmit={async data => {
     setShowErrors(true);
     if (incomplete || totals.difference !== 0n) return;
     const journalId = id || crypto.randomUUID();
     setId(journalId);
-    await load("draft", { id: journalId, memo: data.get("memo"), date: data.get("date"),
+    const location = data.get("location");
+    await load("draft", { id: journalId, memo: data.get("memo"), date: data.get("date"), location: location === "all" ? null : location,
       lines: rows.map((row, index) => ({ account: data.get(`account-${row.id}`), amount: amounts[index].signedAmount,
         department: data.get(`department-${row.id}`) === "all" ? null : data.get(`department-${row.id}`) })) });
     await refresh();
@@ -138,6 +144,7 @@ function DraftForm({ accounts, departments, refresh }: { accounts: Account[]; de
     {version > 0 && <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>}
     <Field id="date" label="Journal date" type="date" initial={today()} />
     <Field id="memo" label="Memo" />
+    {locations.length > 0 && <StoreLocationField locations={locations} allLabel="No store location" />}
     <fieldset className="grid gap-3">
       <legend className="mb-2 text-sm font-semibold">Journal lines</legend>
       <p className="text-sm text-muted-foreground">Enter a positive amount in one column per line.</p>
@@ -328,7 +335,7 @@ function RejectJournal({ journal, refresh }: { journal: Journal; refresh: () => 
 
 export default function Page() {
   const focusWorkspace = useRef(false);
-  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[] }>();
+  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[]; locations: StoreLocation[] }>();
   const [linkedJournal, setLinkedJournal] = useState<Journal>();
   const [journalLinkError, setJournalLinkError] = useState("");
   const [ready, setReady] = useState<boolean | null>(null);
@@ -338,17 +345,18 @@ export default function Page() {
     const member = await load<Member>("workspace");
     if (member.role === "department-reader") {
       const departments = member.department_code && member.department_name ? [{ code: member.department_code, name: member.department_name }] : [];
-      setSnapshot({ member,accounts:[],journals:[],team:[],statements:[],batches:[],departments });
+      setSnapshot({ member,accounts:[],journals:[],team:[],statements:[],batches:[],departments,locations:[] });
       return;
     }
-    const [accounts, journals, team, statements, batches, departments] = await Promise.all([
+    const [accounts, journals, team, statements, batches, departments, locations] = await Promise.all([
       load<Account[]>("accounts"), load<Journal[]>("journals"),
       member.role === "controller" ? load<MemberRow[]>("team") : Promise.resolve([]),
       load<Statement[]>("statements"),
       load<Batch[]>("journal-batches"),
       load<Department[]>("departments"),
+      load<StoreLocation[]>("store-locations"),
     ]);
-    setSnapshot({ member, accounts, journals, team, statements, batches, departments });
+    setSnapshot({ member, accounts, journals, team, statements, batches, departments, locations });
   }, []);
   useEffect(() => {
     load<{ setupRequired: boolean }>("setup-status").then(value => setReady(value.setupRequired)).catch(() => setReady(false));
@@ -398,7 +406,9 @@ export default function Page() {
     }} />}
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
-  const { member, accounts, journals, team, statements, batches, departments } = snapshot;
+  const { member, accounts, journals, team, statements, batches, departments, locations } = snapshot;
+  const view = new URLSearchParams(window.location.search).get("view");
+  const initialPage = view === "receivables" ? "page:receivables" : view === "new-invoice" ? "page:new-invoice" : "object:journals";
   const accountPage = { id: "account", label: "Your account", title: "Your account", icon: "settings" as const,
     content: <WorkspaceForm label="Sign out" onSubmit={async () => {
       await load("sign-out", {});
@@ -424,10 +434,12 @@ export default function Page() {
   const records: FrameworkRecord[] = visibleJournals.map(entry => {
     const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Draft";
     const canReview = status === "Draft" && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
-    const canReject = canReview && (entry.standalone || entry.receipt_journal || Boolean(entry.allocations?.length)) && (!member.locked_through || entry.book_date > member.locked_through);
+    const batchAllocation = (entry.allocations?.length ?? 0) > 1;
+    const canReject = canReview && (entry.standalone || entry.receipt_journal || batchAllocation) && (!member.locked_through || entry.book_date > member.locked_through);
     const totals = journalTotals(entry.lines.map(line => BigInt(line.cents)));
     const debit = amount(String(totals.debit));
     const credit = amount(String(totals.credit));
+    const location = locations.find(location => location.id === entry.location);
     return {
       id: entry.id, name: entry.memo, fields: { date: entry.book_date, status, debit, credit },
       recordPage: {
@@ -448,7 +460,7 @@ export default function Page() {
               <li><JournalLink id={entry.receipt_allocation.invoice}>Invoice {entry.receipt_allocation.invoiceReference}</JournalLink></li>
             </ul>,
           }] : []),
-          ...(entry.allocations?.length ? [{ id: "allocations", title: "ACH allocations", content:
+          ...(entry.allocations?.length ? [{ id: "allocations", title: batchAllocation ? "ACH allocations" : "Invoice", content:
             <ul className="grid divide-y">{entry.allocations.map(item => <li key={item.id}
               className="flex flex-wrap items-center justify-between gap-2 py-1">
               <JournalLink id={item.id}>{item.reference}</JournalLink>
@@ -458,6 +470,9 @@ export default function Page() {
           { id: "lines", title: "Journal lines", content: entry.lines.length === 0
             ? <p className="text-sm text-muted-foreground">No ledger lines are recorded for this journal.</p>
             : <div className="grid min-w-0 gap-3">
+            {location && <dl className="flex flex-wrap gap-x-2 text-sm">
+              <dt className="text-muted-foreground">Store location</dt><dd className="min-w-0 wrap-anywhere">{location.name}</dd>
+            </dl>}
             <Table>
               <TableHeader><TableRow>
                 <TableHead>Account</TableHead><TableHead>Department</TableHead>
@@ -476,7 +491,14 @@ export default function Page() {
             <JournalTotals totals={totals} />
           </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
           allowUpload={status === "Draft" && (member.uid === entry.created_by || member.role === "controller")} /> },
-        ...(entry.posted_at && !entry.receipt_journal && hasReversibleLines(entry.lines) ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
+        ...(entry.is_invoice ? [{
+          id: "invoice", title: "Invoice corrections", content: <div className="grid gap-2">
+            <p className="text-sm">{entry.posted_at
+              ? postedInvoiceGuidance(entry.tax_bearing)
+              : "The person who created this invoice can edit the draft in Receivables while its period is open."}</p>
+            <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Open Receivables</a>
+          </div>,
+        }] : entry.posted_at && !entry.receipt_journal && hasReversibleLines(entry.lines) ? [{ id: "reverse", title: "Reverse journal", content: <Reversal original={entry} refresh={refresh} /> }] : [])],
       },
     };
   });
@@ -507,7 +529,8 @@ export default function Page() {
       ],
       records: statements.map(statement => ({
         id: statement.id, name: `${statement.name} · ${statement.starts_on} to ${statement.ends_on}`,
-        fields: { start: statement.starts_on, end: statement.ends_on, unmatched: String(statement.unmatched), status: statement.reconciled_at ? "Reconciled" : "Open" },
+        fields: { start: statement.starts_on, end: statement.ends_on, unmatched: statement.voided_at ? "—" : String(statement.unmatched),
+          status: statement.voided_at ? "Voided" : statement.reconciled_at ? "Reconciled" : "Open" },
         recordPage: {
           tabs: [{ id: "overview", label: "Transactions", icon: "note" }],
           sections: [{ id: "reconcile", title: "Statement reconciliation", content: <StatementPanel key={statement.id}
@@ -537,16 +560,19 @@ export default function Page() {
       emptyState: { title: "No journal batches", description: "Import a balanced CSV from your accounting source." },
     }],
     pages: [
-      { id: "draft", label: "New journal", title: "New journal", icon: "plus", content: <DraftForm accounts={accounts} departments={departments} refresh={refresh} /> },
+      { id: "draft", label: "New journal", title: "New journal", icon: "plus", content: <DraftForm accounts={accounts} departments={departments} locations={locations} refresh={refresh} /> },
       { id: "trial", label: "Trial balance", title: "Trial balance", icon: "chart", content: <Reports /> },
       { id: "financial", label: "Financial statements", title: "Financial statements", icon: "chart",
-        content: <Statements load={load} money={amount} departments={departments} /> },
+        content: <Statements load={load} money={amount} departments={departments} locations={locations} /> },
       { id: "import-journals", label: "Import journal CSV", title: "Import journal CSV", icon: "download",
         content: <BatchImport load={load} refresh={refresh} /> },
       { id: "import-statement", label: "Import bank CSV", title: "Import bank CSV", icon: "download",
         content: <ImportStatementForm accounts={accounts.filter(account => account.bank_account)} load={load} refresh={refresh} money={amount} /> },
       { id: "receivables", label: "Receivables", title: "Receivables aging", icon: "chart",
-        content: <Aging kind="receivable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
+        content: <div className="grid min-w-0 gap-6">
+          <InvoiceDrafts accounts={accounts} departments={departments} load={load} refresh={refresh} />
+          <Aging kind="receivable" accounts={accounts} load={load} refresh={refresh} money={amount} />
+        </div> },
       { id: "payables", label: "Payables", title: "Payables aging", icon: "chart",
         content: <Aging kind="payable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
       { id: "new-invoice", label: "New invoice", title: "New invoice", icon: "plus",
@@ -558,6 +584,8 @@ export default function Page() {
       ...(canClose ? [
         { id: "department", label: "New department", title: "New department", icon: "plus" as const,
           content: <AddDepartment create={async data => { await load("department", data); await refresh(); }} /> },
+        { id: "store-location", label: "New store location", title: "New store location", icon: "plus" as const,
+          content: <AddStoreLocation create={async data => { await load("store-location", data); await refresh(); }} /> },
         { id: "new-account", label: "New account", title: "New account", icon: "plus" as const,
           content: <AccountForm create={async data => { await load("account", data); await refresh(); }} /> },
         { id: "close", label: "Period close", title: "Period close", icon: "clock" as const, content: <WorkspaceForm label="Lock period" onSuccess="Period locked." onSubmit={async data => {
@@ -575,10 +603,11 @@ export default function Page() {
     ],
   };
   return <>
-    <AttioFramework model={model} initialPage="object:journals" actions={{
+    <AttioFramework model={model} initialPage={initialPage} actions={{
       recordAction: async (object, id, action) => {
         if (object !== "journals" || action !== "custom:post") return false;
-        await load("post", { id });
+        const journal = visibleJournals.find(entry => entry.id === id);
+        await load("post", journal?.is_invoice ? { id, revision: journal.revision } : { id });
         await refresh();
         return true;
       },
