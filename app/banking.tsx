@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
@@ -449,6 +449,12 @@ function SuggestedMatches({ statement, matchRevision, load, money, readStatement
   const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState<{ error?: boolean; text: string }>();
   const previewButton = useRef<HTMLButtonElement>(null);
+  const confirmed = useRef(false);
+  useLayoutEffect(() => {
+    if (confirming || !confirmed.current) return;
+    confirmed.current = false;
+    previewButton.current?.focus();
+  }, [confirming]);
   const stale = preview && preview.matchRevision !== matchRevision;
   const exceptionText = {
     ambiguous: "Ambiguous match",
@@ -456,15 +462,12 @@ function SuggestedMatches({ statement, matchRevision, load, money, readStatement
     unavailable: "No available same-date match",
   };
   return <section className="grid gap-3" aria-label="Suggested statement matches">
-    <WorkspaceForm label="Preview suggested matches" variant="outline" disabled={confirming} buttonRef={previewButton} onSubmit={async () => {
+    <WorkspaceForm label="Preview suggested matches" variant="outline" disabled={confirming} buttonRef={previewButton}
+      onSettled={() => previewButton.current?.focus()} onSubmit={async () => {
       setNotice(undefined);
       setPreview(undefined);
-      try {
-        await readStatement();
-        setPreview(await load<MatchPreview>("bank-match-preview?id=" + encodeURIComponent(statement)));
-      } finally {
-        requestAnimationFrame(() => previewButton.current?.focus());
-      }
+      await readStatement();
+      setPreview(await load<MatchPreview>("bank-match-preview?id=" + encodeURIComponent(statement)));
     }} />
     {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-sm text-destructive" : "text-sm"}>{notice.text}</p>}
     {preview && (stale ? <p role="status">Statement matches changed. Preview the statement again.</p>
@@ -498,8 +501,8 @@ function SuggestedMatches({ statement, matchRevision, load, money, readStatement
             setNotice({ error: true, text: cause instanceof Error ? cause.message : "Preview the statement again." });
           } finally {
             setPreview(undefined);
+            confirmed.current = true;
             setConfirming(false);
-            requestAnimationFrame(() => previewButton.current?.focus());
           }
         }} />}
       </>)}

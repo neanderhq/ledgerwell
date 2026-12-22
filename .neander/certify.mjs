@@ -804,7 +804,7 @@ export async function checkInvoiceDraftCorrection(request, { preparer, reviewer 
   assert.notEqual(savedDraft.edit.revision, original.revision);
   await update(preparer, correction, 409);
   assert.deepEqual(await readJournal(), updated);
-  check("invoice-draft-owner-update-persists-with-tax-and-stale-edit-denial", true);
+  check("invoice-draft-edits-tax-and-rejects-stale-saves", true);
 
   await request("post", { actor: preparer, data: { id, revision: updated.revision }, status: 403 });
   const missingRevision = await request("post", { actor: reviewer, data: { id }, status: 409 });
@@ -813,7 +813,7 @@ export async function checkInvoiceDraftCorrection(request, { preparer, reviewer 
   const staleRevision = await request("post", { actor: reviewer, data: { id, revision: original.revision }, status: 409 });
   assert.match(staleRevision.message, /draft changed/);
   assert.deepEqual(await readJournal(), updated);
-  check("invoice-posting-rejects-missing-and-stale-revisions", true);
+  check("invoice-posting-rejects-invalid-revisions", true);
   if (post) await post(id, correction);
   else await request("post", { actor: reviewer, data: { id, revision: updated.revision } });
   const posted = await readJournal();
@@ -844,7 +844,7 @@ export async function checkJournalCsvImport(request, { preparer, reviewer }, { o
   assert.equal(debit, "EXAMPLE-1,2027-01-15,Fictional payroll example,5000,125.00");
   assert.equal(credit, "EXAMPLE-1,2027-01-15,Fictional payroll example,1000,-125.00");
   assert.equal(extra.length, 0);
-  check("journal-csv-download-has-native-headers-and-balanced-example", true);
+  check("journal-csv-download-has-balanced-native-example", true);
 
   const source = "Fictional journal CSV example " + randomUUID();
   const read = action => request(action, { actor: reviewer });
@@ -864,7 +864,7 @@ export async function checkJournalCsvImport(request, { preparer, reviewer }, { o
   assert.deepEqual(await batches(), before, "The rejected file must not create a batch");
   assert.deepEqual(await read("journals"), beforeJournals, "The rejected file must not create a journal");
   assert.deepEqual(await balance(), beforeBalance, "The rejected file must not post to the ledger");
-  check("journal-csv-unbalanced-upload-shows-validation-without-writing", true);
+  check("journal-csv-unbalanced-upload-rejected-no-writes", true);
 
   const { id } = await submit(source, csv, 201);
   const draft = (await batches()).find(batch => batch.id === id);
@@ -881,7 +881,7 @@ export async function checkJournalCsvImport(request, { preparer, reviewer }, { o
   assert.equal((await post(preparer, 403)).message, "A reviewer must post the batch.");
   assert.equal((await readJournal()).posted_at, null);
   assert.deepEqual(await balance(), beforeBalance, "The draft must not post to the ledger");
-  check("journal-csv-preparer-saves-one-draft-and-cannot-post", true);
+  check("journal-csv-preparer-saves-draft-but-cannot-post", true);
   await post(reviewer);
   assert.ok((await batches()).find(batch => batch.id === id)?.posted_at);
   assert.ok((await readJournal()).posted_at);

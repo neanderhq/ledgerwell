@@ -139,10 +139,10 @@ export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, 
       assert.equal(await invoiceLink.getAttribute("href"), "#journals/" + invoice.id);
       await invoiceLink.click();
       await journal.getByText("Invoice " + invoice.reference + " · " + invoice.counterparty, { exact: true }).waitFor();
-      check("single-receipt-zero-difference-and-invoice-receipt-fee-links-survive-reload", true);
+      check("single-receipt-zero-difference-and-links-persist", true);
     },
   });
-  check("single-receipt-unposted-and-reused-rejected-rematch-does-not-repost", true);
+  check("single-receipt-rejects-unposted-and-reused-rematch", true);
 }
 
 export async function manualJournalJourney(page, check, memo, preparerCookie, reviewerCookie) {
@@ -194,13 +194,13 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   await expectTotal(totals, "Total credits", "$24.00");
   await expectTotal(totals, "Difference", "$1.00");
   await expectRejectedSave(page.getByRole("alert").filter({ hasText: "Debits and credits must balance." }),
-    "manual-journal-unbalanced-save-sends-no-draft-request");
+    "manual-journal-unbalanced-save-sends-no-request");
 
   // Dropping the extra credit would leave an otherwise balanced journal.
   await credit.fill("25.00");
   await otherCredit.fill("1.00");
   await expectRejectedSave(page.getByText("Line 1. Enter either a debit or a credit on this line.", { exact: true }),
-    "manual-journal-two-sided-save-sends-no-draft-request");
+    "manual-journal-two-sided-save-sends-no-request");
   await otherCredit.clear();
   await credit.clear();
   await page.getByText("Line 2. Enter a debit or credit on this line.", { exact: true }).waitFor();
@@ -237,7 +237,7 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   assert.deepEqual((await debitRow.getByRole("cell").allTextContents()).slice(-2), ["$25.00", "—"]);
   assert.deepEqual((await creditRow.getByRole("cell").allTextContents()).slice(-2), ["—", "$25.00"]);
   await expectTotal(details.getByRole("region", { name: "Journal totals" }), "Difference", "$0.00");
-  check("manual-journal-draft-persists-with-separate-columns", true);
+  check("manual-journal-draft-keeps-separate-columns", true);
 
   await asActor(page, reviewerCookie, recordPath);
   const [posted] = await Promise.all([postResponse("post"), post.click()]);
@@ -326,7 +326,7 @@ export async function storeLocationJourney(page, check, runStoreLocations, { con
       await report.getByText(`${name} · ${date} to ${date}`, { exact: true }).waitFor();
       await report.getByRole("row", { name: /Net income/ }).getByText("$" + amount, { exact: true }).waitFor();
       await assertLayout('form:has(#location), [aria-label="Profit and loss"]');
-      check("location-filtered-profit-and-loss-matches-card-sales", true);
+      check("location-profit-and-loss-matches-card-sales", true);
     },
   });
 }
@@ -406,7 +406,7 @@ async function importJuneStatement(page, check, fixture, preparerCookie) {
   assert.equal(await normalized.getByRole("listitem").count(), fixture.expectedLines.length);
   assert.deepEqual(await fixture.statements(), [], "Preview did not import any statement");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement preview fits the viewport");
-  check(fixture.kind + "-csv-normalized-preview-without-writes", true);
+  check(fixture.kind + "-csv-preview-without-writes", true);
   await page.getByRole("button", { name: "Confirm import", exact: true }).click();
   await page.getByText(/Statement imported/).waitFor();
 }
@@ -501,7 +501,7 @@ export async function suggestedMatchJourney(page, check, fixture, preparerCookie
   await region.getByText("0 suggested matches · 4 for manual review").waitFor();
   await region.getByText(/unique .*The journal line is already used/).waitFor();
   assert.equal(await confirm.count(), 0);
-  check("statement-used-journal-rejected-at-confirmation-and-preview", true);
+  check("statement-rejects-used-journal-in-preview-and-save", true);
 
   await clearElsewhere();
   await preview.click();
@@ -530,7 +530,7 @@ export async function suggestedMatchJourney(page, check, fixture, preparerCookie
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
-  check("statement-confirm-reload-manual-review-and-separate-close", true);
+  check("statement-confirm-reload-and-independent-close", true);
 
   const remaining = await fixture.postRemaining();
   await fixture.confirm({ id, matchRevision: manual.matchRevision, matches: [...remaining, overwrite] }, 409);
@@ -742,7 +742,7 @@ export async function structuredBillJourney(page, check, runBills, preparerCooki
     const row = page.getByRole("listitem").filter({ has: page.getByText(new RegExp(" · " + reference + "$")) });
     await row.getByText(/Invoice 2026-09-15 · GL date 2026-11-02 · Age 62 days/).waitFor();
     await row.getByText("Due 2026-11-14 · $35.10 outstanding", { exact: true }).waitFor();
-    check("structured-bills-reuse-supplier-and-age-from-invoice-date", true);
+    check("structured-bills-reuse-supplier-and-age", true);
     await row.getByRole("button", { name: "Record settlement" }).click();
     await choose(page, "Settlement type", "Credit");
     await page.getByLabel("Settlement date", { exact: true }).fill(asOf);
@@ -762,7 +762,7 @@ export async function structuredBillJourney(page, check, runBills, preparerCooki
     return response.json();
   }
   await runBills({ saveInBrowser, creditInBrowser });
-  check("structured-bill-credit-reduces-only-selected-department-expense", true);
+  check("structured-bill-credit-reduces-selected-expense", true);
 }
 
 export async function journalCsvBrowserJourney(page, check, runJournalCsv, preparerCookie, scanForm = async () => {}) {
@@ -848,7 +848,7 @@ export async function invoiceDraftJourney(page, check, runInvoiceDraft, preparer
       await page.getByRole("alert").filter({ hasText: /control account.*Receivables/ }).waitFor();
       await page.getByRole("link", { name: "Open Receivables", exact: true }).click();
       await drafts.getByRole("link", { name: "New invoice", exact: true }).click();
-      check("invoice-journal-rejection-explains-and-links-to-receivables", true);
+      check("invoice-journal-rejection-links-to-receivables", true);
       for (const [label, value] of [
         ["Customer", invoice.counterparty], ["Invoice reference", invoice.reference], ["Document date", invoice.date],
         ["Due date", invoice.due], ["Subtotal before tax (USD)", invoice.amount],
@@ -870,7 +870,7 @@ export async function invoiceDraftJourney(page, check, runInvoiceDraft, preparer
       const otherDraft = row(invoice.reference);
       await otherDraft.getByText("Only the person who created this draft can edit it.", { exact: true }).waitFor();
       assert.equal(await otherDraft.getByRole("button", { name: /^Edit draft/ }).count(), 0);
-      check("invoice-draft-explains-why-other-reviewer-cannot-edit", true);
+      check("invoice-draft-explains-reviewer-edit-restriction", true);
       await asActor(page, preparerCookie, receivables);
       await row(invoice.reference).getByRole("button", { name: "Edit draft " + invoice.reference, exact: true }).click();
       const editor = page.getByRole("region", { name: "Edit invoice draft " + invoice.reference, exact: true });
@@ -962,7 +962,7 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
   await receipt.getByText("duplicate-debit", { exact: true }).waitFor();
   assert.equal(await page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem").count(), 1);
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The import receipt fits the viewport");
-  check("duplicate-debit-single-import-with-audited-exclusion-and-no-posting", true);
+  check("duplicate-debit-audited-exclusion-without-posting", true);
 }
 
 export async function checkHostedPayout({

@@ -431,7 +431,7 @@ export function Aging({ kind, accounts, departments, load, refresh, money }: Ent
           <Label htmlFor="settlement-kind">Settlement type</Label>
           <Select value={mode} onValueChange={value => {
             setSettlementAccount("");
-            setMode(value === "credit" || value === "card" ? "credit" : "payment");
+            setMode(value === "credit" || value === "card" ? value : "payment");
           }}>
             <SelectTrigger id="settlement-kind" className="min-h-11 w-full"><SelectValue /></SelectTrigger>
             <SelectContent>
