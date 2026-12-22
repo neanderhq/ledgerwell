@@ -3,6 +3,7 @@ import { chromium } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { mkdir } from "node:fs/promises";
 import { resolve } from "node:path";
+import { waitForJournals } from "./ledger-browser-journey.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
 const email = process.env.LEDGERWELL_TEST_EMAIL;
@@ -42,7 +43,7 @@ try {
     await page.goto(origin + "/?" + new URLSearchParams({ entry: "sign-in", oobCode: code }));
     await page.getByLabel("Email").fill(email);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await page.getByText("All Journals", { exact: true }).first().waitFor();
+    await waitForJournals(page);
     await audit("journals");
     await page.screenshot({ path: resolve(evidence, `journals-${width}.png`) });
     if (width > 768) {
@@ -52,11 +53,11 @@ try {
       await page.getByRole("option", { name: /Operating cash/ }).click();
       await page.getByRole("combobox", { name: "Account 2" }).click();
       await page.getByRole("option", { name: /Contributed capital/ }).click();
-      await page.getByLabel("Amount 1").fill("25.00");
-      await page.getByLabel("Amount 2").fill("-24.00");
+      await page.getByLabel("Debit 1").fill("25.00");
+      await page.getByLabel("Credit 2").fill("24.00");
       await page.getByRole("button", { name: "Save draft" }).click();
-      await page.getByRole("alert").getByText("Debits and credits must balance.").waitFor();
-      await page.getByLabel("Amount 2").fill("-25.00");
+      await page.getByRole("alert").filter({ hasText: "Debits and credits must balance." }).waitFor();
+      await page.getByLabel("Credit 2").fill("25.00");
       await page.getByRole("button", { name: "Save draft" }).click();
       await page.getByText("Draft saved. Ask a reviewer to post it.").waitFor();
       await audit("new journal");

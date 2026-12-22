@@ -56,7 +56,6 @@ export class Pool {
 }
 
 export const Storage = undefined;
-export class GoogleAuth {}
 
 test("Ledgerwell requires the provider identity to have the invited email verified", async t => {
   const environment = {
@@ -77,7 +76,7 @@ test("Ledgerwell requires the provider identity to have the invited email verifi
   });
 
   const dependencies = new Set(["firebase-admin/app", "firebase-admin/auth", "next/headers",
-    "pg", "@google-cloud/storage", "google-auth-library"]);
+    "pg", "@google-cloud/storage"]);
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
       if (dependencies.has(specifier)) return nextResolve(import.meta.url, context);

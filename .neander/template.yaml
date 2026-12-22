@@ -16,10 +16,10 @@ included:
   - Controller, preparer and reviewer accounts
   - Private journal attachments
   - Starter chart of accounts in US dollars
-thumbnail: template/thumbnail.png
+thumbnail: .neander/screenshots/cover.png
 screenshots:
-  - template/screenshots/bank-statements.png
-  - template/screenshots/financial-statements.png
+  - .neander/screenshots/bank-statements.png
+  - .neander/screenshots/financial-statements.png
 commands:
   install: [pnpm, install, --frozen-lockfile]
   check: [pnpm, run, check]

@@ -1,16 +1,16 @@
 import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
 import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signInWithLink, signOut } from "@/server/auth";
-import { candidates, confirmMatches, importStatement, listStatements, previewMatches, reconcile, statementDetails, updateMatch } from "@/server/banking";
+import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewStatement, reconcile, statementDetails, updateMatch, voidStatement } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
-import { createOpenItem, listOpenItems, recordAchBatch, recordSettlement } from "@/server/open-items";
+import { createOpenItem, listInvoiceDrafts, listOpenItems, recordAchBatch, recordSettlement, updateInvoiceDraft } from "@/server/open-items";
 import { financialStatements } from "@/server/statements";
 import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
 import { listAttachments } from "@/server/attachments";
 import { db } from "@/server/db";
 import { Problem, uuid } from "@/server/http";
-import { addAccount, addDepartment, draft, entries, lockPeriod, post, reject, reverse, trialBalance } from "@/server/ledger";
+import { addAccount, addDepartment, addStoreLocation, draft, entries, lockPeriod, post, reject, reverse, storeLocations, trialBalance } from "@/server/ledger";
 
 type Context = { params: Promise<{ action: string }> };
 export const dynamic = "force-dynamic";
@@ -23,7 +23,7 @@ async function handle(read: () => Promise<Response>) {
   try {
     return await read();
   } catch (error) {
-    if (error instanceof Problem) return response({ message: error.message }, error.status);
+    if (error instanceof Problem) return response({ message: error.message, code: error.code }, error.status);
     console.error("Ledger request failed", error instanceof Error ? error.name : "RequestError");
     return response({ message: "The request could not be completed. Try again." }, 500);
   }
@@ -48,9 +48,11 @@ export function GET(request: Request, context: Context) {
       if (params.has("department") && params.get("department") !== member.department_code) {
         throw new Problem(403, "This account is assigned to a different department.");
       }
+      if (params.has("location")) throw new Problem(403, "This account can view its department report only.");
       return response(await financialStatements(member,params.get("from"),params.get("through"),member.department_code));
     }
     if (action === "journals") return response(await entries(member));
+    if (action === "store-locations") return response(await storeLocations(member));
     if (action === "journal") {
       const [journal] = await entries(member, uuid(new URL(request.url).searchParams.get("id")));
       if (!journal) throw new Problem(404, "This journal is unavailable.");
@@ -73,10 +75,11 @@ export function GET(request: Request, context: Context) {
     }
     if (action === "financial-statements") {
       const params = new URL(request.url).searchParams;
-      return response(await financialStatements(member, params.get("from"), params.get("through"), params.get("department")));
+      return response(await financialStatements(member, params.get("from"), params.get("through"), params.get("department"), params.get("location")));
     }
     if (action === "trial-balance") return response(await trialBalance(member, new URL(request.url).searchParams.get("date")));
     if (action === "open-items") return response(await listOpenItems(member, new URL(request.url).searchParams.get("date")));
+    if (action === "invoice-drafts") return response(await listInvoiceDrafts(member));
     if (action === "batch-detail") return response(await batchDetail(member, new URL(request.url).searchParams.get("id")));
     if (action === "attachments") return response(await listAttachments(member,new URL(request.url).searchParams.get("journal")));
     if (action === "journal-batches") return response(await listBatches(member));
@@ -147,7 +150,7 @@ export function POST(request: Request, context: Context) {
       throw new Problem(415, "Send the form as JSON.");
     }
     const bodyLimit = action === "bank-match-confirm" ? 72000 : 32768;
-    const body = await readForm(request, ["bank-import", "batch-import"].includes(action) ? 512000 : bodyLimit);
+    const body = await readForm(request, ["bank-import", "bank-import-preview", "batch-import"].includes(action) ? 512000 : bodyLimit);
     if (action === "sign-in") throw new Problem(401, "Sign in with a link sent to your email.");
     if (action === "send-setup-link" || action === "send-sign-in-link") {
       return response(await requestEmailLink(body, expected, action === "send-setup-link"));
@@ -158,23 +161,27 @@ export function POST(request: Request, context: Context) {
     const member = await signedIn();
     if (member.role === "department-reader") throw new Problem(403, "Department report access is read-only.");
     if (action === "open-item") return response(await createOpenItem(member, body), 201);
+    if (action === "invoice-draft-update") return response(await updateInvoiceDraft(member, body));
     if (action === "batch-ach") return response(await recordAchBatch(member, body), 201);
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
     if (action === "batch-post") return response(await postBatch(member, body.id));
     if (action === "bank-rule") return response(await saveBankRule(member, body));
+    if (action === "bank-import-preview") return response(await previewStatement(member, body));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
     if (action === "bank-match") return response(await updateMatch(member, body));
     if (action === "bank-match-confirm") return response(await confirmMatches(member, body));
     if (action === "bank-rule-match") return response(await updateMatch(member, body, true));
     if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
+    if (action === "bank-void") return response(await voidStatement(member, body));
     if (action === "department") return response(await addDepartment(member, body), 201);
+    if (action === "store-location") return response(await addStoreLocation(member, body), 201);
     if (action === "account") return response(await addAccount(member, body), 201);
     if (action === "member-access") return response(await setMemberAccess(member,body));
     if (action === "member") return response(await inviteMember(member, body, expected), 201);
     if (action === "member-invitation-cancel") return response(await cancelInvitation(member, body));
     if (action === "draft") return response(await draft(member, body), 201);
-    if (action === "post") return response(await post(member, body.id));
+    if (action === "post") return response(await post(member, body.id, body.revision));
     if (action === "reject") return response(await reject(member, body.id));
     if (action === "reverse") return response(await reverse(member, body), 201);
     if (action === "lock") return response(await lockPeriod(member, body.date));

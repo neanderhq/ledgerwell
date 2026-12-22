@@ -36,6 +36,11 @@ x-neander:
       required: false
       source: provisioned
       provider: IdentityPlatform
+    - service: web
+      name: NEANDER_AUTH_CREDENTIAL_MODE
+      required: false
+      source: provisioned
+      provider: IdentityPlatform
   probes:
     - path: /api/health
       success_status_range: 2xx
