@@ -4,6 +4,137 @@ import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 
+export async function postInvoiceFixture(request, reviewer, id) {
+  const journal = await request("journal?id=" + id, { actor: reviewer });
+  assert.equal(journal.is_invoice, true);
+  assert.ok(journal.revision, "Invoice journal must include the reviewed revision");
+  return request("post", { actor: reviewer, data: { id, revision: journal.revision } });
+}
+
+export async function checkStoreLocations(request, { controller, preparer, reviewer }, browser) {
+  const date = "2028-02-02";
+  const reportQuery = `financial-statements?from=${date}&through=${date}`;
+  const read = (action, status = 200) => request(action, { actor: reviewer, status });
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const sales = [
+    { name: "Fictional Harbor Store", memo: "Harbor store card sales", amount: "100.00", cents: "10000" },
+    { name: "Fictional Hill Store", memo: "Hill store card sales", amount: "150.00", cents: "15000" },
+  ];
+  const saleDraft = (memo, location, amount) => ({ id: randomUUID(), date, memo, location, lines: [
+    { account: "1150", amount }, { account: "4000", amount: "-" + amount, department: "FIN" },
+  ] });
+  const departments = await read("departments");
+  await create("store-location", { name: "Preparer cannot create a store" }, 403);
+  await request("store-location", { actor: reviewer, data: { name: "Reviewer cannot create a store" }, status: 403 });
+  await request("store-locations", { status: 401 });
+  const locations = [];
+  for (const sale of sales) {
+    locations.push(browser ? await browser.addLocation(sale.name)
+      : await request("store-location", { actor: controller, data: { name: sale.name }, status: 201 }));
+  }
+  assert.deepEqual(await read("store-locations"), locations);
+  assert.deepEqual(await read("departments"), departments, "Locations do not change the department taxonomy");
+  const unknown = randomUUID();
+  await create("draft", saleDraft("Unknown store sale", unknown, "99.00"), 400);
+  await read(reportQuery + "&location=" + unknown, 404);
+  const untagged = saleDraft("Untagged card sales", undefined, "25.00");
+  await create("draft", untagged);
+  await request("post", { actor: reviewer, data: { id: untagged.id } });
+  assert.equal((await read("journal?id=" + untagged.id)).location, null);
+  const journals = [];
+  for (const [index, sale] of sales.entries()) {
+    const location = locations[index];
+    const draft = saleDraft(sale.memo, location.id, sale.amount);
+    const id = browser ? await browser.save({ ...sale, date }) : (await create("draft", draft)).id;
+    await create("draft", { ...draft, id });
+    await create("draft", { ...draft, id, location: locations[1 - index].id }, 409);
+    assert.equal((await read("journal?id=" + id)).location, location.id);
+    await create("post", { id }, 403);
+    assert.equal((await read(reportQuery + "&location=" + location.id)).netIncome, "0", "Drafts are excluded from location reports");
+    if (browser) await browser.post(id, sale);
+    else await request("post", { actor: reviewer, data: { id } });
+    const posted = await read("journal?id=" + id);
+    assert.ok(posted.posted_at);
+    assert.equal(posted.location, location.id);
+    journals.push(id);
+  }
+  for (const [index, sale] of sales.entries()) {
+    const location = locations[index];
+    const report = await read(reportQuery + "&location=" + location.id);
+    assert.deepEqual(report.location, location);
+    assert.equal(report.balanceSheet, null);
+    assert.equal(report.netIncome, sale.cents);
+    assert.equal((await read(reportQuery + "&department=FIN&location=" + location.id)).netIncome, sale.cents);
+    assert.equal((await read(reportQuery + "&department=SAL&location=" + location.id)).netIncome, "0");
+    await browser?.report(sale, date);
+  }
+  assert.equal((await read(reportQuery)).netIncome, "27500", "Company-wide statements include both stores and untagged sales");
+  const reversal = { id: randomUUID(), source: journals[0], date: "2028-02-03" };
+  await create("reverse", reversal);
+  await request("post", { actor: reviewer, data: { id: reversal.id } });
+  assert.equal((await read("journal?id=" + reversal.id)).location, locations[0].id);
+  assert.equal((await read(`financial-statements?from=${date}&through=${reversal.date}&location=${locations[0].id}`)).netIncome, "0");
+  return { locations, reportQuery, foreignDraft: untagged, date };
+}
+
+export async function checkStatementVoid(request, { controller, preparer, reviewer }, reviewBrowser) {
+  const date = "2026-10-31";
+  const account = "1057";
+  const offset = "1058";
+  for (const [code, name] of [[account, "Statement correction bank"], [offset, "Statement correction transfer"]]) {
+    await request("account", { actor: controller, status: 201,
+      data: { code, name, kind: "asset", bankAccount: code === account } });
+  }
+  const journal = randomUUID();
+  await request("draft", { actor: preparer, status: 201, data: {
+    id: journal, date, memo: "Fictional bank transfer", lines: [{ account, amount: "5" }, { account: offset, amount: "-5" }],
+  } });
+  await request("post", { actor: reviewer, data: { id: journal } });
+
+  const reference = "transfer-void-check";
+  const statement = {
+    id: randomUUID(), account, start: date, end: date, opening: "0", closing: "5",
+    csv: `reference,date,description,amount\n${reference},${date},Incorrect transfer memo,5`,
+  };
+  const corrected = { ...statement, id: randomUUID(), csv: statement.csv.replace("Incorrect transfer memo", "Corrected transfer memo") };
+  const importBank = (data, status = 201) => request("bank-import", { actor: preparer, data, status });
+  const read = id => request("statement?id=" + id, { actor: reviewer });
+  const match = id => request("bank-match", { actor: preparer, data: { id, reference, journal, line: 1 } });
+  const period = { actor: controller, data: { date } };
+  await request("bank-import", { actor: controller, data: statement, status: 201 });
+  await match(statement.id);
+  const reviewed = await read(statement.id);
+  assert.equal(reviewed.lines[0].journal_id, journal);
+  assert.match((await request("lock", { ...period, status: 409 })).message, /outstanding statements/);
+  await importBank(corrected, 409);
+
+  const reason = "The source file has the wrong transfer memo.";
+  const data = { id: statement.id, reason, matchRevision: reviewed.matchRevision };
+  await request("bank-void", { actor: preparer, data, status: 403 });
+  assert.match((await request("bank-void", { actor: controller, data, status: 403 })).message, /void your statement/);
+  assert.deepEqual(await read(statement.id), reviewed, "A controller cannot void their own current import");
+  await request("bank-void", { actor: reviewer, data: { ...data, matchRevision: 0 }, status: 409 });
+  if (reviewBrowser) await reviewBrowser(statement.id, reason);
+  else await request("bank-void", { actor: reviewer, data });
+  assert.deepEqual(await request("bank-void", { actor: reviewer, data }), { id: statement.id });
+
+  const archived = await read(statement.id);
+  assert.ok(archived.voidedAt);
+  assert.equal(archived.voidedBy, (await request("workspace", { actor: reviewer })).uid);
+  assert.equal(archived.voidReason, reason);
+  assert.deepEqual(archived.lines, reviewed.lines, "Voiding retains the original statement rows and match evidence");
+  await request("bank-reconcile", { actor: reviewer, data, status: 409 });
+  await importBank({ ...corrected, id: statement.id }, 409);
+  assert.equal((await importBank(corrected)).id, corrected.id);
+  await match(corrected.id);
+  const replacement = { id: corrected.id, matchRevision: (await read(corrected.id)).matchRevision };
+  await request("bank-reconcile", { actor: reviewer, data: replacement });
+  await request("bank-void", { actor: controller, data: { ...replacement, reason }, status: 409 });
+  assert.deepEqual(await request("lock", period), { lockedThrough: date });
+  assert.deepEqual((await read(statement.id)).lines, archived.lines, "The replacement does not change the archived evidence");
+  return statement.id;
+}
+
 export async function checkPayoutAndReceivables(request, { controller, preparer, reviewer }, reviewBrowser) {
   const reportDate = "2027-04-30";
   const payoutDate = "2027-04-15";
@@ -29,10 +160,11 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   const mismatched = await posted("Different card sale", pair("1150", "4000", "140"));
   const cash = await posted("Settled card payout", pair("1017", "1150", "245"));
   const laterCash = await posted("Second payout bank entry", pair("1017", "1150", "245"));
-  const statement = randomUUID();
-  await create("bank-import", { id: statement, account: "1017", start: "2027-04-01", end: reportDate, opening: "0.00", closing: "490.00",
-    csv: "reference,date,description,amount\npayout-one,2027-04-15,Processor settlement,245\npayout-two,2027-04-16,Other deposit,245" });
-  const detail = () => read("statement?id=" + statement);
+  const originalImport = { id: randomUUID(), account: "1017", start: "2027-04-01", end: reportDate, opening: "0.00", closing: "490.00",
+    csv: "reference,date,description,amount\npayout-one,2027-04-15,Processor settlement,245\npayout-two,2027-04-16,Other deposit,245" };
+  const statement = originalImport.id;
+  await create("bank-import", originalImport);
+  const detail = (id = statement) => read("statement?id=" + id);
   const choices = await read("payout-sources?" + new URLSearchParams({ id: statement, reference: "payout-one", journal: cash, line: "1" }));
   assert.equal(choices.account, "Card clearing");
   const sources = [{ id: first, line_no: 1 }, { id: second, line_no: 1 }, { id: fee, line_no: 2 }];
@@ -65,8 +197,27 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   const finished = await detail();
   assert.equal(finished.lines[1].journal_id, laterCash);
   assert.equal(finished.lines[1].payout_sources.length, 0);
-  await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: finished.matchRevision } });
-  await create("bank-match", { id: statement, reference: "payout-one", journal: null, matchRevision: finished.matchRevision }, 409);
+
+  const corrected = { ...originalImport, id: randomUUID(),
+    csv: originalImport.csv.replace("Processor settlement", "Corrected processor settlement") };
+  await create("bank-import", corrected, 409);
+  await request("bank-void", { actor: reviewer, data: {
+    id: statement, matchRevision: finished.matchRevision, reason: "Correct the processor settlement description.",
+  } });
+  const archived = await detail();
+  assert.ok(archived.voidedAt);
+  assert.deepEqual(archived.lines, finished.lines, "Voiding preserves the grouped payout components and the other match");
+  assert.equal((await create("bank-import", corrected)).id, corrected.id);
+  await create("bank-match", { ...payload, id: corrected.id }, 200);
+  await create("bank-match", { id: corrected.id, reference: "payout-two", journal: laterCash, line: 1 }, 200);
+  const replacement = await detail(corrected.id);
+  assert.deepEqual(replacement.lines[0].payout_sources, archived.lines[0].payout_sources,
+    "The corrected import can reuse every grouped payout component");
+  assert.equal(replacement.lines[0].journal_id, cash);
+  assert.equal(replacement.lines[1].journal_id, laterCash);
+  assert.deepEqual((await detail()).lines, archived.lines, "Rematching the replacement leaves the original history intact");
+  await request("bank-reconcile", { actor: reviewer, data: { id: corrected.id, matchRevision: replacement.matchRevision } });
+  await create("bank-match", { id: corrected.id, reference: "payout-one", journal: null, matchRevision: replacement.matchRevision }, 409);
   const nextPeriod = { id: randomUUID(), source: fee, date: "2027-05-01" };
   await create("reverse", nextPeriod);
   await request("post", { actor: reviewer, data: { id: nextPeriod.id } });
@@ -82,7 +233,8 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   const beforeAR = BigInt((await read("trial-balance?date=" + reportDate)).find(row => row.code === "1100")?.cents ?? "0");
   for (const [action, data] of [["open-item", invoice], ["settlement", receipt], ["settlement", credit]]) {
     await create(action, data);
-    await request("post", { actor: reviewer, data: { id: data.id } });
+    if (action === "open-item") await postInvoiceFixture(request, reviewer, data.id);
+    else await request("post", { actor: reviewer, data: { id: data.id } });
   }
   const aging = await read("open-items?date=" + reportDate);
   assert.equal(aging.find(row => row.id === invoice.id).outstanding_cents, "7500");
@@ -92,10 +244,84 @@ export async function checkPayoutAndReceivables(request, { controller, preparer,
   for (const [id, cents] of [[invoice.id, "30000"], [receipt.id, "-20000"], [credit.id, "-2500"]]) {
     assert(trace.find(row => row.id === id).lines.some(line => line.account === "1100" && line.cents === cents));
   }
-  return { statement, cash, invoice: invoice.id, receipt: receipt.id, credit: credit.id };
+  return { statement: corrected.id, cash, invoice: invoice.id, receipt: receipt.id, credit: credit.id };
 }
 
-export async function checkSavedReconciliation(request, { controller, preparer, reviewer }) {
+export async function checkSingleReceiptPayout(request, { preparer, reviewer }, { saveReceipt, reviewMatch } = {}) {
+  const date = "2027-05-20";
+  const through = "2027-05-31";
+  const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
+  const read = action => request(action, { actor: reviewer });
+  const post = id => request("post", { actor: reviewer, data: { id } });
+  const posted = async (memo, debit, credit, amount) => {
+    const id = randomUUID();
+    await create("draft", { id, date, memo, lines: [{ account: debit, amount }, { account: credit, amount: "-" + amount }] });
+    await post(id);
+    return id;
+  };
+  const invoice = { id: randomUUID(), kind: "receivable", counterparty: "Fictional Alder Studio",
+    reference: "ALDER-CARD", account: "4000", date, due: through, amount: "2500.00" };
+  await create("open-item", invoice);
+  await postInvoiceFixture(request, reviewer, invoice.id);
+  const receiptDraft = { id: randomUUID(), kind: "payment", item: invoice.id, date, amount: invoice.amount };
+  await create("settlement", { ...receiptDraft, account: "1150" }, 400);
+  await create("settlement", { ...receiptDraft, account: "1100", method: "card" }, 400);
+  const receipt = saveReceipt ? await saveReceipt({ invoice, date, through }) :
+    (await create("settlement", { ...receiptDraft, account: "1150", method: "card" })).id;
+  const fee = await posted("Single receipt processing fee", "6107", "1150", "75.00");
+  const wrongFee = await posted("Mismatched receipt fee", "6107", "1150", "70.00");
+  const otherFee = await posted("Another fee for reuse check", "6107", "1150", "75.00");
+  const cash = await posted("Single receipt net deposit", "1017", "1150", "2425.00");
+  const otherCash = await posted("Another deposit for reuse check", "1017", "1150", "2425.00");
+  const statement = randomUUID();
+  await create("bank-import", { id: statement, account: "1017", start: "2027-05-01", end: through,
+    opening: "490.00", closing: "5340.00",
+    csv: "reference,date,description,amount\none-receipt,2027-05-20,Single invoice payout,2425.00\nreuse-receipt,2027-05-21,Separate payout,2425.00" });
+  const detail = () => read("statement?id=" + statement);
+  const choices = (reference, journal) =>
+    read("payout-sources?" + new URLSearchParams({ id: statement, reference, journal, line: "1" }));
+  const sources = [{ id: receipt, line_no: 2 }, { id: fee, line_no: 2 }];
+  const payload = { id: statement, reference: "one-receipt", journal: cash, line: 1, matchRevision: 0, payoutSources: sources };
+  assert.equal((await choices(payload.reference, cash)).sources.some(source => source.id === receipt), false);
+  assert.match((await create("bank-match", payload, 409)).message, /no longer available/);
+  await post(receipt);
+  assert.ok((await choices(payload.reference, cash)).sources.some(source => source.id === receipt));
+  assert.match((await create("bank-match", { ...payload, payoutSources: [sources[0], { id: wrongFee, line_no: 2 }] }, 409)).message,
+    /must equal the bank deposit/);
+  assert.equal((await detail()).matchRevision, 0);
+
+  if (reviewMatch) await reviewMatch({ statement, receipt, invoice, cash, fee });
+  else await create("bank-match", payload, 200);
+  const matched = await detail();
+  const first = matched.lines.find(line => line.reference === payload.reference);
+  assert.equal(first.journal_id, cash);
+  assert.deepEqual(first.payout_sources.map(({ id, line_no }) => ({ id, line_no })).sort((a, b) => a.id.localeCompare(b.id)),
+    sources.toSorted((a, b) => a.id.localeCompare(b.id)));
+  assert.equal(first.payout_sources.reduce((sum, row) => sum + BigInt(row.amount_cents), 0n), BigInt(first.amount_cents));
+  assert.equal((await choices("reuse-receipt", otherCash)).sources.some(source => source.id === receipt), false);
+  assert.match((await create("bank-match", { ...payload, reference: "reuse-receipt", journal: otherCash,
+    matchRevision: matched.matchRevision, payoutSources: [sources[0], { id: otherFee, line_no: 2 }] }, 409)).message, /no longer available/);
+
+  const journalsBefore = await read("journals");
+  assert.deepEqual(journalsBefore.find(row => row.id === receipt).allocations,
+    [{ id: invoice.id, reference: invoice.reference, cents: "250000" }]);
+  const aging = await read("open-items?date=" + through);
+  assert.equal(aging.find(row => row.id === invoice.id).outstanding_cents, "0");
+  await create("bank-match", { id: statement, reference: payload.reference, journal: null, matchRevision: matched.matchRevision }, 200);
+  const cleared = await detail();
+  const clearedLine = cleared.lines.find(line => line.reference === payload.reference);
+  assert.equal(clearedLine.journal_id, null);
+  assert.deepEqual(clearedLine.payout_sources, []);
+  await create("bank-match", { ...payload, matchRevision: cleared.matchRevision }, 200);
+  const rematched = await detail();
+  assert.deepEqual(rematched.lines, matched.lines);
+  await create("bank-match", { ...payload, matchRevision: cleared.matchRevision }, 200);
+  assert.deepEqual(await detail(), rematched);
+  assert.deepEqual(await read("journals"), journalsBefore, "Matching, clearing and rematching leave posted journals intact");
+  return statement;
+}
+
+export async function checkSavedReconciliation(request, { controller, preparer, reviewer }, checkNoApprovalAudit) {
   const cashAccount = "1019";
   await request("account", { actor: controller, data: {
     code: cashAccount, name: "Close report bank", kind: "asset", bankAccount: true,
@@ -108,10 +334,9 @@ export async function checkSavedReconciliation(request, { controller, preparer, 
     await request("post", { actor: reviewer, data: { id } });
     return id;
   };
-  await post("Fictional report opening balance", "2027-03-31", "100.00");
   const deposit = await post("Fictional matched deposit", "2027-04-10", "60.00");
   const check = await post("Fictional check in transit", "2027-04-25", "-20.00");
-  async function close({ start, end, opening, closing, date, description, amount, journal, reference }) {
+  async function matchForClose({ start, end, opening, closing, date, description, amount, journal, reference }) {
     const id = randomUUID();
     await create("bank-import", {
       id, account: cashAccount, start, end, opening, closing,
@@ -120,12 +345,24 @@ export async function checkSavedReconciliation(request, { controller, preparer, 
     await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: 0 }, status: 409 });
     await create("bank-match", { id, reference, journal, line: 1 }, 200);
     const statement = await request("statement?id=" + id, { actor: reviewer });
-    await request("bank-reconcile", { actor: reviewer, data: { id, matchRevision: statement.matchRevision } });
-    return id;
+    return { id, matchRevision: statement.matchRevision };
   }
-  const first = await close({ start: "2027-04-01", end: "2027-04-30", opening: "100", closing: "160",
+  const approve = (data, status = 200) => request("bank-reconcile", { actor: reviewer, data, status });
+  const aprilApproval = await matchForClose({ start: "2027-04-01", end: "2027-04-30", opening: "100", closing: "160",
     date: "2027-04-10", description: "Deposit", amount: "60", journal: deposit, reference: "first-deposit" });
-  const read = id => request("reconciliation-report?id=" + id, { actor: reviewer });
+  const first = aprilApproval.id;
+  const read = (id, status = 200) => request("reconciliation-report?id=" + id, { actor: reviewer, status });
+  const statement = async () => (await request("statements", { actor: reviewer })).find(row => row.id === first);
+  assert.equal((await statement()).unmatched, 0, "All bank transactions are matched before approval");
+  const conflict = await approve(aprilApproval, 409);
+  assert.equal(conflict.message, "Resolve the unexplained ledger difference before reconciling.");
+  assert.equal((await statement()).reconciled_at, null, "The discrepancy leaves the statement open");
+  await read(first, 404);
+  await checkNoApprovalAudit?.(first);
+
+  await post("Fictional report opening balance", "2027-03-31", "100.00");
+  await approve(aprilApproval);
+  assert.ok((await statement()).reconciled_at, "The statement closes once the difference is explained");
   const april = await read(first);
   assert.deepEqual([april.statementClose, april.ledgerClose, april.outstandingNet, april.unexplained], ["16000", "14000", "-2000", "0"]);
   assert.equal(april.matched[0].journal_id, deposit);
@@ -133,8 +370,10 @@ export async function checkSavedReconciliation(request, { controller, preparer, 
   await request("reconciliation-report?id=" + first, { actor: preparer, status: 403 });
   await request("reconciliation-export?id=" + first, { status: 401 });
 
-  const second = await close({ start: "2027-05-01", end: "2027-05-31", opening: "160", closing: "140",
+  const mayApproval = await matchForClose({ start: "2027-05-01", end: "2027-05-31", opening: "160", closing: "140",
     date: "2027-05-04", description: "Check cleared", amount: "-20", journal: check, reference: "later-check" });
+  await approve(mayApproval);
+  const second = mayApproval.id;
   const may = await read(second);
   assert.equal(may.matched[0].journal_id, check);
   assert.deepEqual([may.statementClose, may.ledgerClose, may.outstandingNet, may.unexplained], ["14000", "14000", "0", "0"]);
@@ -177,8 +416,8 @@ export async function manualStatementFixtures(request, { controller, preparer, r
         opening: "0", closing, csv, csvFormat: "debit-negative" };
       assert.match((await request("bank-import-preview", { actor: preparer, status: 400,
         data: { ...input, csv: csv.replace("2027/06/10", "06/10/2027") } })).message, /ambiguous/);
-      assert.match((await request("bank-import-preview", { actor: preparer, status: 409,
-        data: { ...input, closing: "51" } })).message, /do not tie/);
+      assert.match((await request("bank-import-preview", { actor: preparer,
+        data: { ...input, closing: "51" } })).problem, /do not tie/);
       assert.deepEqual(await statements(), [], "Rejected previews left no statement");
     }
     fixtures.push({
@@ -207,6 +446,67 @@ export async function manualStatementFixtures(request, { controller, preparer, r
     });
   }
   return fixtures;
+}
+
+export async function statementExclusionFixture(request, { controller, preparer, reviewer }) {
+  const account = "1054", name = "Fictional duplicate review", opening = "8615.00", closing = "8465.00";
+  const start = "2027-06-01", end = "2027-06-30", date = "2027-06-16";
+  const reason = "Duplicate debit confirmed against the statement";
+  const headers = ["reference", "date", "description", "amount"];
+  const duplicate = ["duplicate-debit", date, "  Fictional debit  ", "-150.00"];
+  const csv = [headers.join(","), ["debit", date, "Fictional debit", "-150.00"].join(","), duplicate.join(",")].join("\n");
+  await request("account", { actor: controller, status: 201, data: { code: account, name, kind: "asset", bankAccount: true } });
+  const input = { id: randomUUID(), account, start, end, opening, closing, csv, csvFormat: "signed" };
+  const preview = data => request("bank-import-preview", { actor: preparer, data });
+  const confirm = (data, status = 201) => request("bank-import", { actor: preparer, data, status });
+  const statements = async () => (await request("statements", { actor: reviewer })).filter(row => row.account_code === account);
+  const original = await preview(input);
+  assert.equal(original.movement, "-30000");
+  assert.equal(original.difference, "-15000");
+  assert.match((await confirm({ ...input, previewHash: original.hash }, 409)).message, /do not tie/);
+
+  const priorId = randomUUID();
+  await confirm({
+    id: priorId, account, start: "2027-05-01", end: "2027-05-31", opening: "8765.00", closing: opening,
+    csv: [headers.join(","), [duplicate[0], "2027-05-16", "Prior statement debit", duplicate[3]].join(",")].join("\n"),
+  });
+  const balancedWithDuplicate = { ...input, closing: "8315.00" };
+  const conflict = await preview(balancedWithDuplicate);
+  assert.equal(conflict.difference, "0");
+  assert.match(conflict.problem, /already present on another statement/);
+  assert.deepEqual(conflict.lines.map(row => [row.row, row.referenceConflict]), [[2, false], [3, true]]);
+  assert.match((await confirm({ ...balancedWithDuplicate, previewHash: conflict.hash }, 409)).message, /already present on another statement/);
+
+  const exclusions = [{ row: 3, reason }];
+  const corrected = await preview({ ...input, exclusions });
+  assert.equal(corrected.difference, "0");
+  assert.equal(corrected.problem, null);
+  assert.match((await confirm({ ...input, exclusions: [{ row: 3, reason: " " }], previewHash: corrected.hash }, 400)).message, /reason/);
+  assert.match((await confirm({ ...input, exclusions, closing: "8466.00", previewHash: corrected.hash }, 409)).message, /do not tie/);
+  assert.match((await confirm({ ...input, exclusions: [{ row: 3, reason: "Changed reason" }], previewHash: corrected.hash }, 409)).message, /preview/i);
+  assert.deepEqual((await statements()).map(row => row.id), [priorId]);
+  async function verifyImport(data, id) {
+    assert.equal((await confirm(data)).id, id, "A retry returns the original import");
+    const rows = (await statements()).filter(row => row.id !== priorId);
+    assert.deepEqual(rows.map(row => [row.id, row.closing_cents, row.unmatched]), [[id, "846500", 1]]);
+    const detail = await request("statement?id=" + id, { actor: reviewer });
+    assert.deepEqual(detail.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [["debit", "-15000", null]]);
+    assert.deepEqual(detail.importExclusions, { headers, rows: [{
+      row: 3, reference: duplicate[0], date, label: duplicate[2].trim(), cents: "-15000", reason, cells: duplicate,
+    }] });
+    const prior = await request("statement?id=" + priorId, { actor: reviewer });
+    assert.deepEqual(prior.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [[duplicate[0], "-15000", null]]);
+    const journals = await request("journals", { actor: reviewer });
+    assert.ok(journals.every(journal => journal.lines.every(line => line.account !== account)), "Import created no journal entries");
+  }
+  return {
+    name, start, end, date, opening, closing, csv, reason, verifyImport,
+    async confirmByApi() {
+      const data = { ...input, exclusions, previewHash: corrected.hash };
+      const { id } = await confirm(data);
+      await verifyImport(data, id);
+    },
+  };
 }
 
 export async function suggestedMatchFixture(request, { controller, preparer, reviewer }) {
@@ -316,7 +616,7 @@ export async function bankRuleFixtures(request, { controller, preparer, reviewer
   return { accountName, memo, periods, importPeriod, detail, closeFirst, addCompetingJournal, matchOther };
 }
 
-export async function checkHostedAch(request, { controller, preparer, reviewer }, saveInBrowser) {
+export async function checkHostedAch(request, { controller, preparer, reviewer }, browser) {
   const account = "1049", date = "2027-08-12", through = "2027-08-31";
   const name = "Fictional ACH settlements", customer = "Fictional ACH tester customer";
   const create = (action, data, status = 201) => request(action, { actor: preparer, data, status });
@@ -328,15 +628,15 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
     const item = randomUUID();
     await create("open-item", { id: item, kind: "receivable", counterparty: customer,
       reference, account: "4000", date, due: through, amount });
-    await post(item);
+    await postInvoiceFixture(request, reviewer, item);
     invoices.push({ item, amount, reference });
   }
   const allocations = invoices.map(({ item, amount }) => ({ item, amount }));
   const newBatch = { id: randomUUID(), account, date, allocations };
   await create("batch-ach", { ...newBatch, allocations: [{ ...allocations[0], amount: "101.00" }, allocations[1]] }, 409);
-  const id = saveInBrowser ? await saveInBrowser({ date, through, name, customer, invoices }) : newBatch.id;
+  const id = browser ? await browser.saveDraft({ date, through, name, customer, invoices }) : newBatch.id;
   const batch = { ...newBatch, id };
-  if (!saveInBrowser) await create("batch-ach", batch);
+  if (!browser) await create("batch-ach", batch);
   await create("batch-ach", { ...batch, allocations: [...allocations].reverse() });
   await create("batch-ach", { ...batch, id: randomUUID() }, 409);
   await request("post", { actor: preparer, status: 403, data: { id } });
@@ -348,17 +648,98 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   assert.deepEqual(cash.allocations.map(row => row.id).sort(), invoices.map(row => row.item).sort());
 
   const statement = randomUUID();
+  const reference = "cert-ach", description = "Fictional ACH receipt";
   await create("bank-import", { id: statement, account, start: "2027-08-01", end: through,
-    opening: "0.00", closing: "250.00", csv: "reference,date,description,amount\ncert-ach,2027-08-12,Fictional ACH receipt,250.00" });
-  const candidates = await request(`bank-candidates?id=${statement}&reference=cert-ach`, { actor: preparer });
-  assert.equal(candidates.length, 1);
-  assert.equal(candidates[0].id, id);
-  await create("bank-match", { id: statement, reference: "cert-ach", journal: id, line: candidates[0].line_no }, 200);
+    opening: "0.00", closing: "250.00", csv: `reference,date,description,amount\n${reference},${date},${description},250.00` });
+  if (browser) {
+    await browser.matchAndReconcile({ statement, reference, description, journal: id, date, memo: cash.memo });
+  } else {
+    const candidates = await request(`bank-candidates?id=${statement}&reference=${reference}`, { actor: preparer });
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].id, id);
+    await create("bank-match", { id: statement, reference, journal: id, line: candidates[0].line_no }, 200);
+  }
   const matched = await request("statement?id=" + statement, { actor: reviewer });
-  await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: matched.matchRevision } });
+  assert.deepEqual(matched.lines.map(line => [line.reference, line.amount_cents, line.journal_id]), [[reference, "25000", id]]);
+  if (!browser) await request("bank-reconcile", { actor: reviewer, data: { id: statement, matchRevision: matched.matchRevision } });
   const saved = await request("reconciliation-report?id=" + statement, { actor: reviewer });
   assert.equal(saved.unexplained, "0");
   return { id, invoices };
+}
+
+export async function checkInvoiceDraftCorrection(request, { preparer, reviewer }, { save, edit, post, check = () => {} } = {}) {
+  const date = "2029-02-05", due = "2029-02-20";
+  const journal = { id: randomUUID(), date, memo: "Fictional customer invoice",
+    lines: [{ account: "1100", amount: "30.00" }, { account: "4000", amount: "-30.00" }] };
+  const reference = "Fictional draft " + randomUUID().slice(0, 8);
+  const invoice = { kind: "receivable", id: randomUUID(), date, due, reference, counterparty: "Fictional Draft Customer",
+    account: "4000", department: "FIN", amount: "30.00",
+    tax: { jurisdiction: "Fictional state", reference, taxable: "30.00", charged: "2.50" } };
+  if (save) {
+    invoice.id = await save(journal, invoice);
+  } else {
+    const rejection = await request("draft", { actor: preparer, data: journal, status: 400 });
+    assert.equal(rejection.code, "receivables-control-account");
+    assert.match(rejection.message, /control account.*Receivables/);
+    await request("open-item", { actor: preparer, data: invoice, status: 201 });
+  }
+  const id = invoice.id;
+  const readJournal = () => request("journal?id=" + id, { actor: reviewer });
+  const listDraft = async actor => (await request("invoice-drafts", { actor })).find(row => row.id === id);
+  const original = await readJournal();
+  const ownDraft = await listDraft(preparer);
+  assert.equal(ownDraft.edit.revision, original.revision);
+  assert.equal(ownDraft.edit.subtotalCents, "3000");
+  assert.equal(ownDraft.edit.tax.chargedCents, "250");
+  const otherDraft = await listDraft(reviewer);
+  assert.equal(otherDraft.edit, null);
+  assert.match(otherDraft.restriction, /created this draft/);
+
+  const correction = { ...invoice, reference: reference + " corrected", due: "2029-02-25", amount: "42.00",
+    tax: { ...invoice.tax, taxable: "42.00", charged: "3.25" }, revision: original.revision };
+  const update = (actor, data = correction, status = 200) => request("invoice-draft-update", { actor, data, status });
+  await update(reviewer, correction, 403);
+  await update(preparer, { ...correction, account: "1000" }, 400);
+  await update(preparer, { ...correction, date: "2026-07-01" }, 409);
+  assert.deepEqual(await readJournal(), original);
+  if (edit) await edit(invoice, correction);
+  else await update(preparer);
+  const updated = await readJournal();
+  assert.equal(updated.created_by, original.created_by);
+  assert.equal(updated.posted_at, null);
+  assert.equal(updated.memo, `Invoice ${correction.reference} · ${invoice.counterparty}`);
+  assert.deepEqual(updated.lines.map(({ account, cents, department }) => [account, cents, department]),
+    [["1100", "4525", null], ["4000", "-4200", "FIN"], ["2300", "-325", null]]);
+  const savedDraft = await listDraft(preparer);
+  assert.equal(savedDraft.due, correction.due);
+  assert.equal(savedDraft.edit.tax.chargedCents, "325");
+  assert.notEqual(savedDraft.edit.revision, original.revision);
+  await update(preparer, correction, 409);
+  assert.deepEqual(await readJournal(), updated);
+  check("invoice-draft-owner-update-persists-with-tax-and-stale-edit-denial", true);
+
+  await request("post", { actor: preparer, data: { id, revision: updated.revision }, status: 403 });
+  const missingRevision = await request("post", { actor: reviewer, data: { id }, status: 409 });
+  assert.match(missingRevision.message, /review the current draft/);
+  assert.deepEqual(await readJournal(), updated);
+  const staleRevision = await request("post", { actor: reviewer, data: { id, revision: original.revision }, status: 409 });
+  assert.match(staleRevision.message, /draft changed/);
+  assert.deepEqual(await readJournal(), updated);
+  check("invoice-posting-rejects-missing-and-stale-revisions", true);
+  if (post) await post(id, correction);
+  else await request("post", { actor: reviewer, data: { id, revision: updated.revision } });
+  const posted = await readJournal();
+  assert.ok(posted.posted_at);
+  assert.equal(posted.tax_bearing, true);
+  assert.equal(await listDraft(preparer), undefined);
+  await update(preparer, { ...correction, revision: posted.revision }, 409);
+  assert.deepEqual(await readJournal(), posted);
+  const aging = await request("open-items?date=" + correction.due, { actor: reviewer });
+  const postedInvoice = aging.find(row => row.id === id);
+  assert.equal(postedInvoice.outstanding_cents, "4525");
+  assert.equal(postedInvoice.tax_bearing, true);
+  check("corrected-invoice-separately-posted-and-immutable", true);
+  return id;
 }
 
 export async function checkJournalCsvImport(request, { preparer, reviewer }, { origin, download, upload, check = () => {} }) {
@@ -457,24 +838,19 @@ async function certify() {
   }
 
   async function mailRequest(path, { token, body, method = body ? "POST" : "GET", status = 200 } = {}) {
-    const response = await fetch(new URL(path, "https://api.mail.tm"), {
+    const send = () => fetch(new URL(path, "https://api.mail.tm"), {
       method, redirect: "error", signal: AbortSignal.timeout(10000),
       headers: { ...(token && { authorization: `Bearer ${token}` }), ...(body && { "content-type": "application/json" }) },
       ...(body && { body: JSON.stringify(body) }),
     });
-    assert.equal(response.status, status, "Disposable certification inbox request");
+    let response = await send();
+    for (let attempt = 0; method === "GET" && (response.status === 429 || response.status >= 500) && attempt < 3; attempt++) {
+      await response.body?.cancel();
+      await pause(3000 * (attempt + 1));
+      response = await send();
+    }
+    assert.equal(response.status, status, `Disposable certification inbox ${method} ${path.split("/")[1]}`);
     return status === 204 ? undefined : response.json();
-  }
-
-  async function createInbox(actor) {
-    const domains = await mailRequest("/domains");
-    const domain = domains["hydra:member"].find(item => item.isActive && !item.isPrivate)?.domain;
-    assert.ok(domain, "A disposable mail domain is available");
-    actor.email = `ledgerwell-${actor.role}-${suffix}@${domain}`;
-    const body = { address: actor.email, password: randomUUID() + "aD9#" };
-    const account = await mailRequest("/accounts", { body, status: 201 });
-    actor.inboxId = account.id;
-    ({ token: actor.mailToken } = await mailRequest("/token", { body }));
   }
 
   async function emailLink(actor, entry) {
@@ -525,25 +901,26 @@ async function certify() {
   assert.ok(code, "The first publisher received the normal verification link");
   await request("setup", { actor: controller, data: { email: controller.email, code, name: "Northline Systems" }, status: 201 });
   await request("setup", { data: { email: controller.email, code, name: "Another workspace" }, status: 409 });
+  if (!local) {
+    preparer.email = process.env.NEANDER_CERTIFICATION_EDITOR_INBOX;
+    preparer.mailToken = process.env.NEANDER_CERTIFICATION_EDITOR_MAIL_TOKEN;
+    reviewer.email = process.env.NEANDER_CERTIFICATION_REVIEWER_INBOX;
+    reviewer.mailToken = process.env.NEANDER_CERTIFICATION_REVIEWER_MAIL_TOKEN;
+    assert.ok(preparer.email && preparer.mailToken && reviewer.email && reviewer.mailToken,
+      "Require separate run-scoped preparer and reviewer inboxes");
+    assert.equal(new Set([controller.email, preparer.email, reviewer.email]).size, 3);
+  }
   for (const actor of [preparer, reviewer]) {
-    try {
-      if (!local) await createInbox(actor);
-      const data = { email: actor.email, role: actor.role };
-      assert.deepEqual(await request("member", { actor: controller, data, status: 201 }), { invited: true, linkSent: true });
-      const pending = (await request("team", { actor: controller })).find(row => row.email === actor.email);
-      assert.ok(pending?.pending && !pending.active);
-      await request("workspace", { actor, status: 401 });
-      await request("sign-in", { data: { email: actor.email, password: randomUUID() }, status: 401 });
-      const code = await emailLink(actor, "sign-in");
-      assert.ok(code, "The invited member received a sign-in link");
-      await request("redeem-sign-in-link", { actor, data: { email: actor.email, code } });
-      assert.equal((await request("workspace", { actor })).role, actor.role);
-    } finally {
-      if (actor.mailToken && actor.inboxId) {
-        await mailRequest("/accounts/" + encodeURIComponent(actor.inboxId), { token: actor.mailToken, method: "DELETE", status: 204 })
-          .catch(() => console.warn("Could not delete the disposable certification inbox."));
-      }
-    }
+    const data = { email: actor.email, role: actor.role };
+    assert.deepEqual(await request("member", { actor: controller, data, status: 201 }), { invited: true, linkSent: true });
+    const pending = (await request("team", { actor: controller })).find(row => row.email === actor.email);
+    assert.ok(pending?.pending && !pending.active);
+    await request("workspace", { actor, status: 401 });
+    await request("sign-in", { data: { email: actor.email, password: randomUUID() }, status: 401 });
+    const code = await emailLink(actor, "sign-in");
+    assert.ok(code, "The invited member received a sign-in link");
+    await request("redeem-sign-in-link", { actor, data: { email: actor.email, code } });
+    assert.equal((await request("workspace", { actor })).role, actor.role);
   }
 
   const date = "2026-09-15";
@@ -605,20 +982,34 @@ async function certify() {
   const runBrowser = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE
     ? (await import(browserPath)).checkHostedPayout : undefined;
   const actors = { controller, preparer, reviewer };
+  await checkStatementVoid(request, actors);
   let ach;
-  const runAch = async saveInBrowser => ach = await checkHostedAch(request, actors, saveInBrowser);
+  let singleReceipt;
+  const runAch = async browser => ach = await checkHostedAch(request, actors, browser);
+  const runSingleReceipt = async browser => singleReceipt = await checkSingleReceiptPayout(request, actors, browser);
   const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
+  const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
+  const runStoreLocations = browser => checkStoreLocations(request, actors, browser);
+  const exclusions = await statementExclusionFixture(request, actors);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     const statements = await manualStatementFixtures(request, actors);
     const bankRules = await bankRuleFixtures(request, actors);
     const suggestions = await suggestedMatchFixture(request, actors);
-    await runBrowser({ origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie,
-      controllerCookie: controller.cookie, fixture, statements, bankRules, suggestions, runAch, runJournalCsv });
+    await runBrowser({
+      origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, controllerCookie: controller.cookie,
+      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft, runStoreLocations,
+    });
   }));
 
   const close = await checkSavedReconciliation(request, actors);
+  singleReceipt ??= await runSingleReceipt();
   ach ??= await runAch();
-  if (!runBrowser) await runJournalCsv();
+  if (!runBrowser) {
+    await exclusions.confirmByApi();
+    await runJournalCsv();
+    await runInvoiceDraft();
+    await runStoreLocations();
+  }
 
   await request("sign-out", { actor: reviewer, data: {} });
   await request("workspace", { actor: reviewer, status: 401 });
@@ -626,7 +1017,19 @@ async function certify() {
   await writeFile(process.argv[2], JSON.stringify({
     auth: { status: "passed", reference: "Verified publisher setup, pending invitations, recipient redemption and session revocation" },
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
-    database: { status: "passed", reference: "Independent draft rejection blocked posting and cleared period close. Payout " + payout.statement + " tied 100 + 150 - 5 to 245; invoice " + payout.invoice + " tied 300 - 200 - 25 to 75; close " + close.first + " retained the outstanding 20; ACH " + ach.id + " recorded one 250 cash entry with two invoice links. The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch." },
+    database: { status: "passed", reference: [
+      "Independent draft rejection blocked posting and cleared period close.",
+      "A controller could not void their own import. An independent reviewer voided it, retained its match history, and released the cutoff and reference for a corrected import. The reconciled replacement could not be voided.",
+      `Payout ${payout.statement} tied 100 + 150 - 5 to 245 and reused the components retained in the voided original's history.`,
+      `Single-receipt payout ${singleReceipt} tied 2500 - 75 to 2425 with invoice and fee links and no duplicate postings after rematch.`,
+      `Invoice ${payout.invoice} tied 300 - 200 - 25 to 75. Close ${close.first} retained the outstanding 20.`,
+      "A fully matched statement with an unexplained difference stayed open without a saved report, then closed after the opening balance posted.",
+      `ACH ${ach.id} recorded one 250 cash entry with two invoice links.`,
+      "The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch.",
+      "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits.",
+      "Two fictional card-sales journals retained their store locations through independent posting and appeared separately in location-filtered profit and loss. Untagged sales remained valid.",
+      "Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt.",
+    ].join(" ") },
   }));
 }
 

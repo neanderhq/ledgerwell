@@ -18,12 +18,12 @@ export function Field({ id, label, type = "text", initial, autoComplete, hint }:
   </div>;
 }
 
-export function WorkspaceForm({ children, label, onSubmit, onSuccess, disabled = false, variant = "default", buttonRef }: {
+export function WorkspaceForm({ children, label, onSubmit, onSuccess, errorAction, onCancel, disabled = false, variant = "default", buttonRef }: {
   children?: ReactNode; label: string; onSubmit: Submit; onSuccess?: string; disabled?: boolean; variant?: "default" | "outline";
-  buttonRef?: Ref<HTMLButtonElement>;
+  buttonRef?: Ref<HTMLButtonElement>; errorAction?: (error: Error) => ReactNode; onCancel?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<{ error: boolean; text: string }>();
+  const [notice, setNotice] = useState<{ text: string; error?: Error }>();
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || disabled) return;
@@ -32,17 +32,24 @@ export function WorkspaceForm({ children, label, onSubmit, onSuccess, disabled =
     setNotice(undefined);
     try {
       await onSubmit(data);
-      if (onSuccess) setNotice({ error: false, text: onSuccess });
+      if (onSuccess) setNotice({ text: onSuccess });
     } catch (error) {
-      setNotice({ error: true, text: error instanceof Error ? error.message : "Try again." });
+      const problem = error instanceof Error ? error : new Error("Try again.");
+      setNotice({ error: problem, text: problem.message });
     } finally {
       setBusy(false);
     }
   }
+  const submitButton = <Button ref={buttonRef} className="w-fit min-h-11" variant={variant} type="submit"
+    disabled={busy || disabled}>{busy ? "Working…" : label}</Button>;
   return <form className="grid w-full max-w-2xl gap-5" onSubmit={submit}>
     {children}
     {notice && <p role={notice.error ? "alert" : "status"} className={notice.error ? "text-sm text-destructive" : "text-sm"}>{notice.text}</p>}
-    <Button ref={buttonRef} className="w-fit min-h-11" variant={variant} type="submit" disabled={busy || disabled}>{busy ? "Working…" : label}</Button>
+    {notice?.error && errorAction?.(notice.error)}
+    {onCancel ? <div className="flex flex-wrap gap-2">
+      {submitButton}
+      <Button type="button" className="w-fit min-h-11" variant="outline" onClick={onCancel} disabled={busy}>Cancel editing</Button>
+    </div> : submitButton}
   </form>;
 }
 
