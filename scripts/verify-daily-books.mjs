@@ -1,3 +1,5 @@
+import { checkUnappliedReceipts } from "../.neander/certify.mjs";
+import { receiptsJourney } from "../.neander/certify-browser.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { deleteApp, initializeApp } from "firebase-admin/app";
@@ -11,7 +13,7 @@ import {
   checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture,
 } from "../.neander/certify.mjs";
 import {
-  payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourney,
+  payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourneys,
   statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
   invoiceDraftJourney, storeLocationJourney, structuredBillJourney,
 } from "../.neander/certify-browser.mjs";
@@ -365,9 +367,12 @@ assert.deepEqual(preview.mapping.map(column => column.header), ["Ref", "Posted D
 await create("bank-import", mappedBank, 409);
 await create("bank-import", { ...mappedBank, opening: "1.00", closing: "81.00", previewHash: preview.hash }, 409);
 assert.ok(!(await call("statements", { actor: reviewer })).some(row => row.account_code === bank.account && row.ends_on === bank.end));
-assert.equal((await create("bank-import", bank)).id, bank.id);
-assert.equal((await create("bank-import", { ...bank, id: randomUUID() })).id, bank.id);
-assert.equal((await create("bank-import", { ...mappedBank, previewHash: preview.hash })).id, bank.id);
+const bankReceipt = await create("bank-import", bank);
+const storedBank = (await call("statements", { actor: reviewer })).find(row => row.id === bank.id);
+assert.ok(storedBank, "The receipt identifies a saved statement");
+assert.deepEqual(bankReceipt, { id: bank.id, accountName: storedBank.name, startsOn: bank.start, endsOn: bank.end, lineCount: 2 });
+assert.deepEqual(await create("bank-import", { ...bank, id: randomUUID() }), bankReceipt);
+assert.deepEqual(await create("bank-import", { ...mappedBank, previewHash: preview.hash }), bankReceipt);
 const unmatchedBank = await readBank(bank.id);
 const unmatchedApproval = await approveBank(bank.id, unmatchedBank.matchRevision, 409);
 assert.equal(unmatchedApproval.message, "Match every bank transaction and resolve the statement difference.");
@@ -692,10 +697,10 @@ try {
   const context = await manualBrowser.newContext({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
   const page = await context.newPage();
   await page.goto("/");
-  for (const fixture of manualFixtures) {
-    await manualStatementJourney(page, (name, result) => assert.equal(result, true, name), fixture, preparer.cookie, reviewer.cookie);
-    console.log(`Verified ${fixture.kind} CSV, manual exceptions, reviewer close and journal drill-down.`);
-  }
+  await manualStatementJourneys(page, (name, result) => {
+    assert.equal(result, true, name);
+    console.log(`Verified ${name}.`);
+  }, manualFixtures, preparer.cookie, reviewer.cookie);
   const exclusions = await statementExclusionFixture(call, { controller, preparer, reviewer });
   await statementExclusionJourney(page, (name, result) => {
     assert.equal(result, true, name);
@@ -944,4 +949,57 @@ try {
   console.log("One $250 ACH cash posting, two invoice allocations, unchanged as-of aging, separate review, safe retries, older journal links, and CSV bank match passed.");
 } finally {
   await achBrowser.close();
+}
+
+const receiptsBrowser = await (manualPhone ? webkit : chromium).launch();
+try {
+  const context = await receiptsBrowser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 },
+    ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
+  const page = await context.newPage();
+  await page.goto("/");
+  const receipts = await receiptsJourney(page, (name, result) => assert.equal(result, true, name),
+    callbacks => checkUnappliedReceipts(call, { controller, preparer, reviewer }, {
+      first: "2028-01-31", second: "2028-02-29", lockedThrough: oct, ...callbacks,
+    }), preparer.cookie, reviewer.cookie, async allocationId => {
+      const fixtureDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+      await fixtureDb.connect();
+      try {
+        const removed = await fixtureDb.query("delete from journal_lines where workspace_id=$1 and journal_id=$2",
+          [workspaceId, allocationId]);
+        assert.equal(removed.rowCount, 2, "Remove only the fictional allocation's posting in the isolated CI database");
+        const journal = await call("journal?id=" + allocationId, { actor: reviewer });
+        assert.deepEqual(journal.lines, []);
+        assert.equal(journal.posted_by, reviewerId);
+        assert.ok(journal.receipt_allocation);
+      } finally {
+        await fixtureDb.end();
+      }
+    });
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 375, height: 812 }]) {
+    await page.setViewportSize(viewport);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Receivables fits the viewport");
+    const scan = await new AxeBuilder({ page }).include('[aria-labelledby="receivables-tie-out-heading"]')
+      .withTags(["wcag2a", "wcag2aa"]).analyze();
+    assert.deepEqual(scan.violations.map(violation => violation.id), [], "Receivables tie-out accessibility");
+  }
+  const source = receipts.adjustment.id;
+  const fixture = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await fixture.connect();
+  try {
+    const removed = await fixture.query("delete from journal_lines where workspace_id=$1 and journal_id=$2", [workspaceId, source]);
+    assert.equal(removed.rowCount, 2);
+    await page.evaluate(id => { window.location.hash = "journals/" + id; }, source);
+    const detail = page.getByRole("region", { name: "Record details" });
+    await detail.getByText("No ledger lines are recorded for this journal.", { exact: true }).waitFor();
+    assert.equal(await detail.getByRole("button", { name: "Save reversal draft" }).count(), 0);
+    const id = randomUUID();
+    await call("reverse", { actor: controller, data: { id, source, date: receipts.exceptionDate }, status: 409 });
+    const draft = await fixture.query("select id from journals where workspace_id=$1 and (id=$2 or reverses=$3)", [workspaceId, id, source]);
+    assert.equal(draft.rowCount, 0, "Missing posting cannot leave an unreviewable reversal draft");
+  } finally {
+    await fixture.end();
+  }
+  console.log("Reviewed customer receipt, two-period receivables tie-out, idempotent allocation, locked period, and unmatched ledger adjustment passed.");
+} finally {
+  await receiptsBrowser.close();
 }

@@ -9,15 +9,12 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Field, WorkspaceForm } from "./forms";
 
+import type { ReceivablesTieOut } from "@/server/customer-receipts";
+import type { OpenItem as Item } from "@/server/open-items";
+
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 type Account = { code: string; name: string; kind: string; bank_account: boolean };
 export type Supplier = { id: string; name: string };
-type Item = {
-  id: string; kind: "receivable" | "payable"; counterparty: string; reference: string;
-  due_on: string; amount_cents: string; outstanding_cents: string; days_to_due: number; posted: boolean; reporting_vendor: boolean; tax_bearing: boolean;
-  invoice_on: string | null; posting_on: string; age_days: number | null;
-  credit_departments: Record<string, (string | null)[]> | null;
-};
 type InvoiceDraft = {
   id: string; counterparty: string; reference: string; date: string; due: string; restriction?: string;
   edit: {
@@ -352,11 +349,132 @@ function BatchAch({ items, accounts, kind, date, load, money, refresh }: {
   </details>;
 }
 
+function ReceiptDraft({ receipt, invoices, accounts, date, load, refresh, money }: {
+  receipt?: ReceivablesTieOut["receipts"][number]; invoices?: Item[]; accounts: Account[];
+  date: string; load: Load; refresh: () => Promise<void>; money: (cents: string) => string;
+}) {
+  const retryId = useRef("");
+  const [saved, setSaved] = useState("");
+  const [formVersion, setFormVersion] = useState(0);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const prefix = receipt ? "allocate-" + receipt.id : "customer-receipt";
+  async function refreshJournals() {
+    setRefreshing(true);
+    try {
+      await refresh();
+      setRefreshFailed(false);
+    } catch {
+      setRefreshFailed(true);
+    } finally {
+      setRefreshing(false);
+    }
+  }
+  return <details className="grid min-w-0 rounded-md border p-3">
+    <summary className="min-h-11 cursor-pointer py-2 font-medium">
+      {receipt ? "Apply receipt" : "Record customer receipt"}
+    </summary>
+    <div className="grid min-w-0 gap-3 pt-3">
+      <WorkspaceForm key={formVersion} disabled={Boolean(saved)} label={receipt ? "Save allocation draft" : "Save receipt draft"} onSubmit={async data => {
+        retryId.current ||= crypto.randomUUID();
+        const input = { id: retryId.current, date: data.get(prefix + "-date"), amount: data.get(prefix + "-amount") };
+        await load(receipt ? "receipt-allocation" : "customer-receipt", receipt ? {
+          ...input, receipt: receipt.id, invoice: data.get(prefix + "-invoice"),
+        } : {
+          ...input, counterparty: data.get(prefix + "-customer"), reference: data.get(prefix + "-reference"),
+          account: data.get(prefix + "-account"),
+        });
+        setSaved(input.id);
+        await refreshJournals();
+      }}>
+        {receipt ? <div className="grid min-w-0 gap-2">
+          <Label htmlFor={prefix + "-invoice"}>Invoice</Label>
+          <Select name={prefix + "-invoice"} required>
+            <SelectTrigger id={prefix + "-invoice"} className="min-h-11 w-full"><SelectValue placeholder="Choose invoice" /></SelectTrigger>
+            <SelectContent>{invoices?.map(invoice => <SelectItem key={invoice.id} value={invoice.id} className="min-h-11 wrap-anywhere">
+              {invoice.reference} · {money(invoice.outstanding_cents)} open
+            </SelectItem>)}</SelectContent>
+          </Select>
+        </div> : <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+          <Field id={prefix + "-customer"} label="Customer name" hint="Use the same customer name as on the invoice." />
+          <Field id={prefix + "-reference"} label="Receipt reference" />
+          <AccountField id={prefix + "-account"} choices={accounts.filter(row => row.kind === "asset" && row.bank_account)} />
+        </div>}
+        <div className="grid min-w-0 gap-4 sm:grid-cols-2">
+          <Field id={prefix + "-date"} label={receipt ? "Allocation date" : "Receipt date"} type="date" initial={date} />
+          <Field id={prefix + "-amount"} label="Amount (USD)" />
+        </div>
+      </WorkspaceForm>
+      {saved && <div className="grid gap-2">
+        <p role="status" className="text-sm">Draft saved. A reviewer must post it.</p>
+        <JournalLink id={saved}>Open {receipt ? "allocation" : "receipt"} draft</JournalLink>
+        {refreshFailed && <div className="grid gap-2">
+          <p role="alert" className="text-sm">The journal list could not refresh.</p>
+          <Button type="button" variant="outline" className="min-h-11 w-fit" disabled={refreshing} onClick={refreshJournals}>Retry journal refresh</Button>
+        </div>}
+        <Button type="button" variant="outline" className="min-h-11 w-fit" disabled={refreshing} onClick={() => {
+          retryId.current = "";
+          setSaved("");
+          setRefreshFailed(false);
+          setFormVersion(version => version + 1);
+        }}>Start another {receipt ? "allocation" : "receipt"}</Button>
+      </div>}
+    </div>
+  </details>;
+}
+
+function TieOutActivity({ rows, money }: {
+  rows: ReceivablesTieOut["activity"]; money: (cents: string) => string;
+}) {
+  return <ul className="grid min-w-0 divide-y">{rows.map(row => <li key={row.id + ":" + row.code} className="min-w-0 py-2">
+    <JournalLink id={row.id}>{row.memo}</JournalLink>
+    <p className="text-sm text-muted-foreground wrap-anywhere">{row.date} · Account {row.code} · Expected {money(row.expected)} · Ledger {money(row.ledger)} · Difference {money(row.difference)}</p>
+    {!row.hasPosting && <p className="text-sm">Missing ledger posting</p>}
+    {!row.hasExpected && <p className="text-sm">No matching receivables record</p>}
+  </li>)}</ul>;
+}
+
+function TieOut({ report, invoices, accounts, load, refresh, money }: {
+  report: ReceivablesTieOut; invoices: Item[]; accounts: Account[];
+  load: Load; refresh: () => Promise<void>; money: (cents: string) => string;
+}) {
+  const discrepancies = report.activity.filter(row => row.difference !== "0" || !row.hasExpected || !row.hasPosting);
+  const remaining = report.receipts.filter(receipt => receipt.remaining !== "0");
+  return <section className="grid min-w-0 gap-3 border-t pt-4" aria-labelledby="receivables-tie-out-heading">
+    <h2 id="receivables-tie-out-heading" className="text-lg">Receivables tie-out</h2>
+    <p className="text-sm text-muted-foreground">As of {report.date}</p>
+    <ul className="grid min-w-0 gap-3 sm:grid-cols-2">{report.accounts.map(account => <li className="min-w-0 rounded-md border p-3" key={account.code}>
+      <h3 className="text-sm font-medium wrap-anywhere">{account.code} · {account.name}</h3>
+      <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-2 gap-y-1 pt-2 text-sm tabular-nums">
+        <dt>{account.code === "1100" ? "Open invoices" : "Unapplied receipts"}</dt><dd>{money(account.balance)}</dd>
+        <dt>Ledger balance</dt><dd>{money(account.ledger)}</dd>
+        <dt>Difference</dt><dd>{money(account.difference)}</dd>
+      </dl>
+    </li>)}</ul>
+    <p className="text-sm">{discrepancies.length ? "Unresolved posting differences" : "Both balances match their ledger accounts."}</p>
+    {discrepancies.length > 0 && <TieOutActivity rows={discrepancies} money={money} />}
+    {remaining.length === 0 ? <p className="text-sm text-muted-foreground">No unapplied receipts as of this date.</p> :
+      <ul className="grid min-w-0 divide-y" aria-label="Unapplied customer receipts">{remaining.map(receipt => {
+        const choices = invoices.filter(invoice => invoice.counterparty === receipt.counterparty);
+        return <li key={receipt.id} className="grid min-w-0 gap-2 py-3">
+          <JournalLink id={receipt.id}>{receipt.reference} · {receipt.counterparty}</JournalLink>
+          <p className="text-sm tabular-nums">{money(receipt.remaining)} unapplied</p>
+          {BigInt(receipt.remaining) > 0n && (choices.length
+            ? <ReceiptDraft receipt={receipt} invoices={choices} accounts={accounts} date={today()} load={load} refresh={refresh} money={money} />
+            : <p className="text-sm text-muted-foreground">No open invoices for this customer as of this date.</p>)}
+        </li>;
+      })}</ul>}
+    {report.activity.length > 0 && <details className="min-w-0">
+      <summary className="min-h-11 cursor-pointer py-2 font-medium">Ledger activity</summary>
+      <TieOutActivity rows={report.activity} money={money} />
+    </details>}
+  </section>;
+}
+
 export function Aging({ kind, accounts, departments, load, refresh, money }: EntryProps & {
   kind: Item["kind"]; money: (cents: string) => string;
 }) {
-  const [rows, setRows] = useState<Item[]>();
-  const [date, setDate] = useState("");
+  const [aging, setAging] = useState<{ rows: Item[]; tieOut?: ReceivablesTieOut; date: string }>();
   const [selected, setSelected] = useState<Item>();
   const trigger = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement | null>(null);
@@ -374,10 +492,13 @@ export function Aging({ kind, accounts, departments, load, refresh, money }: Ent
   const [id, setId] = useState("");
   const clearingAccounts = accounts.filter(row => row.kind === "asset" && !row.bank_account && row.code !== "1100");
   async function read(asOf: string) {
-    const all = await load<Item[]>("open-items?date=" + encodeURIComponent(asOf));
-    setRows(all.filter(row => row.kind === kind && (row.posted ? BigInt(row.outstanding_cents) > 0n : kind === "payable")));
-    setDate(asOf);
+    const query = "?date=" + encodeURIComponent(asOf);
+    const tieOut = kind === "receivable" ? await load<ReceivablesTieOut>("receivables-tie-out" + query) : undefined;
+    const all = tieOut?.items ?? await load<Item[]>("open-items" + query);
+    const rows = all.filter(row => row.kind === kind && (row.posted ? BigInt(row.outstanding_cents) > 0n : kind === "payable"));
+    setAging({ rows, tieOut, date: asOf });
   }
+  const { rows, tieOut, date = "" } = aging ?? {};
   const posted = rows?.filter(row => row.posted);
   const total = posted?.reduce((sum, row) => sum + BigInt(row.outstanding_cents), 0n);
   const overdue = posted?.filter(row => row.days_to_due < 0).reduce((sum, row) => sum + BigInt(row.outstanding_cents), 0n);
@@ -388,6 +509,7 @@ export function Aging({ kind, accounts, departments, load, refresh, money }: Ent
     }}>
       <Field id="as-of" label="As of" type="date" initial={today()} />
     </WorkspaceForm>
+    {kind === "receivable" && <ReceiptDraft accounts={accounts} date={today()} load={load} refresh={refresh} money={money} />}
     {rows && <section className="grid min-w-0 gap-3" aria-label="Aging results">
       <p className="text-sm">As of {date} · Outstanding {money(String(total))} · Overdue {money(String(overdue))}</p>
       <BatchAch items={posted ?? []} accounts={accounts} kind={kind} date={date} load={load} money={money} refresh={refresh} />
@@ -411,6 +533,7 @@ export function Aging({ kind, accounts, departments, load, refresh, money }: Ent
           }}>Record settlement</Button>}
         </li>)}</ul>}
     </section>}
+    {tieOut && <TieOut report={tieOut} invoices={posted ?? []} accounts={accounts} load={load} refresh={refresh} money={money} />}
     {selected && <section className="grid gap-4 border-t pt-5" aria-labelledby="settlement-heading">
       <h2 id="settlement-heading" className="text-lg scroll-m-4" tabIndex={-1} ref={heading}>{selected.reference} · {selected.counterparty}</h2>
       <WorkspaceForm key={selected.id} label="Save settlement draft" disabled={mode === "card" && !clearingAccounts.length} onSubmit={async data => {

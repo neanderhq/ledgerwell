@@ -1,3 +1,4 @@
+import { hasReversibleLines } from "../lib/journal-lines";
 import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
 import { requirePayoutReversalDate } from "./payouts";
@@ -12,7 +13,10 @@ const invoiceJournal = "exists (select 1 from open_items i where (i.workspace_id
 const standaloneJournal = `j.reverses is null
   and not exists (select 1 from journal_batch_items b where b.workspace_id=j.workspace_id and b.journal_id=j.id)
   and not exists (select 1 from open_items i where i.workspace_id=j.workspace_id and i.id=j.id)
-  and not exists (select 1 from item_settlements s where s.workspace_id=j.workspace_id and s.id=j.id)`;
+  and not exists (select 1 from item_settlements s where s.workspace_id=j.workspace_id and s.id=j.id)
+  and not exists (select 1 from customer_receipts r where r.workspace_id=j.workspace_id and r.id=j.id)`;
+const receiptJournal = `exists (select 1 from customer_receipts r where r.workspace_id=j.workspace_id and r.id=j.id)
+  or exists (select 1 from item_settlements s where s.workspace_id=j.workspace_id and s.id=j.id and s.receipt_id is not null)`;
 
 const starterAccounts = [
   ["1000", "Operating cash", "asset"],
@@ -32,6 +36,9 @@ export async function seedAccounts(client: PoolClient, workspace: string) {
       "insert into accounts (workspace_id,code,name,kind,bank_account) values ($1,$2,$3,$4,$5) on conflict do nothing",
       [workspace, code, name, kind, code === "1000" || code === "2100"]);
   }
+  await client.query(
+    `insert into accounts (workspace_id,code,name,kind,unapplied_receipts)
+     values ($1,'2200','Unapplied customer receipts','liability',true)`, [workspace]);
   await client.query(
     `insert into departments (workspace_id,code,name) values
        ($1,'FIN','Finance'),($1,'OPS','Operations'),($1,'ENG','Engineering'),($1,'SAL','Sales') on conflict do nothing`,
@@ -176,6 +183,7 @@ export async function reject(member: Member, input: unknown) {
     const lock = await requireOpen(client, member);
     const { rows: [entry] } = await client.query(
       `select j.book_date::text, j.created_by, j.posted_at, j.rejected_at, (${standaloneJournal}) as standalone,
+        (${receiptJournal}) as receipt_journal,
         (select count(*) > 1 from item_settlements s where s.workspace_id=j.workspace_id and s.id=j.id
           and s.kind='payment' and s.payment_method='ach') as ach_batch
        from journals j where j.workspace_id=$1 and j.id=$2`, [member.workspace_id, id]);
@@ -183,7 +191,7 @@ export async function reject(member: Member, input: unknown) {
     if (entry.created_by === member.uid) throw new Problem(403, "Ask another reviewer to reject your journal.");
     if (entry.rejected_at) return { id };
     if (entry.posted_at) throw new Problem(409, "This journal has already been posted.");
-    if (!entry.standalone && !entry.ach_batch) throw new Problem(409, "Only standalone drafts can be rejected.");
+    if (!entry.standalone && !entry.ach_batch && !entry.receipt_journal) throw new Problem(409, "Only standalone drafts can be rejected.");
     if (lock && entry.book_date <= lock) throw new Problem(409, "This period is locked.");
     await client.query("update journals set rejected_at=now() where workspace_id=$1 and id=$2", [member.workspace_id, id]);
     await audit(client, member, "journal.rejected", id);
@@ -202,7 +210,9 @@ export async function reverse(member: Member, body: Record<string, unknown>) {
     if (!original.rowCount) throw new Problem(404, "Posted journal unavailable.");
     if (date < original.rows[0].book_date) throw new Problem(400, "The reversal date cannot precede the original journal.");
     const linked = await client.query(
-      "select id from open_items where workspace_id=$1 and id=$2 union all select id from item_settlements where workspace_id=$1 and id=$2",
+      `select id from open_items where workspace_id=$1 and id=$2
+       union all select id from item_settlements where workspace_id=$1 and id=$2
+       union all select id from customer_receipts where workspace_id=$1 and id=$2`,
       [member.workspace_id, source]);
     if (linked.rowCount) throw new Problem(409, "Correct this item through its receivable or payable workflow.");
     const previous = await client.query("select id from journals where workspace_id=$1 and reverses=$2", [member.workspace_id, source]);
@@ -210,6 +220,7 @@ export async function reverse(member: Member, body: Record<string, unknown>) {
     const { rows: lines } = await client.query<Line>(
       "select account_code as account,(-amount_cents)::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no",
       [member.workspace_id, source]);
+    if (!hasReversibleLines(lines)) throw new Problem(409, "Cannot reverse a journal with missing or unbalanced lines.");
     await insertDraft(client, member, { id, book_date: date, memo: `Reversal of ${original.rows[0].memo}`.slice(0, 180),
       lines, location: original.rows[0].location_id }, source);
     return { id };
@@ -239,20 +250,30 @@ export async function lockPeriod(member: Member, input: unknown) {
 
 export async function entries(member: Member, id: string | null = null) {
   const result = await db().query(
-    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,b.batch_id,j.revision,j.location_id as location,
+    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.posted_by,j.rejected_at,j.reverses,b.batch_id,j.revision,j.location_id as location,
       ${invoiceJournal} as is_invoice,
       exists (select 1 from sales_tax_details t where (t.workspace_id,t.item_id)=(j.workspace_id,j.id)) as tax_bearing,
       (${standaloneJournal}) as standalone,
+      (${receiptJournal}) as receipt_journal,
+      case when (${receiptJournal}) then
+        (select email from members m where m.workspace_id=j.workspace_id and m.uid=j.posted_by)
+      end as receipt_reviewer,
+      (select json_build_object('receipt',r.id,'receiptReference',r.reference,'invoice',i.id,'invoiceReference',i.reference)
+         from item_settlements s
+         join customer_receipts r on r.workspace_id=s.workspace_id and r.id=s.receipt_id
+         join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
+         where s.workspace_id=j.workspace_id and s.id=j.id and s.receipt_id is not null) as receipt_allocation,
       (select json_agg(json_build_object('id',i.id,'reference',i.reference,'cents',s.amount_cents::text) order by s.item_id)
          from item_settlements s join open_items i on i.workspace_id=s.workspace_id and i.id=s.item_id
          where s.workspace_id=j.workspace_id and s.id=j.id
          having count(*) > 1 or bool_or(s.kind='payment' and s.payment_method='card' and i.kind='receivable')) as allocations,
-      json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code) order by l.line_no) as lines
+      coalesce(json_agg(json_build_object('account',l.account_code,'cents',l.amount_cents::text,'department',l.department_code)
+        order by l.line_no) filter (where l.line_no is not null),'[]'::json) as lines
      from (select journals.*,xmin::text as revision from journals where workspace_id=$1 and ($2::uuid is null or id=$2)
            order by book_date desc,created_at desc,id limit 200) j
-     join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
+     left join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
      left join journal_batch_items b on b.workspace_id=j.workspace_id and b.journal_id=j.id
-     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.rejected_at,j.reverses,j.created_at,b.batch_id,j.revision,j.location_id
+     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.posted_by,j.rejected_at,j.reverses,j.created_at,b.batch_id,j.revision,j.location_id
      order by j.book_date desc,j.created_at desc,j.id`, [member.workspace_id, id]);
   return result.rows;
 }

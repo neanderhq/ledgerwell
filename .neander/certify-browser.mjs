@@ -352,7 +352,7 @@ async function previewStatementCsv(page, { start, end, opening, closing, name, b
   await page.getByRole("region", { name: "Statement preview" }).waitFor();
 }
 
-async function importJuneStatement(page, check, fixture, preparerCookie) {
+async function previewJuneStatement(page, check, fixture, preparerCookie) {
   await openStatementImporter(page, fixture.name, preparerCookie);
   const preview = page.getByRole("region", { name: "Statement preview" });
   async function assertTotals(opening, movement, closing) {
@@ -407,8 +407,6 @@ async function importJuneStatement(page, check, fixture, preparerCookie) {
   assert.deepEqual(await fixture.statements(), [], "Preview did not import any statement");
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement preview fits the viewport");
   check(fixture.kind + "-csv-preview-without-writes", true);
-  await page.getByRole("button", { name: "Confirm import", exact: true }).click();
-  await page.getByText(/Statement imported/).waitFor();
 }
 
 async function matchStatementLine(page, line, memo, alternate) {
@@ -421,13 +419,73 @@ async function matchStatementLine(page, line, memo, alternate) {
 }
 
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
-  await importJuneStatement(page, check, fixture, preparerCookie);
-  const { statement, detail: imported } = await fixture.state();
+  await previewJuneStatement(page, check, fixture, preparerCookie);
+  const confirm = page.getByRole("button", { name: "Confirm import", exact: true });
+  const receipt = page.getByRole("status").filter({ hasText: "Statement imported." });
+  const openStatement = page.getByRole("link", { name: "Open statement", exact: true });
+  const receiptText = `Statement imported. ${fixture.name} · 2027-06-01 to 2027-06-30 · ${fixture.expectedLines.length} lines`;
+  const record = page.getByRole("region", { name: "Record details" });
+  const width = await page.evaluate(() => innerWidth);
+  async function verifyOpen(id) {
+    await page.waitForURL(url => url.hash === "#statements/" + id);
+    await record.getByText("Supported CSV match", { exact: true }).waitFor();
+    await record.getByText("Unposted fee exception", { exact: true }).waitFor();
+  }
+
+  const journalBatches = "**/api/ledger/journal-batches";
+  let batchReads = 0;
+  const unavailable = request => {
+    batchReads++;
+    return request.fulfill({ status: 503, json: { message: "Journal batches unavailable in this fixture." } });
+  };
+  await page.route(journalBatches, unavailable);
+  let firstImport;
+  try {
+    await confirm.click();
+    await receipt.getByText(receiptText, { exact: true }).waitFor();
+    firstImport = await fixture.state();
+    assert.equal(await openStatement.getAttribute("href"), "#statements/" + firstImport.statement.id);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement receipt fits the viewport");
+    await openStatement.press("Enter");
+    await verifyOpen(firstImport.statement.id);
+    assert.equal(batchReads, 0, "Opening the receipt needs no Journal batches read");
+    check(`${fixture.kind}-csv-first-receipt-opens-${width}px`, true);
+  } finally {
+    await page.unroute(journalBatches, unavailable);
+  }
+  const { statement, detail: imported } = firstImport;
   assert.deepEqual(imported.lines.map(line => line.amount_cents).sort(),
     fixture.expectedLines.map(([, , amount]) => String(Number(amount) * 100)).sort());
   check(fixture.kind + "-csv-confirmed-once", true);
   const route = "/#statements/" + statement.id;
-  await page.goto(route);
+
+  await openStatementImporter(page, fixture.name, preparerCookie);
+  if (fixture.split) {
+    await page.getByRole("combobox", { name: "Amount convention" }).click();
+    await page.getByRole("option", { name: "Debit negative, credit positive" }).click();
+  }
+  await previewStatementCsv(page, {
+    start: "2027-06-01", end: "2027-06-30", opening: "0", closing: fixture.closing,
+    name: "fictional-statement.csv", buffer: Buffer.from(fixture.csv),
+  });
+  await page.getByText("This statement is already imported. Confirming will reuse it.", { exact: true }).waitFor();
+  const importApi = "**/api/ledger/bank-import";
+  const rejected = "Preview the current statement before confirming the import.";
+  await page.route(importApi, request => request.fulfill({ status: 409, json: { message: rejected } }), { times: 1 });
+  await confirm.click();
+  await page.getByRole("alert").filter({ hasText: rejected }).waitFor();
+  assert.equal(await receipt.count(), 0);
+  assert.equal(await openStatement.count(), 0);
+  check(fixture.kind + "-csv-rejected-confirmation-no-receipt", true);
+
+  await page.route("**/api/ledger/statements", request => request.fulfill({ json: [] }), { times: 1 });
+  await confirm.click();
+  await receipt.getByText(receiptText, { exact: true }).waitFor();
+  await page.getByRole("alert").filter({ hasText: "The statement was saved, but Bank statements could not be loaded." }).waitFor();
+  assert.equal((await fixture.state()).statement.id, statement.id);
+  await page.getByRole("button", { name: "Retry opening statement", exact: true }).press("Enter");
+  await verifyOpen(statement.id);
+  check(`${fixture.kind}-csv-retry-opens-original-${width}px`, true);
   const row = text => page.getByRole("listitem").filter({ hasText: text });
   await matchStatementLine(page, row("Supported CSV match"), fixture.candidate, fixture.alternate);
   const exception = row("Unposted fee exception");
@@ -460,8 +518,23 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   check(fixture.kind + "-saved-close-and-journal-drilldown", true);
 }
 
+export async function manualStatementJourneys(page, check, fixtures, preparerCookie, reviewerCookie) {
+  const viewport = page.viewportSize();
+  const desktop = viewport && viewport.width >= 768;
+  try {
+    for (const [index, fixture] of fixtures.entries()) {
+      if (desktop) await page.setViewportSize(index === 0 ? { width: 1440, height: 900 } : { width: 375, height: 667 });
+      await manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie);
+    }
+  } finally {
+    if (desktop) await page.setViewportSize(viewport);
+  }
+}
+
 export async function suggestedMatchJourney(page, check, fixture, preparerCookie, reviewerCookie, auditCount) {
-  await importJuneStatement(page, check, fixture, preparerCookie);
+  await previewJuneStatement(page, check, fixture, preparerCookie);
+  await page.getByRole("button", { name: "Confirm import", exact: true }).click();
+  await page.getByRole("status").filter({ hasText: "Statement imported." }).waitFor();
   const statement = (await fixture.statements()).find(row => row.name === fixture.name);
   assert.ok(statement, "The fictional suggestions statement was imported");
   const { id } = statement;
@@ -952,7 +1025,7 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
   const response = await submitted;
   assert.equal(response.status(), 201);
   const { id } = await response.json();
-  await page.getByText(/Statement imported/).waitFor();
+  await page.getByRole("status").filter({ hasText: "Statement imported." }).getByText(/· 1 line$/).waitFor();
   await fixture.verifyImport(response.request().postDataJSON(), id);
   await asActor(page, reviewerCookie, "/#statements/" + id);
   const receipt = page.getByRole("region", { name: "Import receipt" });
@@ -971,10 +1044,19 @@ export async function checkHostedPayout({
 }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
-  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
+  return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, reportCheck) => {
+    const labels = new Map();
+    function check(name, passed) {
+      // The shared browser receipt permits at most 50 characters per assertion name.
+      const label = name.slice(0, 50);
+      assert.equal(labels.get(label) ?? name, name, "Hosted browser assertion labels must be distinct");
+      labels.set(label, name);
+      reportCheck(label, passed);
+    }
     await payoutBrowserJourney(page, check, fixture);
+    await receiptsJourney(page, check, fixture.runReceipts, cookie, reviewerCookie);
     await singleReceiptPayoutJourney(page, check, runSingleReceipt, cookie);
-    for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+    await manualStatementJourneys(page, check, statements, cookie, reviewerCookie);
     await statementExclusionJourney(page, check, exclusions, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
@@ -985,4 +1067,128 @@ export async function checkHostedPayout({
     await invoiceDraftJourney(page, check, runInvoiceDraft, cookie, reviewerCookie);
     await storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie: cookie, reviewerCookie });
   });
+}
+
+export async function receiptsJourney(page, check, runReceipts, preparerCookie, reviewerCookie, removePosting) {
+  async function openReceivables(cookie) {
+    await asActor(page, cookie, "/");
+    const nav = page.getByRole("button", { name: "Open navigation", exact: true });
+    const receivables = page.getByRole("button", { name: "Receivables", exact: true });
+    await nav.or(receivables).first().waitFor();
+    if (await nav.isVisible()) await nav.click();
+    await receivables.click();
+  }
+  const report = page.getByRole("region", { name: "Receivables tie-out" });
+  const invoiceRow = page.getByRole("region", { name: "Aging results" }).getByRole("listitem")
+    .filter({ hasText: "Fictional Indigo Workshop · INDIGO-120" });
+  async function show(date) {
+    await page.getByLabel("As of", { exact: true }).fill(date);
+    await page.getByRole("button", { name: "Show aging", exact: true }).click();
+    await report.getByText("As of " + date, { exact: true }).waitFor();
+  }
+  async function draftId(name) {
+    const link = page.getByRole("link", { name, exact: true });
+    await link.waitFor();
+    return (await link.getAttribute("href")).split("/").at(-1);
+  }
+  const fixture = await runReceipts({
+    async saveReceipt(receipt) {
+      await openReceivables(preparerCookie);
+      await page.getByText("Record customer receipt", { exact: true }).click();
+      await page.getByLabel("Customer name", { exact: true }).fill(receipt.counterparty);
+      await page.getByLabel("Receipt reference", { exact: true }).fill(receipt.reference);
+      await page.getByLabel("Receipt date", { exact: true }).fill(receipt.date);
+      await page.getByLabel("Amount (USD)", { exact: true }).fill(receipt.amount);
+      await page.getByRole("combobox", { name: "Account", exact: true }).click();
+      await page.getByRole("option", { name: /Fictional receipts cash/ }).click();
+      await page.getByRole("button", { name: "Save receipt draft", exact: true }).click();
+      return draftId("Open receipt draft");
+    },
+    async saveAllocation(allocation) {
+      await show(allocation.early);
+      const receipts = report.getByRole("list", { name: "Unapplied customer receipts" });
+      await receipts.getByText("$50.00 unapplied", { exact: true }).waitFor();
+      await receipts.getByText("Apply receipt", { exact: true }).click();
+      await receipts.getByRole("combobox", { name: "Invoice", exact: true }).click();
+      await page.getByRole("option", { name: /INDIGO-120.*120\.00 open/ }).click();
+      await receipts.getByLabel("Allocation date", { exact: true }).fill(allocation.date);
+      await receipts.getByLabel("Amount (USD)", { exact: true }).fill(allocation.amount);
+      await receipts.getByRole("button", { name: "Save allocation draft", exact: true }).click();
+      return draftId("Open allocation draft");
+    },
+    async approveWhileReading(date, approve) {
+      const path = "**/api/ledger/receivables-tie-out?date=" + date;
+      let approved;
+      let separateAgingReads = 0;
+      const countAging = request => {
+        if (new URL(request.url()).pathname === "/api/ledger/open-items") separateAgingReads++;
+      };
+      page.on("request", countAging);
+      await page.route(path, async route => {
+        // Keep the pre-approval snapshot in flight until the reviewer commits.
+        const snapshot = await route.fetch();
+        approved = approve();
+        await approved;
+        await route.fulfill({ response: snapshot });
+      }, { times: 1 });
+      try {
+        await show(date);
+        assert.ok(approved, "The allocation was approved while the report request was pending");
+        assert.equal(separateAgingReads, 0, "The screen obtains aging from its tie-out response");
+        const aging = await page.getByRole("region", { name: "Aging results" })
+          .getByText(/Outstanding .*Overdue/).textContent();
+        const control = await report.getByText("Open invoices", { exact: true })
+          .locator("xpath=following-sibling::dd[1]").textContent();
+        assert.ok(aging.includes("Outstanding " + control + " ·"), "Displayed aging and tie-out agree during approval");
+        await invoiceRow.getByText(/\$120\.00 outstanding/).waitFor();
+        check("receipt-approval-consistent-aging", true);
+      } finally {
+        page.off("request", countAging);
+        await page.unroute(path);
+      }
+    },
+  });
+  await openReceivables(reviewerCookie);
+  await show(fixture.late);
+  await report.getByText("$20.00 unapplied", { exact: true }).waitFor();
+  await invoiceRow.getByText(/\$90\.00 outstanding/).waitFor();
+  await report.getByText("Both balances match their ledger accounts.", { exact: true }).waitFor();
+  await report.getByText("Ledger activity", { exact: true }).click();
+  const activity = report.getByRole("link", { name: "Apply receipt INDIGO-50 to invoice INDIGO-120", exact: true });
+  await activity.first().waitFor();
+  assert.equal(await activity.first().getAttribute("href"), "#journals/" + fixture.allocation.id);
+  assert.equal(await report.getByRole("link", { name: /Invoice INDIGO-120/ }).last().getAttribute("href"), "#journals/" + fixture.invoice.id);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Receivables tie-out fits the viewport");
+  await activity.first().click();
+  const detail = page.getByRole("region", { name: "Record details" });
+  const sourceReceipt = detail.getByRole("link", { name: "Receipt INDIGO-50", exact: true });
+  await sourceReceipt.waitFor();
+  assert.equal(await sourceReceipt.getAttribute("href"), "#journals/" + fixture.receipt.id);
+  assert.equal(await detail.getByRole("link", { name: "Invoice INDIGO-120", exact: true }).getAttribute("href"), "#journals/" + fixture.invoice.id);
+  await openReceivables(reviewerCookie);
+  await show(fixture.exceptionDate);
+  await report.getByText("Unresolved posting differences", { exact: true }).waitFor();
+  const unmatched = report.getByRole("link", { name: fixture.adjustment.memo, exact: true });
+  await unmatched.waitFor();
+  assert.equal(await unmatched.getAttribute("href"), "#journals/" + fixture.adjustment.id);
+  if (removePosting) {
+    await removePosting(fixture.allocation.id);
+    await show(fixture.late);
+    const missing = report.getByRole("listitem").filter({ has: page.getByText("Missing ledger posting", { exact: true }) });
+    const link = missing.getByRole("link", { name: "Apply receipt INDIGO-50 to invoice INDIGO-120", exact: true }).first();
+    await link.waitFor();
+    assert.equal(await link.getAttribute("href"), "#journals/" + fixture.allocation.id);
+    await link.click();
+    await detail.getByText("No ledger lines are recorded for this journal.", { exact: true }).waitFor();
+    await sourceReceipt.waitFor();
+    assert.equal(await sourceReceipt.getAttribute("href"), "#journals/" + fixture.receipt.id);
+    assert.equal(await detail.getByRole("link", { name: "Invoice INDIGO-120", exact: true }).getAttribute("href"), "#journals/" + fixture.invoice.id);
+    check("missing-ledger-posting-opens-source", true);
+    await openReceivables(reviewerCookie);
+  }
+  await show(fixture.early);
+  await report.getByText("$50.00 unapplied", { exact: true }).waitFor();
+  await invoiceRow.getByText(/\$120\.00 outstanding/).waitFor();
+  check("receipts-two-period-tie-out-and-journal-links", true);
+  return fixture;
 }
