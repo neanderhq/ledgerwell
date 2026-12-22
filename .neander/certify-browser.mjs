@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { text } from "node:stream/consumers";
 
 export async function payoutBrowserJourney(page, check, { statement, first, second, fee, cash }) {
   const ok = (name, condition) => {
@@ -8,7 +9,7 @@ export async function payoutBrowserJourney(page, check, { statement, first, seco
   const statementRoute = "/#statements/" + statement;
   await page.goto(statementRoute);
   const row = page.getByRole("listitem").filter({ has: page.getByText("Processor settlement", { exact: true }) });
-  await row.getByRole("button", { name: "Group card payout" }).click();
+  await row.getByRole("button", { name: "Group card processor payout", exact: true }).click();
   await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
   await page.getByRole("option", { name: /Settled card payout/ }).click();
   for (const name of ["First card sale", "Different card sale", "Card processing fee"]) {
@@ -65,6 +66,12 @@ export async function openingBalanceJourney(page, check, { entry, accounts }, co
   await openChart(preparerCookie);
   assert.equal(await action.count(), 0);
   check("opening-balance-preparer-hidden", true);
+  await page.getByRole("button", { name: "Missing an account?" }).click();
+  const help = page.getByRole("dialog", { name: "Ask your workspace controller" });
+  await help.getByText(/account name, code, and classification/).waitFor();
+  await help.getByRole("button", { name: "Close", exact: true }).click();
+  await help.waitFor({ state: "hidden" });
+  check("preparer-can-find-account-setup-handoff", true);
   await openChart(controllerCookie);
   const rows = page.getByRole("table").locator("tbody tr");
   const grouped = await rows.evaluateAll(items => {
@@ -98,7 +105,9 @@ export async function openingBalanceJourney(page, check, { entry, accounts }, co
   for (const [index, account] of accounts.entries()) {
     await dialog.getByRole("combobox", { name: `Account ${index + 1}`, exact: true }).click();
     await page.getByRole("option", { name: `${account.code} · ${account.name}`, exact: true }).click();
-    await dialog.getByLabel(`Amount ${index + 1}`, { exact: true }).fill(entry.lines[index].amount);
+    const amount = entry.lines[index].amount;
+    const side = amount.startsWith("-") ? "Credit" : "Debit";
+    await dialog.getByLabel(`${side} ${index + 1}`, { exact: true }).fill(amount.replace(/^-/, ""));
   }
   const pending = Promise.withResolvers();
   const endpoint = "**/api/ledger/opening-balance";
@@ -135,6 +144,286 @@ export async function openingBalanceJourney(page, check, { entry, accounts }, co
 }
 
 export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, preparerCookie) {
+  const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  await runSingleReceipt({
+    saveReceipt: async ({ invoice, date, through }) => {
+      await asActor(page, preparerCookie, "/");
+      const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+      const receivables = page.getByRole("button", { name: "Receivables", exact: true });
+      await navigation.or(receivables).first().waitFor();
+      if (await navigation.isVisible()) await navigation.click();
+      await receivables.click();
+      await page.getByLabel("As of", { exact: true }).fill(through);
+      await page.getByRole("button", { name: "Show aging", exact: true }).click();
+      const invoiceRow = page.getByRole("listitem").filter({ hasText: invoice.reference });
+      await invoiceRow.getByRole("button", { name: "Record settlement", exact: true }).press("Enter");
+      const settlement = page.getByRole("region", { name: invoice.reference + " · " + invoice.counterparty });
+      await settlement.getByRole("heading").and(page.locator(":focus")).waitFor();
+      await settlement.getByRole("combobox", { name: "Settlement type" }).click();
+      await page.getByRole("option", { name: "Card payment to clearing", exact: true }).click();
+      await settlement.getByRole("combobox", { name: "Card clearing account" }).click();
+      await page.getByRole("option", { name: "1150 · Card clearing", exact: true }).click();
+      await settlement.getByLabel("Settlement date").fill(date);
+      await settlement.getByLabel("Amount (USD)").fill(invoice.amount);
+      assert(await fits(), "Card receipt form fits the viewport");
+      const saved = page.waitForResponse(response =>
+        new URL(response.url()).pathname === "/api/ledger/settlement" && response.request().method() === "POST");
+      await settlement.getByRole("button", { name: "Save settlement draft" }).click();
+      const response = await saved;
+      assert.equal(response.status(), 201);
+      const { kind, method, account, item } = response.request().postDataJSON();
+      assert.deepEqual({ kind, method, account, item }, {
+        kind: "payment", method: "card", account: "1150", item: invoice.id,
+      });
+      await settlement.waitFor({ state: "hidden" });
+      check("invoice-card-receipt-saved-to-clearing", true);
+      return (await response.json()).id;
+    },
+    reviewMatch: async ({ statement, receipt, invoice, cash, fee }) => {
+      const statementRoute = "/#statements/" + statement;
+      await page.goto(statementRoute);
+      // The API imported this statement after the browser loaded its workspace.
+      await page.reload();
+      const row = page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem")
+        .filter({ has: page.getByText("Single invoice payout", { exact: true }) });
+      await row.waitFor();
+      await row.getByRole("button", { name: "Group card processor payout", exact: true }).click();
+      await row.getByRole("combobox", { name: "Posted cash deposit" }).click();
+      await page.getByRole("option", { name: /Single receipt net deposit/ }).click();
+      await row.getByRole("checkbox", { name: new RegExp("Payment for " + invoice.reference) }).check();
+      const wrongFee = row.getByRole("checkbox", { name: /Mismatched receipt fee/ });
+      await wrongFee.check();
+      const totals = row.locator('[aria-label="Payout totals"]');
+      const difference = totals.getByText("Difference", { exact: true }).locator("..");
+      const confirm = row.getByRole("button", { name: "Confirm grouped payout" });
+      await difference.getByText("−$5.00", { exact: true }).waitFor();
+      assert.equal(await confirm.isEnabled(), false);
+      check("single-receipt-mismatch-blocks-confirmation", true);
+      await wrongFee.uncheck();
+      await row.getByRole("checkbox", { name: /Single receipt processing fee/ }).check();
+      await difference.getByText("$0.00", { exact: true }).waitFor();
+      for (const amount of ["$2,500.00", "$75.00", "$2,425.00"]) {
+        assert(await totals.getByText(amount, { exact: true }).isVisible(), "Single receipt payout amount " + amount);
+      }
+      await confirm.and(page.locator(":enabled")).waitFor();
+      await confirm.press("Enter");
+      const deposit = row.getByRole("link", { name: "Single receipt net deposit", exact: true });
+      await deposit.waitFor();
+      await page.reload();
+      await deposit.waitFor();
+      await difference.getByText("$0.00", { exact: true }).waitFor();
+      const links = row.getByRole("list", { name: "Matched payout components" });
+      const receiptLink = links.getByRole("link", { name: "Payment for " + invoice.reference, exact: true });
+      const feeLink = links.getByRole("link", { name: "Single receipt processing fee", exact: true });
+      assert.equal(await deposit.getAttribute("href"), "#journals/" + cash);
+      assert.equal(await receiptLink.getAttribute("href"), "#journals/" + receipt);
+      assert.equal(await feeLink.getAttribute("href"), "#journals/" + fee);
+      assert(await fits(), "Single receipt payout fits the viewport");
+      await feeLink.click();
+      const journal = page.getByRole("region", { name: "Record details" });
+      await journal.getByText("Single receipt processing fee", { exact: true }).waitFor();
+      await journal.getByRole("row").filter({ has: page.getByRole("cell", { name: "Processing fees", exact: true }) })
+        .getByRole("cell", { name: "$75.00", exact: true }).waitFor();
+      await page.goto(statementRoute);
+      await receiptLink.click();
+      const invoiceLink = journal.getByRole("link", { name: invoice.reference, exact: true });
+      assert.equal(await invoiceLink.getAttribute("href"), "#journals/" + invoice.id);
+      await invoiceLink.click();
+      await journal.getByText("Invoice " + invoice.reference + " · " + invoice.counterparty, { exact: true }).waitFor();
+      check("single-receipt-zero-difference-and-invoice-receipt-fee-links-survive-reload", true);
+    },
+  });
+  check("single-receipt-unposted-and-reused-rejected-rematch-does-not-repost", true);
+}
+
+export async function manualJournalJourney(page, check, memo, preparerCookie, reviewerCookie) {
+  await asActor(page, preparerCookie, "/");
+  const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+  const create = page.getByRole("button", { name: "New journal", exact: true });
+  await navigation.or(create).first().waitFor();
+  if (await navigation.isVisible()) await navigation.click();
+  await create.click();
+  await page.getByLabel("Journal date").fill("2027-12-01");
+  await page.getByLabel("Memo").fill(memo);
+  for (const [line, account] of [[1, "1000 · Operating cash"], [2, "3000 · Contributed capital"]]) {
+    await page.getByRole("combobox", { name: "Account " + line, exact: true }).click();
+    await page.getByRole("option", { name: account, exact: true }).click();
+  }
+
+  const debit = page.getByLabel("Debit 1", { exact: true });
+  const credit = page.getByLabel("Credit 2", { exact: true });
+  const otherCredit = page.getByLabel("Credit 1", { exact: true });
+  const save = page.getByRole("button", { name: "Save draft", exact: true });
+  const totals = page.getByRole("region", { name: "Journal totals" });
+  const expectTotal = (region, label, value) =>
+    region.getByText(label, { exact: true }).locator("..").getByText(value, { exact: true }).waitFor();
+  const isLedgerPost = (request, action) => {
+    const url = new URL(request.url());
+    return url.origin === new URL(page.url()).origin &&
+      url.pathname === "/api/ledger/" + action && request.method() === "POST";
+  };
+  const expectRejectedSave = async (error, assertion) => {
+    let draftRequests = 0;
+    const onRequest = request => {
+      if (isLedgerPost(request, "draft")) draftRequests += 1;
+    };
+    page.on("request", onRequest);
+    try {
+      await save.click();
+      await error.waitFor();
+      await save.and(page.locator(":enabled")).waitFor();
+      assert.equal(draftRequests, 0, assertion);
+      check(assertion, true);
+    } finally {
+      page.off("request", onRequest);
+    }
+  };
+
+  await debit.fill("25.00");
+  await credit.fill("24.00");
+  await expectTotal(totals, "Total debits", "$25.00");
+  await expectTotal(totals, "Total credits", "$24.00");
+  await expectTotal(totals, "Difference", "$1.00");
+  await expectRejectedSave(page.getByRole("alert").filter({ hasText: "Debits and credits must balance." }),
+    "manual-journal-unbalanced-save-sends-no-draft-request");
+
+  // Dropping the extra credit would leave an otherwise balanced journal.
+  await credit.fill("25.00");
+  await otherCredit.fill("1.00");
+  await expectRejectedSave(page.getByText("Line 1. Enter either a debit or a credit on this line.", { exact: true }),
+    "manual-journal-two-sided-save-sends-no-draft-request");
+  await otherCredit.clear();
+  await credit.clear();
+  await page.getByText("Line 2. Enter a debit or credit on this line.", { exact: true }).waitFor();
+  for (const invalid of ["-25.00", "24.001"]) {
+    await credit.fill(invalid);
+    await page.getByText(/^Line 2\. Enter a positive amount/).waitFor();
+    assert.equal(await credit.getAttribute("aria-invalid"), "true");
+  }
+  await credit.fill("0.00");
+  await page.getByText("Line 2. Enter an amount greater than zero.", { exact: true }).waitFor();
+  check("manual-journal-invalid-lines-identified", true);
+
+  await credit.fill("25.00");
+  await expectTotal(totals, "Difference", "$0.00");
+  await totals.getByText("Debits and credits balance.", { exact: true }).waitFor();
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Journal form fits the viewport");
+  check("manual-journal-live-totals-and-zero-difference", true);
+
+  const postResponse = action => page.waitForResponse(response => isLedgerPost(response.request(), action));
+  const [saved] = await Promise.all([postResponse("draft"), save.click()]);
+  assert.equal(saved.status(), 201);
+  const { id } = await saved.json();
+  await page.getByText("Draft saved. Ask a reviewer to post it.", { exact: true }).waitFor();
+  const recordPath = "/#journals/" + id;
+  await asActor(page, preparerCookie, recordPath);
+  const details = page.getByRole("region", { name: memo + " record panel" });
+  await details.getByText("Draft", { exact: true }).first().waitFor();
+  const post = details.getByRole("button", { name: "Post journal", exact: true });
+  assert.equal(await post.count(), 0);
+  await details.getByRole("columnheader", { name: "Debit", exact: true }).waitFor();
+  await details.getByRole("columnheader", { name: "Credit", exact: true }).waitFor();
+  const debitRow = details.getByRole("row").filter({ hasText: "Operating cash" });
+  const creditRow = details.getByRole("row").filter({ hasText: "Contributed capital" });
+  assert.deepEqual((await debitRow.getByRole("cell").allTextContents()).slice(-2), ["$25.00", "—"]);
+  assert.deepEqual((await creditRow.getByRole("cell").allTextContents()).slice(-2), ["—", "$25.00"]);
+  await expectTotal(details.getByRole("region", { name: "Journal totals" }), "Difference", "$0.00");
+  check("manual-journal-draft-persists-with-separate-columns", true);
+
+  await asActor(page, reviewerCookie, recordPath);
+  const [posted] = await Promise.all([postResponse("post"), post.click()]);
+  assert.equal(posted.status(), 200);
+  await details.getByText("Posted", { exact: true }).first().waitFor();
+  await page.reload();
+  await details.getByText("Posted", { exact: true }).first().waitFor();
+  check("manual-journal-separate-reviewer-posts", true);
+}
+
+export async function storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie, reviewerCookie }, audit) {
+  async function openPage(cookie, name) {
+    await asActor(page, cookie, "/");
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    const target = page.getByRole("button", { name, exact: true });
+    await navigation.or(target).first().waitFor();
+    if (await navigation.isVisible()) await navigation.click();
+    await target.click();
+  }
+  async function choose(field, option) {
+    await page.getByRole("combobox", { name: field, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  }
+  async function submit(action, label, status, region = page) {
+    const response = page.waitForResponse(reply => {
+      const url = new URL(reply.url());
+      return url.origin === new URL(page.url()).origin && url.pathname === `/api/ledger/${action}` && reply.request().method() === "POST";
+    });
+    await region.getByRole("button", { name: label, exact: true }).click();
+    const reply = await response;
+    assert.equal(reply.status(), status);
+    return reply.json();
+  }
+  async function assertLayout(selector) {
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Store location workflow fits the viewport");
+    await audit?.(page, selector);
+  }
+
+  return runStoreLocations({
+    async addLocation(name) {
+      await openPage(controllerCookie, "New store location");
+      await page.getByLabel("Store location name", { exact: true }).fill(name);
+      const location = await submit("store-location", "Create store location", 201);
+      await page.getByRole("status").filter({ hasText: "Store location created." }).waitFor();
+      await assertLayout("form:has(#name)");
+      check("controller-creates-store-location", true);
+      return location;
+    },
+    async save({ date, memo, name, amount }) {
+      await openPage(preparerCookie, "New journal");
+      await page.getByLabel("Journal date", { exact: true }).fill(date);
+      await page.getByLabel("Memo", { exact: true }).fill(memo);
+      await choose("Store location", name);
+      await choose("Account 1", "1150 · Card clearing");
+      await choose("Account 2", "4000 · Service revenue");
+      await page.locator("#department-1").click();
+      await page.getByRole("option", { name: "Finance", exact: true }).click();
+      await page.getByLabel("Debit 1", { exact: true }).fill(amount);
+      await page.getByLabel("Credit 2", { exact: true }).fill(amount);
+      await assertLayout("form:has(#location)");
+      const { id } = await submit("draft", "Save draft", 201);
+      await page.getByRole("status").filter({ hasText: "Draft saved. Ask a reviewer to post it." }).waitFor();
+      check("preparer-tags-card-sale-draft", true);
+      return id;
+    },
+    async post(id, { memo, name }) {
+      const path = "/#journals/" + id;
+      await asActor(page, reviewerCookie, path);
+      const details = page.getByRole("region", { name: memo + " record panel" });
+      await details.getByText(name, { exact: true }).waitFor();
+      await submit("post", "Post journal", 200, details);
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await page.reload();
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await details.getByText(name, { exact: true }).waitFor();
+      await assertLayout('[aria-label="Record details"]');
+      check("independent-posting-retains-store-location", true);
+    },
+    async report({ name, amount }, date) {
+      await openPage(reviewerCookie, "Financial statements");
+      await page.getByLabel("Period start", { exact: true }).fill(date);
+      await page.getByLabel("Period end", { exact: true }).fill(date);
+      await choose("Store location", name);
+      await page.getByRole("button", { name: "Run statements", exact: true }).click();
+      const report = page.getByRole("region", { name: "Profit and loss", exact: true });
+      await report.getByText(`${name} · ${date} to ${date}`, { exact: true }).waitFor();
+      await report.getByRole("row", { name: /Net income/ }).getByText("$" + amount, { exact: true }).waitFor();
+      await assertLayout('form:has(#location), [aria-label="Profit and loss"]');
+      check("location-filtered-profit-and-loss-matches-card-sales", true);
+    },
+  });
+}
+
+async function openStatementImporter(page, account, preparerCookie) {
   await asActor(page, preparerCookie, "/");
   const openNavigation = page.getByRole("button", { name: "Open navigation", exact: true });
   const importStatement = page.getByRole("button", { name: "Import bank CSV", exact: true });
@@ -142,32 +431,101 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   if (await openNavigation.isVisible()) await openNavigation.click();
   await importStatement.click();
   await page.getByRole("combobox", { name: "Bank or card account" }).click();
-  await page.getByRole("option", { name: fixture.name, exact: true }).click();
+  await page.getByRole("option", { name: account, exact: true }).click();
+}
+
+async function previewStatementCsv(page, { start, end, opening, closing, name, buffer }) {
   for (const [label, value] of [
-    ["Opening date", "2027-06-01"], ["Closing date", "2027-06-30"],
-    ["Opening balance", "0"], ["Closing balance", fixture.closing],
+    ["Opening date", start], ["Closing date", end],
+    ["Opening balance", opening], ["Closing balance", closing],
   ]) await page.getByLabel(label).fill(value);
-  await page.getByLabel("Bank CSV").setInputFiles({
-    name: "fictional-statement.csv", mimeType: "text/csv", buffer: Buffer.from(fixture.csv),
+  await page.getByLabel("Bank CSV").setInputFiles({ name, mimeType: "text/csv", buffer });
+  await page.getByRole("button", { name: "Preview statement", exact: true }).click();
+  await page.getByRole("region", { name: "Statement preview" }).waitFor();
+}
+
+async function importJuneStatement(page, check, fixture, preparerCookie) {
+  await openStatementImporter(page, fixture.name, preparerCookie);
+  const preview = page.getByRole("region", { name: "Statement preview" });
+  async function assertTotals(opening, movement, closing) {
+    for (const [label, amount] of [["Opening balance", opening], ["Net movement", movement], ["Closing balance", closing]]) {
+      await preview.getByText(label, { exact: true }).locator("..").getByText(amount, { exact: true }).waitFor();
+    }
+  }
+
+  if (fixture.split) {
+    const downloaded = page.waitForEvent("download");
+    await page.getByRole("link", { name: "Download sample CSV" }).click();
+    const sample = await downloaded;
+    assert.equal(sample.suggestedFilename(), "ledgerwell-statement-sample.csv");
+    const chunks = [];
+    for await (const chunk of await sample.createReadStream()) chunks.push(chunk);
+    const buffer = Buffer.concat(chunks);
+    assert.match(buffer.toString(), /^reference,date,description,amount\r?\n/);
+    check("statement-sample-csv-download", true);
+    await previewStatementCsv(page, {
+      start: "2027-01-01", end: "2027-01-31", opening: "100.00", closing: "115.00",
+      name: sample.suggestedFilename(), buffer,
+    });
+    await assertTotals("$100.00", "$15.00", "$115.00");
+    await preview.getByText("Validated transactions: 2", { exact: true }).waitFor();
+    assert.equal(await preview.getByRole("list", { name: "Normalized transactions" }).getByRole("listitem").count(), 2);
+    assert.deepEqual(await fixture.statements(), [], "Previewing the downloaded sample did not import a statement");
+    check("downloaded-statement-sample-previews-and-ties", true);
+    await page.getByRole("button", { name: "Edit statement details", exact: true }).click();
+    await page.getByRole("combobox", { name: "Amount convention" }).click();
+    await page.getByRole("option", { name: "Debit negative, credit positive" }).click();
+  }
+  await previewStatementCsv(page, {
+    start: "2027-06-01", end: "2027-06-30", opening: "0", closing: fixture.closing,
+    name: "fictional-statement.csv", buffer: Buffer.from(fixture.csv),
   });
-  await page.getByRole("button", { name: "Import statement", exact: true }).click();
+  const dollars = value => (Number(value) < 0 ? "−" : "") + "$" + Math.abs(Number(value)).toFixed(2);
+  await assertTotals("$0.00", dollars(fixture.closing), dollars(fixture.closing));
+  const mapping = preview.locator('[aria-label="Column mapping"]');
+  if (fixture.split) {
+    await mapping.getByText("← Debit Amount", { exact: true }).waitFor();
+    await mapping.getByText("← Credit Amount", { exact: true }).waitFor();
+    await mapping.getByText("← Posted Date", { exact: true }).waitFor();
+  } else {
+    await mapping.getByText("← amount", { exact: true }).waitFor();
+  }
+  const normalized = preview.getByRole("list", { name: "Normalized transactions" });
+  for (const [reference, date, amount] of fixture.expectedLines) {
+    const row = normalized.getByRole("listitem").filter({ has: page.getByText(`${date} · ${reference}`, { exact: true }) });
+    await row.getByText(dollars(amount), { exact: true }).waitFor();
+  }
+  assert.equal(await normalized.getByRole("listitem").count(), fixture.expectedLines.length);
+  assert.deepEqual(await fixture.statements(), [], "Preview did not import any statement");
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The statement preview fits the viewport");
+  check(fixture.kind + "-csv-normalized-preview-without-writes", true);
+  await page.getByRole("button", { name: "Confirm import", exact: true }).click();
   await page.getByText(/Statement imported/).waitFor();
-  const { statement } = await fixture.state();
+}
+
+async function matchStatementLine(page, line, memo, alternate) {
+  await line.getByRole("button", { name: "Find match", exact: true }).click();
+  await line.getByRole("combobox", { name: "Posted journal line" }).click();
+  if (alternate) await page.getByRole("option", { name: alternate }).waitFor();
+  await page.getByRole("option", { name: memo }).click();
+  await line.getByRole("button", { name: "Match transaction", exact: true }).click();
+  await line.getByText(/Matched/).waitFor();
+}
+
+export async function manualStatementJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+  await importJuneStatement(page, check, fixture, preparerCookie);
+  const { statement, detail: imported } = await fixture.state();
+  assert.deepEqual(imported.lines.map(line => line.amount_cents).sort(),
+    fixture.expectedLines.map(([, , amount]) => String(Number(amount) * 100)).sort());
+  check(fixture.kind + "-csv-confirmed-once", true);
   const route = "/#statements/" + statement.id;
   await page.goto(route);
   const row = text => page.getByRole("listitem").filter({ hasText: text });
-  async function match(line, memo, alternate) {
-    await line.getByRole("button", { name: "Find match", exact: true }).click();
-    await line.getByRole("combobox", { name: "Posted journal line" }).click();
-    if (alternate) await page.getByRole("option", { name: alternate }).waitFor();
-    await page.getByRole("option", { name: memo }).click();
-    await line.getByRole("button", { name: "Match transaction", exact: true }).click();
-    await line.getByText(/Matched/).waitFor();
-  }
-  await match(row("Supported CSV match"), fixture.candidate, fixture.alternate);
+  await matchStatementLine(page, row("Supported CSV match"), fixture.candidate, fixture.alternate);
   const exception = row("Unposted fee exception");
   await exception.getByRole("button", { name: "Find match" }).click();
-  await exception.getByText("No available posted lines have this amount.").waitFor();
+  await exception.getByRole("status").filter({ hasText: "No available posted lines have this amount." })
+    .filter({ hasText: "A reviewer must post drafts before matching." }).waitFor();
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
@@ -178,7 +536,7 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
 
   const fee = await fixture.postFee();
   await asActor(page, preparerCookie, route);
-  await match(exception, fixture.feeMemo);
+  await matchStatementLine(page, exception, fixture.feeMemo);
   await asActor(page, reviewerCookie, route);
   await page.getByRole("button", { name: "Reconcile statement" }).click();
   await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
@@ -192,6 +550,96 @@ export async function manualStatementJourney(page, check, fixture, preparerCooki
   await page.getByRole("region", { name: "Record details" }).getByText(fixture.feeMemo, { exact: true }).waitFor();
   assert.equal((await fixture.report(statement.id)).unexplained, "0");
   check(fixture.kind + "-saved-close-and-journal-drilldown", true);
+}
+
+export async function suggestedMatchJourney(page, check, fixture, preparerCookie, reviewerCookie, auditCount) {
+  await importJuneStatement(page, check, fixture, preparerCookie);
+  const statement = (await fixture.statements()).find(row => row.name === fixture.name);
+  assert.ok(statement, "The fictional suggestions statement was imported");
+  const { id } = statement;
+  const route = "/#statements/" + id;
+  await page.goto(route);
+  const region = page.getByRole("region", { name: "Suggested statement matches" });
+  const preview = region.getByRole("button", { name: "Preview suggested matches" });
+  const confirm = region.getByRole("button", { name: "Confirm suggested matches" });
+  const original = await fixture.detail(id);
+  const originalAudit = await auditCount?.(id);
+  assert.equal(original.matchRevision, 0);
+  assert.ok(original.lines.every(line => line.journal_id === null));
+  const previewResponse = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/bank-match-preview");
+  await preview.click();
+  const response = await previewResponse;
+  assert.equal(response.request().method(), "GET");
+  assert.equal(response.status(), 200);
+  await region.getByText("1 suggested match · 3 for manual review").waitFor();
+  await preview.and(page.locator(":focus")).waitFor();
+  const suggestion = region.getByRole("link", { name: "Same-day receipt journal", exact: true });
+  assert.equal(await suggestion.getAttribute("href"), "#journals/" + fixture.unique);
+  assert.equal(await region.getByRole("link").count(), 1);
+  await region.getByText(/ambiguous .*Ambiguous match/).waitFor();
+  for (const reference of ["different-day", "fee"]) {
+    await region.getByText(new RegExp(reference + " .*No available same-date match")).waitFor();
+  }
+  assert.deepEqual(await fixture.detail(id), original);
+  assert.equal(await auditCount?.(id), originalAudit);
+  check("statement-preview-unique-only-and-read-only", true);
+
+  const reviewed = { id, matchRevision: original.matchRevision, matches: [{ reference: "unique", journal: fixture.unique, line: 1 }] };
+  const clearElsewhere = await fixture.useElsewhere();
+  await confirm.click();
+  await region.getByRole("alert").filter({ hasText: "Suggested matches changed. Preview the statement again." }).waitFor();
+  assert.deepEqual(await fixture.detail(id), original);
+  await preview.click();
+  await region.getByText("0 suggested matches · 4 for manual review").waitFor();
+  await region.getByText(/unique .*The journal line is already used/).waitFor();
+  assert.equal(await confirm.count(), 0);
+  check("statement-used-journal-rejected-at-confirmation-and-preview", true);
+
+  await clearElsewhere();
+  await preview.click();
+  await confirm.click();
+  await region.getByText("1 suggested match saved.", { exact: true }).waitFor();
+  await preview.and(page.locator(":focus")).waitFor();
+  const confirmed = await fixture.detail(id);
+  assert.equal(confirmed.matchRevision, 1);
+  assert.equal(confirmed.lines.find(line => line.reference === "unique").journal_id, fixture.unique);
+  await fixture.confirm(reviewed, 409);
+  assert.deepEqual(await fixture.detail(id), confirmed);
+  assert.equal(await auditCount?.(id), originalAudit === undefined ? undefined : originalAudit + 1);
+
+  const lineList = page.getByRole("list", { name: "Statement transactions" });
+  await matchStatementLine(page, lineList.getByRole("listitem").filter({ hasText: "Ambiguous deposit" }), fixture.manualMemo);
+  await page.reload();
+  await lineList.getByText("Matched · " + fixture.manualMemo, { exact: true }).waitFor();
+  await lineList.getByText("Matched · Same-day receipt journal", { exact: true }).waitFor();
+  const manual = await fixture.detail(id);
+  assert.equal(manual.matchRevision, 2);
+  assert.equal(manual.lines.find(line => line.reference === "ambiguous").journal_id, fixture.manual);
+  assert.deepEqual(manual.lines.filter(line => !line.journal_id).map(line => line.reference), ["different-day", "fee"]);
+  const overwrite = { reference: "ambiguous", journal: fixture.duplicate, line: 1 };
+  await fixture.confirm({ id, matchRevision: confirmed.matchRevision, matches: [overwrite] }, 409);
+  await fixture.earlyReconcile(id, manual.matchRevision);
+  await asActor(page, reviewerCookie, route);
+  await page.getByRole("button", { name: "Reconcile statement" }).click();
+  await page.getByText("Match every bank transaction and resolve the statement difference.").waitFor();
+  check("statement-confirm-reload-manual-review-and-separate-close", true);
+
+  const remaining = await fixture.postRemaining();
+  await fixture.confirm({ id, matchRevision: manual.matchRevision, matches: [...remaining, overwrite] }, 409);
+  assert.deepEqual(await fixture.detail(id), manual);
+  assert.equal(await auditCount?.(id), originalAudit === undefined ? undefined : originalAudit + 2);
+  await asActor(page, preparerCookie, route);
+  await preview.click();
+  await region.getByText("2 suggested matches · 0 for manual review").waitFor();
+  await confirm.click();
+  await region.getByText("2 suggested matches saved.").waitFor();
+  const finished = await fixture.detail(id);
+  assert.equal(finished.matchRevision, 4);
+  for (const { reference, journal } of remaining) {
+    assert.equal(finished.lines.find(line => line.reference === reference).journal_id, journal);
+  }
+  assert.equal(finished.lines.find(line => line.reference === "ambiguous").journal_id, fixture.manual);
+  check("statement-batch-confirmation-atomic-and-retry-safe", true);
 }
 
 export async function bankRuleJourney(page, check, fixture, controllerCookie, preparerCookie) {
@@ -275,8 +723,51 @@ async function saveAchDraft(page, fixture, preparerCookie) {
   return (await link.getAttribute("href")).split("/").at(-1);
 }
 
-export async function achBatchJourney(page, check, runAch, preparerCookie) {
-  const { id, invoices } = await runAch(fixture => saveAchDraft(page, fixture, preparerCookie));
+async function matchAchStatement(page, check, { statement, reference, description, journal, date, memo }, preparerCookie, reviewerCookie) {
+  const route = "/#statements/" + statement;
+  await asActor(page, preparerCookie, route);
+  const row = page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem")
+    .filter({ has: page.getByText(description, { exact: true }) });
+  await row.getByRole("button", { name: "Group card processor payout", exact: true }).waitFor();
+  check("ach-statement-identifies-card-processor-action", true);
+  const origin = new URL(page.url()).origin;
+  const [response] = await Promise.all([page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.origin === origin && url.pathname === "/api/ledger/bank-candidates" && response.request().method() === "GET"
+      && url.searchParams.get("id") === statement && url.searchParams.get("reference") === reference;
+  }), row.getByRole("button", { name: "Find match", exact: true }).click()]);
+  check("ach-find-match-candidate-request-ok", response.ok());
+  assert.equal(response.status(), 200, "GET /api/ledger/bank-candidates");
+  const candidates = await response.json();
+  const hasSingleCandidate = candidates.length === 1 && candidates[0].id === journal;
+  check("ach-find-match-returns-single-posted-cash-line", hasSingleCandidate);
+  assert(hasSingleCandidate, "Find match must return the one posted ACH cash line");
+
+  await row.getByRole("combobox", { name: "Posted journal line", exact: true }).click();
+  const option = page.getByRole("option", { name: `${date} · ${memo}`, exact: true });
+  await option.waitFor();
+  assert.equal(await page.getByRole("option").count(), 1);
+  await option.click();
+  await row.getByRole("button", { name: "Match transaction", exact: true }).click();
+  const matched = row.getByText("Matched · " + memo, { exact: true });
+  await matched.waitFor();
+  await page.reload();
+  await matched.waitFor();
+  check("ach-statement-match-persists-after-reload", true);
+
+  await asActor(page, reviewerCookie, route);
+  await page.getByRole("button", { name: "Reconcile statement", exact: true }).click();
+  await page.getByRole("heading", { name: "Saved reconciliation report" }).waitFor();
+  const difference = page.getByText("Unexplained difference", { exact: true }).locator("..");
+  await difference.getByText("$0.00", { exact: true }).waitFor();
+  check("ach-statement-review-reconciles-at-zero-difference", true);
+}
+
+export async function achBatchJourney(page, check, runAch, preparerCookie, reviewerCookie) {
+  const { id, invoices } = await runAch({
+    saveDraft: fixture => saveAchDraft(page, fixture, preparerCookie),
+    matchAndReconcile: fixture => matchAchStatement(page, check, fixture, preparerCookie, reviewerCookie),
+  });
   await asActor(page, preparerCookie, "/#journals/" + id);
   for (const invoice of invoices) {
     const target = page.getByRole("link", { name: invoice.reference, exact: true });
@@ -287,14 +778,224 @@ export async function achBatchJourney(page, check, runAch, preparerCookie) {
   check("ach-two-invoices-one-cash-entry-zero-difference", true);
 }
 
-export async function checkHostedPayout({ origin, cookie, reviewerCookie, controllerCookie, fixture, statements, bankRules, runAch, runOpening }) {
+export async function journalCsvBrowserJourney(page, check, runJournalCsv, scanForm = async () => {}) {
+  await page.goto("/");
+  const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+  const importPage = page.getByRole("button", { name: "Import journal CSV", exact: true });
+  await navigation.or(importPage).first().waitFor();
+  if (await navigation.isVisible()) await navigation.click();
+  await importPage.click();
+
+  const file = page.getByLabel("Journal CSV", { exact: true });
+  const form = page.locator("form").filter({ has: file });
+  const example = form.getByRole("link", { name: "Download example CSV", exact: true });
+  await form.getByText(/Rows with the same reference form one journal.*positive amounts for debits.*negative amounts for credits.*add up to zero/).waitFor();
+  await form.getByText(/fictional example uses account codes 5000 and 1000.*existing account codes/).waitFor();
+  assert(await example.evaluate(link => {
+    const bounds = link.getBoundingClientRect();
+    return bounds.height >= 44 && bounds.left >= 0 && bounds.right <= innerWidth
+      && document.documentElement.scrollWidth <= innerWidth;
+  }), "The CSV example link fits the viewport and has a 44px touch target");
+  await scanForm();
+  const download = async () => {
+    const received = page.waitForEvent("download");
+    await example.click();
+    const file = await received;
+    assert.equal(file.suggestedFilename(), "journal-batch-example.csv");
+    return text(await file.createReadStream());
+  };
+  const upload = async (source, csv, status) => {
+    await form.getByLabel("Source name", { exact: true }).fill(source);
+    await file.setInputFiles({ name: "journal-batch-example.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+    const submitted = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/batch-import"
+      && response.request().method() === "POST");
+    await form.getByRole("button", { name: "Create batch", exact: true }).click();
+    const response = await submitted;
+    assert.equal(response.status(), status, "POST /api/ledger/batch-import");
+    if (status === 400) {
+      await form.getByRole("alert").filter({ hasText: "Debits and credits must balance." }).waitFor();
+      await scanForm();
+    } else {
+      await form.getByRole("status").filter({ hasText: "Batch saved for independent review." }).waitFor();
+    }
+    return response.json();
+  };
+  await runJournalCsv({ download, upload, check });
+}
+
+export async function invoiceDraftJourney(page, check, runInvoiceDraft, preparerCookie, reviewerCookie) {
+  const receivables = "/?view=receivables";
+  const drafts = page.getByRole("region", { name: "Invoice drafts", exact: true });
+  const row = reference => drafts.getByRole("listitem").filter({ has: page.getByText(
+    `${reference} · Fictional Draft Customer`, { exact: true }) });
+  const submit = async (action, button, status) => {
+    const [response] = await Promise.all([page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.origin === new URL(page.url()).origin && url.pathname === "/api/ledger/" + action
+        && response.request().method() === "POST";
+    }), button.click()]);
+    assert.equal(response.status(), status, `POST /api/ledger/${action}`);
+    return response.json();
+  };
+  const select = async (field, option, scope = page) => {
+    await scope.getByRole("combobox", { name: field, exact: true }).click();
+    await page.getByRole("option", { name: option, exact: true }).click();
+  };
+  return runInvoiceDraft({
+    check,
+    async save(journal, invoice) {
+      await asActor(page, preparerCookie, "/");
+      const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+      const newJournal = page.getByRole("button", { name: "New journal", exact: true });
+      await navigation.or(newJournal).first().waitFor();
+      if (await navigation.isVisible()) await navigation.click();
+      await newJournal.click();
+      await page.getByLabel("Journal date", { exact: true }).fill(journal.date);
+      await page.getByLabel("Memo", { exact: true }).fill(journal.memo);
+      await select("Account 1", "1100 · Accounts receivable");
+      await select("Account 2", "4000 · Service revenue");
+      await page.getByLabel("Debit 1", { exact: true }).fill(invoice.amount);
+      await page.getByLabel("Credit 2", { exact: true }).fill(invoice.amount);
+      const rejection = await submit("draft", page.getByRole("button", { name: "Save draft", exact: true }), 400);
+      assert.equal(rejection.code, "receivables-control-account");
+      await page.getByRole("alert").filter({ hasText: /control account.*Receivables/ }).waitFor();
+      await page.getByRole("link", { name: "Open Receivables", exact: true }).click();
+      await drafts.getByRole("link", { name: "New invoice", exact: true }).click();
+      check("invoice-journal-rejection-explains-and-links-to-receivables", true);
+      for (const [label, value] of [
+        ["Customer", invoice.counterparty], ["Invoice reference", invoice.reference], ["Document date", invoice.date],
+        ["Due date", invoice.due], ["Subtotal before tax (USD)", invoice.amount],
+      ]) await page.getByLabel(label, { exact: true }).fill(value);
+      await select("Department", "Finance");
+      await select("Account", "4000 · Service revenue");
+      await page.getByRole("checkbox", { name: "Record sales tax from billing provider" }).check();
+      for (const [label, value] of [
+        ["Source jurisdiction", invoice.tax.jurisdiction], ["Billing provider reference", invoice.tax.reference],
+        ["Taxable subtotal (USD)", invoice.tax.taxable], ["Tax charged (USD)", invoice.tax.charged],
+      ]) await page.getByLabel(label, { exact: true }).fill(value);
+      const { id } = await submit("open-item", page.getByRole("button", { name: "Save invoice draft", exact: true }), 201);
+      await page.getByRole("link", { name: "Find invoice drafts in Receivables", exact: true }).click();
+      await row(invoice.reference).getByRole("button", { name: "Edit draft " + invoice.reference, exact: true }).waitFor();
+      return id;
+    },
+    async edit(invoice, correction) {
+      await asActor(page, reviewerCookie, receivables);
+      const otherDraft = row(invoice.reference);
+      await otherDraft.getByText("Only the person who created this draft can edit it.", { exact: true }).waitFor();
+      assert.equal(await otherDraft.getByRole("button", { name: /^Edit draft/ }).count(), 0);
+      check("invoice-draft-explains-why-other-reviewer-cannot-edit", true);
+      await asActor(page, preparerCookie, receivables);
+      await row(invoice.reference).getByRole("button", { name: "Edit draft " + invoice.reference, exact: true }).click();
+      const editor = page.getByRole("region", { name: "Edit invoice draft " + invoice.reference, exact: true });
+      assert.equal(await editor.getByLabel("Subtotal before tax (USD)", { exact: true }).inputValue(), invoice.amount);
+      assert.equal(await editor.getByLabel("Tax charged (USD)", { exact: true }).inputValue(), invoice.tax.charged);
+      await editor.getByRole("heading").and(page.locator(":focus")).waitFor();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Invoice draft editor fits the viewport");
+      for (const [label, value] of [
+        ["Invoice reference", correction.reference], ["Due date", correction.due], ["Subtotal before tax (USD)", correction.amount],
+        ["Taxable subtotal (USD)", correction.tax.taxable], ["Tax charged (USD)", correction.tax.charged],
+      ]) await editor.getByLabel(label, { exact: true }).fill(value);
+      await submit("invoice-draft-update", editor.getByRole("button", { name: "Save invoice changes", exact: true }), 200);
+      await row(correction.reference).getByRole("button", { name: "Edit draft " + correction.reference, exact: true }).waitFor();
+    },
+    async post(id, correction) {
+      await asActor(page, reviewerCookie, "/#journals/" + id);
+      const details = page.getByRole("region", { name: "Record details" });
+      await details.getByText(`Invoice ${correction.reference} · ${correction.counterparty}`, { exact: true }).waitFor();
+      await details.getByRole("cell", { name: "$45.25", exact: true }).waitFor();
+      await submit("post", details.getByRole("button", { name: "Post journal", exact: true }), 200);
+      await details.getByText("Posted", { exact: true }).first().waitFor();
+      await details.getByText(/Posted invoice.*billing provider/).waitFor();
+      await asActor(page, preparerCookie, receivables);
+      await page.getByLabel("As of", { exact: true }).fill(correction.due);
+      await page.getByRole("button", { name: "Show aging", exact: true }).click();
+      const posted = page.getByRole("region", { name: "Aging results" }).getByRole("listitem")
+        .filter({ hasText: correction.reference });
+      await posted.getByText(/Posted invoice.*billing provider/).waitFor();
+      await posted.getByRole("button", { name: "Record settlement", exact: true }).waitFor();
+      assert.equal(await row(correction.reference).count(), 0);
+    },
+  });
+}
+
+export async function statementExclusionJourney(page, check, fixture, preparerCookie, reviewerCookie) {
+  await openStatementImporter(page, fixture.name, preparerCookie);
+  await previewStatementCsv(page, {
+    start: fixture.start, end: fixture.end, opening: fixture.opening, closing: fixture.closing,
+    name: "duplicate-debit.csv", buffer: Buffer.from(fixture.csv),
+  });
+  const preview = page.getByRole("region", { name: "Statement preview" });
+  const difference = preview.getByText("Difference", { exact: true }).locator("..");
+  const confirm = page.getByRole("button", { name: "Confirm import", exact: true });
+  await difference.getByText("−$150.00", { exact: true }).waitFor();
+  const duplicate = preview.getByRole("listitem").filter({ hasText: "duplicate-debit" });
+  await duplicate.getByText("Reference already imported", { exact: true }).waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  assert.equal(await duplicate.getByRole("button", { name: "Exclude row 3" }).isEnabled(), true);
+  check("prior-statement-duplicate-stays-editable", true);
+  check("duplicate-debit-unresolved-import-blocked", true);
+
+  async function excludeDuplicate(checkReason = false) {
+    await preview.getByRole("button", { name: "Exclude row 3", exact: true }).click();
+    const reason = preview.getByLabel("Reason for excluding row 3");
+    if (checkReason) {
+      await preview.getByRole("button", { name: "Apply exclusion" }).click();
+      await preview.getByText("Enter a reason for the exclusion.", { exact: true }).waitFor();
+    }
+    await reason.fill(fixture.reason);
+    await reason.press("Tab");
+    await page.keyboard.press("Enter");
+    await difference.getByText("$0.00", { exact: true }).waitFor();
+    await preview.getByText("Closing balance", { exact: true }).locator("..").getByText("$8,465.00", { exact: true }).waitFor();
+    await preview.getByText("Included: 1 · Excluded: 1", { exact: true }).waitFor();
+    assert.equal(await duplicate.getByText("Reference already imported", { exact: true }).count(), 0);
+    assert.equal(await confirm.isEnabled(), true);
+  }
+  await excludeDuplicate(true);
+  await preview.getByRole("button", { name: "Restore row 3", exact: true }).click();
+  await difference.getByText("−$150.00", { exact: true }).waitFor();
+  await duplicate.getByText("Reference already imported", { exact: true }).waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  await excludeDuplicate();
+  check("duplicate-debit-exclusion-ties-to-8465", true);
+
+  const submitted = page.waitForResponse(response =>
+    new URL(response.url()).pathname === "/api/ledger/bank-import" && response.request().method() === "POST");
+  await confirm.click();
+  const response = await submitted;
+  assert.equal(response.status(), 201);
+  const { id } = await response.json();
+  await page.getByText(/Statement imported/).waitFor();
+  await fixture.verifyImport(response.request().postDataJSON(), id);
+  await asActor(page, reviewerCookie, "/#statements/" + id);
+  const receipt = page.getByRole("region", { name: "Import receipt" });
+  await receipt.getByText("Reason · " + fixture.reason, { exact: true }).waitFor();
+  await receipt.getByText(fixture.date + " · duplicate-debit", { exact: true }).waitFor();
+  await receipt.getByText("Original CSV values", { exact: true }).click();
+  await receipt.getByText("duplicate-debit", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("list", { name: "Statement transactions" }).getByRole("listitem").count(), 1);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "The import receipt fits the viewport");
+  check("duplicate-debit-single-import-with-audited-exclusion-and-no-posting", true);
+}
+
+export async function checkHostedPayout({
+  origin, cookie, reviewerCookie, controllerCookie, fixture, statements, exclusions,
+  bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft, runStoreLocations, runOpening,
+}) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
   return verifyBrowser({ origin, cookie, scenario: "ledgerwell-bank-and-card-reconciliation" }, async (page, check) => {
     await payoutBrowserJourney(page, check, fixture);
+    await singleReceiptPayoutJourney(page, check, runSingleReceipt, cookie);
     for (const statement of statements) await manualStatementJourney(page, check, statement, cookie, reviewerCookie);
+    await statementExclusionJourney(page, check, exclusions, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
-    await achBatchJourney(page, check, runAch, cookie);
+    await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);
+    await achBatchJourney(page, check, runAch, cookie, reviewerCookie);
+    await journalCsvBrowserJourney(page, check, runJournalCsv);
+    await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
+    await invoiceDraftJourney(page, check, runInvoiceDraft, cookie, reviewerCookie);
+    await storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie: cookie, reviewerCookie });
     await runOpening(opening => openingBalanceJourney(page, check, opening, controllerCookie, cookie));
     check("opening-balance-approval-and-report-date", true);
   });
