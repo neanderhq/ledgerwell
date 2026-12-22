@@ -841,17 +841,25 @@ try {
   const { id, ownerId } = await checkOpeningBalances(call, { controller, preparer, reviewer }, fixture =>
     openingBalanceJourney(page, check, fixture, controller.cookie, preparer.cookie, async dialog => {
       const original = page.viewportSize();
+      const selector = dialog ?? ".at-framework__object-collection";
+      const target = page.locator(selector);
       for (const viewport of [{ width: 375, height: 812 }, { width: 1440, height: 900 }]) {
         await page.setViewportSize(viewport);
-        const target = page.locator(dialog ?? ".at-framework__object-collection");
         const fits = await target.evaluate(element => element.scrollWidth <= element.clientWidth + 1
           && document.documentElement.scrollWidth <= innerWidth + 1);
         assert.ok(fits, "Opening balances fit viewport " + viewport.width);
         for (const dark of [false, true]) {
-          await page.evaluate(dark => document.documentElement.classList.toggle("dark", dark), dark);
-          const { violations } = await new AxeBuilder({ page }).include(dialog ?? ".at-framework__object-collection")
+          await target.evaluate(async (element, dark) => {
+            document.documentElement.classList.toggle("dark", dark);
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const transitions = element.getAnimations({ subtree: true }).filter(animation =>
+              animation.playState === "running" && Number.isFinite(animation.effect?.getComputedTiming().endTime));
+            await Promise.allSettled(transitions.map(animation => animation.finished));
+          }, dark);
+          const { violations } = await new AxeBuilder({ page }).include(selector)
             .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
-          assert.deepEqual(violations.map(({ id, nodes }) => [id, nodes.map(node => node.target)]), [],
+          assert.deepEqual(violations.map(({ id, nodes }) =>
+            [id, nodes.map(node => ({ target: node.target, summary: node.failureSummary }))]), [],
             `Opening balances accessibility (${dialog ? "dialog" : "chart"}, ${viewport.width}px, ${dark ? "dark" : "light"})`);
         }
         await page.evaluate(() => document.documentElement.classList.remove("dark"));
