@@ -257,7 +257,8 @@ function assertAgingMatchesReceivables(report) {
 export async function checkUnappliedReceipts(request, { controller, preparer, reviewer }, {
   first, second, lockedThrough, saveReceipt, saveAllocation, approveWhileReading,
 } = {}) {
-  const early = first ?? "2026-11-30";
+  // Hosted receipts close before the structured bill's November 2 GL date.
+  const early = first ?? "2026-11-01";
   const late = second ?? "2026-12-31";
   const next = new Date(late + "T00:00:00Z");
   next.setUTCDate(next.getUTCDate() + 1);

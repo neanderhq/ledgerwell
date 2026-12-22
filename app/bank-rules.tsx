@@ -105,15 +105,12 @@ export function BankRuleReview({ statement, matchRevision, load, money, readStat
   const previewButton = useRef<HTMLButtonElement>(null);
   const stale = preview !== undefined && preview.matchRevision !== matchRevision;
   return <section className="grid gap-3" aria-label="Bank rule review">
-    <WorkspaceForm label="Review bank rule suggestions" buttonRef={previewButton} onSubmit={async () => {
+    <WorkspaceForm label="Review bank rule suggestions" buttonRef={previewButton}
+      onSettled={() => previewButton.current?.focus()} onSubmit={async () => {
       setMessage("");
       setConfirmationError("");
-      try {
-        await readStatement();
-        setPreview(await load<Preview>("bank-rule-preview?id=" + statement));
-      } finally {
-        requestAnimationFrame(() => previewButton.current?.focus());
-      }
+      await readStatement();
+      setPreview(await load<Preview>("bank-rule-preview?id=" + statement));
     }} />
     {message && <p role="status">{message}</p>}
     {confirmationError && <p role="alert" className="text-sm text-destructive">{confirmationError}</p>}
