@@ -122,7 +122,7 @@ const published = {
 };
 try {
   await withApp({ NEANDER_PREVIEW_ACCOUNT_LINK_HELPER: preview }, () =>
-    assertUnclaimedSetup("preview-fixture", "Only the project owner can set up Neander Accounts in Preview."));
+    assertUnclaimedSetup("preview-fixture", "Only the project owner can set up Neander Accounting in Preview."));
   await checkUnverifiedPublisher();
   await withApp(published, () => import("./verify-daily-books.mjs"));
 } finally {

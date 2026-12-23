@@ -172,7 +172,7 @@ export async function setup(body: Record<string, unknown>, secure: boolean) {
   const email = emailAddress(body.email);
   const name = field(body.name, "workspace name", 80);
   await checkWorkspaceIsUnclaimed();
-  if (email !== await publisherEmail()) throw new Problem(403, "Sign in with the email you used to publish Neander Accounts.");
+  if (email !== await publisherEmail()) throw new Problem(403, "Sign in with the email you used to publish Neander Accounting.");
   const { uid, token } = await redeemEmailLink(email, body);
   await transaction(async (client) => {
     await client.query("select pg_advisory_xact_lock(77542305)");
