@@ -54,7 +54,7 @@ export function Entry({ ready, load, onSignedIn }: {
 
   return <main className="grid min-h-svh place-items-center bg-muted/40 p-4 sm:p-8">
     <section className="ledger-entry min-w-0 w-full max-w-md rounded-xl border bg-card p-6 shadow-sm sm:p-9">
-      <div className="mb-6 flex items-center gap-2 text-sm font-semibold"><BookOpen size={18} aria-hidden /> Ledgerwell</div>
+      <div className="mb-6 flex items-center gap-2 text-sm font-semibold"><span className="grid size-7 place-items-center rounded-full bg-[#1e3a8a] text-white"><BookOpen size={16} aria-hidden /></span> Ledgerwell</div>
       <h1 ref={heading} tabIndex={-1} className="mb-2 text-3xl">{title}</h1>
       <p className="mb-7 text-sm text-muted-foreground">{description}</p>
       <WorkspaceForm key={action} label={label}
