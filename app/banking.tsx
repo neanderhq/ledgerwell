@@ -58,15 +58,25 @@ export function ImportStatementForm({ accounts, load, refreshStatement, money }:
     if (receipt) receiptRegion.current?.scrollIntoView({ block: "nearest" });
   }, [receipt]);
   const [pending, setPending] = useState(false);
+  const [balances, setBalances] = useState({ opening: "", closing: "" });
+  const [balancesChanged, setBalancesChanged] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const revision = useRef(0);
+  useEffect(() => () => { revision.current++; }, []);
+  const currentPreview = Boolean(preview && !balancesChanged && preview.input.opening === balances.opening && preview.input.closing === balances.closing);
   const [page, setPage] = useState(0);
   const [editingRow, setEditingRow] = useState<number>();
   const [reason, setReason] = useState("");
   const [exclusionError, setExclusionError] = useState("");
   const previewHeading = useRef<HTMLHeadingElement>(null);
+  const focusPreview = useRef(false);
   const submitButton = useRef<HTMLButtonElement>(null);
   const reasonInput = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    if (preview) previewHeading.current?.focus();
+    if (preview && focusPreview.current) {
+      focusPreview.current = false;
+      previewHeading.current?.focus();
+    }
   }, [preview]);
   useEffect(() => {
     if (editingRow !== undefined) reasonInput.current?.focus();
@@ -83,51 +93,67 @@ export function ImportStatementForm({ accounts, load, refreshStatement, money }:
     const exclusions = preview.result.lines.flatMap(line =>
       line.row !== row && line.reason ? [{ row: line.row, reason: line.reason }] : []);
     if (reason !== null) exclusions.push({ row, reason });
-    const input = { ...preview.input, exclusions };
+    const input = { ...preview.input, ...balances, exclusions };
+    const request = ++revision.current;
     setPending(true);
     try {
       const result = await load<Awaited<ReturnType<typeof previewStatement>>>("bank-import-preview", input);
+      if (request !== revision.current) return;
+      focusPreview.current = true;
       setPreview({ ...preview, input, result });
+      setBalancesChanged(false);
       setEditingRow(undefined);
     } catch (error) {
+      if (request !== revision.current) return;
       setExclusionError(error instanceof Error ? error.message : "Could not update the statement preview.");
       if (reason !== null) requestAnimationFrame(() => reasonInput.current?.focus());
     } finally {
-      setPending(false);
+      if (request === revision.current) setPending(false);
     }
   }
 
   const start = page * 10;
   return <div onInvalid={() => setReceipt(undefined)}>
-    <WorkspaceForm label={preview ? "Confirm import" : "Preview statement"} buttonRef={submitButton}
-    disabled={pending || retryingStatement || Boolean(preview?.result.problem) || editingRow !== undefined}
+    <WorkspaceForm label={preview ? currentPreview ? "Confirm import" : "Update preview" : "Preview statement"} buttonRef={submitButton}
+    disabled={pending || retryingStatement || (currentPreview && (!preview?.result.balancesVerified || Boolean(preview?.result.problem))) || editingRow !== undefined}
     onSubmit={async data => {
+      const request = ++revision.current;
       setReceipt(undefined);
       setPending(true);
       try {
-        if (preview) {
+        if (preview && currentPreview) {
+          if (!preview.result.balancesVerified || !preview.result.hash) throw new Error("Enter both balances and update the preview before confirming the import.");
+          setConfirming(true);
           const imported = await load<StatementImportReceipt>("bank-import", { ...preview.input, previewHash: preview.result.hash });
+          if (request !== revision.current) return;
           setPreview(undefined);
           try {
             await refreshStatement(imported.id);
-            setReceipt({ ...imported, statementUnavailable: false });
+            if (request === revision.current) setReceipt({ ...imported, statementUnavailable: false });
           } catch {
-            setReceipt({ ...imported, statementUnavailable: true });
+            if (request === revision.current) setReceipt({ ...imported, statementUnavailable: true });
           }
           return;
         }
         const file = data.get("statement-file");
-        if (!(file instanceof File) || file.size < 1 || file.size > 240000) throw new Error("Choose a CSV file up to 240 KB.");
-        const account = String(data.get("bank-account"));
-        const input = {
+        if (!preview && (!(file instanceof File) || file.size < 1 || file.size > 240000)) throw new Error("Choose a CSV file up to 240 KB.");
+        const account = preview ? String(preview.input.account) : String(data.get("bank-account"));
+        const input = preview ? { ...preview.input, ...balances } : {
           id: crypto.randomUUID(), account, start: data.get("statement-start"), end: data.get("statement-end"),
-          opening: data.get("opening"), closing: data.get("closing"), csv: await file.text(), csvFormat: data.get("csv-format"),
+          ...balances, csv: await (file as File).text(), csvFormat: data.get("csv-format"),
         };
+        if (request !== revision.current) return;
         const result = await load<Awaited<ReturnType<typeof previewStatement>>>("bank-import-preview", input);
+        if (request !== revision.current) return;
         setPage(0);
+        focusPreview.current = true;
         setPreview({ input, account: accounts.find(item => item.code === account)?.name ?? account, result });
+        setBalancesChanged(false);
+      } catch (error) {
+        if (request === revision.current) throw error;
       } finally {
-        setPending(false);
+        setConfirming(false);
+        if (request === revision.current) setPending(false);
       }
     }}>
     <fieldset disabled={pending || !!preview} className={preview ? "hidden" : "grid min-w-0 gap-5"}>
@@ -141,8 +167,6 @@ export function ImportStatementForm({ accounts, load, refreshStatement, money }:
       <div className="grid gap-4 sm:grid-cols-2">
         <Field id="statement-start" label="Opening date" type="date" />
         <Field id="statement-end" label="Closing date" type="date" />
-        <Field id="opening" label="Opening balance" />
-        <Field id="closing" label="Closing balance" />
       </div>
       <div className="grid gap-2">
         <Label htmlFor="statement-file">Bank CSV</Label>
@@ -182,14 +206,34 @@ export function ImportStatementForm({ accounts, load, refreshStatement, money }:
         </p>
       </div>
     </fieldset>
+    <fieldset disabled={confirming || (pending && currentPreview)} className="grid gap-2">
+      <legend className="text-sm font-medium">Statement balances</legend>
+      <p id="statement-balances-hint" className="text-sm text-muted-foreground">Optional for row preview. Enter both balances and update the preview before confirming. Your CSV and exclusion reasons are kept.</p>
+      <div className="grid gap-4 sm:grid-cols-2">
+        {(["opening", "closing"] as const).map(name => <div key={name} className="grid gap-2">
+          <Label htmlFor={name}>{name === "opening" ? "Opening balance" : "Closing balance"}</Label>
+          <Input id={name} name={name} value={balances[name]} aria-describedby="statement-balances-hint" className="min-h-11"
+            onChange={event => {
+              focusPreview.current = false;
+              revision.current++;
+              setPending(false);
+              setReceipt(undefined);
+              setBalancesChanged(true);
+              setPreview(current => current && { ...current, result: { ...current.result, hash: null, balancesVerified: false, difference: null } });
+              setBalances(current => ({ ...current, [name]: event.target.value }));
+            }} />
+        </div>)}
+      </div>
+    </fieldset>
     {preview && <section aria-labelledby="statement-preview-title" className="grid min-w-0 gap-4">
       <h3 id="statement-preview-title" tabIndex={-1} ref={previewHeading} className="font-semibold">Statement preview</h3>
       <p className="break-words text-sm">{preview.account} · {preview.result.startsOn} to {preview.result.endsOn}</p>
       {preview.result.alreadyImported && <p className="text-sm">This statement is already imported. Confirming will reuse it.</p>}
+      {(!currentPreview || !preview.result.balancesVerified) && <p role="status" className="text-sm">Awaiting verification. Rows and net movement are read-only; nothing has been imported. Enter or correct both balances, then update the preview.</p>}
       <dl className="grid gap-3 text-sm sm:grid-cols-3">
         {[["Opening balance", preview.result.opening], ["Net movement", preview.result.movement], ["Closing balance", preview.result.closing]].map(([label, value]) =>
-          <div key={label}><dt className="text-muted-foreground">{label}</dt><dd>{money(value)}</dd></div>)}
-        <div><dt className="text-muted-foreground">Difference</dt><dd>{money(preview.result.difference)}</dd></div>
+          <div key={label}><dt className="text-muted-foreground">{label}</dt><dd>{value === null || (!currentPreview && label !== "Net movement") ? "Awaiting verification" : money(value)}</dd></div>)}
+        <div><dt className="text-muted-foreground">Difference</dt><dd>{currentPreview && preview.result.difference !== null ? money(preview.result.difference) : "Awaiting verification"}</dd></div>
       </dl>
       {preview.result.problem && <p role="status" className="text-sm text-destructive">{preview.result.problem}</p>}
       <div className="grid gap-2 text-sm">
@@ -202,7 +246,7 @@ export function ImportStatementForm({ accounts, load, refreshStatement, money }:
       <div className="grid gap-2 text-sm">
         <p>{preview.result.problem || preview.result.count !== preview.result.lines.length
           ? `Included: ${preview.result.count} · Excluded: ${preview.result.lines.length - preview.result.count}`
-          : `Validated transactions: ${preview.result.count}`}</p>
+          : `${currentPreview && preview.result.balancesVerified ? "Validated" : "Parsed"} transactions: ${preview.result.count}`}</p>
         <ul aria-label="Normalized transactions" className="grid divide-y rounded-md border">
           {preview.result.lines.slice(start, start + 10).map(line => <li className="grid min-w-0 gap-2 p-3" key={line.row}>
             <div className="flex flex-wrap items-start justify-between gap-2">
@@ -257,6 +301,7 @@ export function ImportStatementForm({ accounts, load, refreshStatement, money }:
         </div>}
       </div>
       <Button type="button" variant="outline" className="w-fit min-h-11" disabled={pending} onClick={() => {
+        revision.current++;
         setPreview(undefined);
         setEditingRow(undefined);
         setExclusionError("");

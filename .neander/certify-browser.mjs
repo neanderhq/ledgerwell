@@ -1095,6 +1095,100 @@ export async function invoiceDraftJourney(page, check, runInvoiceDraft, preparer
   });
 }
 
+export async function balancePreviewJourney(page, check, fixture, preparerCookie) {
+  await openStatementImporter(page, fixture.name, preparerCookie);
+  const preview = page.getByRole("region", { name: "Statement preview" });
+  const confirm = page.getByRole("button", { name: "Confirm import", exact: true });
+  const opening = page.getByLabel("Opening balance", { exact: true });
+  const closing = page.getByLabel("Closing balance", { exact: true });
+  const update = page.getByRole("button", { name: "Update preview", exact: true });
+  await page.getByLabel("Opening date", { exact: true }).fill(fixture.input.start);
+  await page.getByLabel("Closing date", { exact: true }).fill(fixture.input.end);
+  await page.getByLabel("Bank CSV").setInputFiles({ name: "ambiguous.csv", mimeType: "text/csv",
+    buffer: Buffer.from(fixture.input.csv.replace("2027-06-15", "6/7/2027")) });
+  await page.getByRole("button", { name: "Preview statement", exact: true }).click();
+  await page.getByRole("alert").filter({ hasText: /ambiguous/ }).waitFor();
+  assert.equal(await preview.count(), 0);
+  assert.equal(await page.getByRole("link", { name: "Open statement", exact: true }).count(), 0);
+  await previewStatementCsv(page, { start: fixture.input.start, end: fixture.input.end, opening: "", closing: "",
+    name: "balance-free.csv", buffer: Buffer.from(fixture.input.csv) });
+  async function awaiting() {
+    await preview.getByRole("status").filter({ hasText: "Awaiting verification." }).waitFor();
+    await preview.getByText("Net movement", { exact: true }).locator("..").getByText("$15.00", { exact: true }).waitFor();
+    assert.equal(await preview.getByRole("listitem").count(), 2);
+    assert.equal(await confirm.isDisabled(), true);
+    assert.deepEqual(await fixture.statements(), []);
+  }
+  await awaiting();
+  await opening.focus();
+  for (const character of "100") {
+    await opening.pressSequentially(character);
+    assert.equal(await opening.evaluate(element => document.activeElement === element), true, "Opening balance retains focus while typing");
+  }
+  assert.equal(await opening.inputValue(), "100");
+  await opening.press("Tab");
+  assert.equal(await closing.evaluate(element => document.activeElement === element), true, "Tab moves from opening to closing balance");
+  await closing.pressSequentially("115");
+  assert.equal(await closing.evaluate(element => document.activeElement === element), true, "Closing balance retains focus while typing");
+  assert.equal(await closing.inputValue(), "115");
+  await closing.press("Tab");
+  assert.equal(await closing.evaluate(element => document.activeElement === element), false, "Tab leaves the closing balance normally");
+  check("balance-entry-keeps-keyboard-focus", true);
+  await closing.fill("");
+  await update.click();
+  await awaiting();
+  await opening.fill("");
+  await closing.fill("115");
+  await update.click();
+  await awaiting();
+  check("missing-balance-previews-net-15-no-import", true);
+
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  let requested;
+  const waiting = new Promise(resolve => { requested = resolve; });
+  await page.route("**/api/ledger/bank-import-preview", async route => {
+    const response = await route.fetch();
+    requested();
+    await held;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  await opening.fill("100");
+  await update.click();
+  await waiting;
+  await closing.fill("110");
+  release();
+  await update.waitFor();
+  assert.equal(await confirm.count(), 0, "An outdated tying response cannot enable confirmation");
+  await update.click();
+  await preview.getByText(/transactions do not tie/).waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  check("changed-balances-discard-outdated-preview", true);
+  await closing.fill("115");
+  await update.click();
+  await confirm.waitFor();
+  await closing.fill("116");
+  await closing.fill("115");
+  assert.equal(await confirm.count(), 0, "Restoring an input does not restore its old validation");
+  await update.click();
+  assert.equal(await confirm.isEnabled(), true);
+  const submitted = page.waitForResponse(response => new URL(response.url()).pathname === "/api/ledger/bank-import"
+    && response.request().method() === "POST");
+  await confirm.click();
+  const response = await submitted;
+  assert.equal(response.status(), 201);
+  const { id } = await response.json();
+  await fixture.verifyImport(response.request().postDataJSON(), id);
+  await page.getByRole("status").filter({ hasText: "Statement imported." })
+    .getByText(`Statement imported. ${fixture.name} · ${fixture.input.start} to ${fixture.input.end} · 2 lines`, { exact: true }).waitFor();
+  const link = page.getByRole("link", { name: "Open statement", exact: true });
+  assert.equal(await link.getAttribute("href"), "#statements/" + id);
+  await link.click();
+  await page.waitForURL(url => url.hash === "#statements/" + id);
+  await page.getByRole("region", { name: "Record details" }).getByText("Fictional deposit", { exact: true }).waitFor();
+  check("verified-100-to-115-import-once-exact-link", true);
+}
+
 export async function statementExclusionJourney(page, check, fixture, preparerCookie, reviewerCookie) {
   await openStatementImporter(page, fixture.name, preparerCookie);
   await previewStatementCsv(page, {
@@ -1129,6 +1223,19 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
     assert.equal(await confirm.isEnabled(), true);
   }
   await excludeDuplicate(true);
+  await page.getByLabel("Closing balance", { exact: true }).fill("");
+  await page.getByRole("button", { name: "Update preview", exact: true }).click();
+  await confirm.waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  await duplicate.getByText("Excluded · " + fixture.reason, { exact: true }).waitFor();
+  await page.getByLabel("Closing balance", { exact: true }).fill("8466.00");
+  await page.getByRole("button", { name: "Update preview", exact: true }).click();
+  await preview.getByText(/transactions do not tie/).waitFor();
+  await duplicate.getByText("Excluded · " + fixture.reason, { exact: true }).waitFor();
+  assert.equal(await confirm.isDisabled(), true);
+  await page.getByLabel("Closing balance", { exact: true }).fill(fixture.closing);
+  await page.getByRole("button", { name: "Update preview", exact: true }).click();
+  await difference.getByText("$0.00", { exact: true }).waitFor();
   await preview.getByRole("button", { name: "Restore row 3", exact: true }).click();
   await difference.getByText("−$150.00", { exact: true }).waitFor();
   await duplicate.getByText("Reference already imported", { exact: true }).waitFor();
@@ -1156,7 +1263,7 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
 }
 
 export async function checkHostedPayout({
-  origin, cookie, reviewerCookie, controllerCookie, fixture, statements, exclusions,
+  origin, cookie, reviewerCookie, controllerCookie, fixture, statements, exclusions, balancePreview,
   bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations,
 }) {
   const runtime = "/certification-browser/probe.mjs";
@@ -1174,6 +1281,7 @@ export async function checkHostedPayout({
     await receiptsJourney(page, check, fixture.runReceipts, cookie, reviewerCookie);
     await singleReceiptPayoutJourney(page, check, runSingleReceipt, cookie);
     await manualStatementJourneys(page, check, statements, cookie, reviewerCookie);
+    await balancePreviewJourney(page, check, balancePreview, cookie);
     await statementExclusionJourney(page, check, exclusions, cookie, reviewerCookie);
     await bankRuleJourney(page, check, bankRules, controllerCookie, cookie);
     await suggestedMatchJourney(page, check, suggestions, cookie, reviewerCookie);

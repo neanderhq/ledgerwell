@@ -17,3 +17,6 @@ artifacts/
 
 # Local identity emulator output
 firebase-debug.log
+
+# Workspace-scoped toolchains, isolated fixtures and download caches
+/.local-ledgerwell/

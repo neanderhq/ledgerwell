@@ -12,7 +12,8 @@ class GeneratedRuntime(unittest.TestCase):
     def test_generated_project_uses_the_pinned_runtime_without_changing_node_or_entrypoint(self):
         with tempfile.TemporaryDirectory() as temp:
             generated = Path(temp) / 'generated'
-            shutil.copytree(ROOT, generated, ignore=shutil.ignore_patterns('.git', 'node_modules', '.next', '__pycache__'))
+            shutil.copytree(ROOT, generated, ignore=shutil.ignore_patterns('.git', 'node_modules', '.next', '.local-ledgerwell', '__pycache__'))
+            self.assertFalse((generated / '.local-ledgerwell').exists())
             original = (ROOT / '.neander/Dockerfile').read_bytes()
             repo.initialize_project(generated, 'neanderhq/runtime-fixture', 'Runtime fixture', 'a' * 40)
             dockerfile = (generated / '.neander/Dockerfile').read_text()

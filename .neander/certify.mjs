@@ -569,6 +569,40 @@ export async function manualStatementFixtures(request, { controller, preparer, r
   return fixtures;
 }
 
+export async function balancePreviewFixture(request, { controller, preparer, reviewer }) {
+  const account = "1055", name = "Fictional balance-free preview";
+  await request("account", { actor: controller, status: 201, data: { code: account, name, kind: "asset", bankAccount: true } });
+  const input = { id: randomUUID(), account, start: "2027-06-01", end: "2027-06-30", csvFormat: "signed",
+    csv: "Ref,Posted Date,Memo,Transaction Amount\ndeposit,2027-06-15,Fictional deposit,+25\nfee,2027-06-16,Fictional fee,-10" };
+  const preview = data => request("bank-import-preview", { actor: preparer, data });
+  const confirm = (data, status = 201) => request("bank-import", { actor: preparer, data, status });
+  const statements = async () => (await request("statements", { actor: reviewer })).filter(row => row.account_code === account);
+  for (const balances of [{}, { opening: "100" }, { closing: "115" }]) {
+    const data = { ...input, ...balances };
+    const result = await preview(data);
+    assert.deepEqual([result.movement, result.difference, result.hash, result.balancesVerified], ["1500", null, null, false]);
+    assert.deepEqual(result.lines.map(row => row.cents), ["2500", "-1000"]);
+    assert.match((await confirm(data, 400)).message, /both opening and closing/);
+    assert.match((await request("bank-import-preview", { actor: preparer, status: 400,
+      data: { ...data, csv: input.csv.replace("2027-06-15", "6/7/2027") } })).message, /ambiguous/);
+  }
+  const balanced = { ...input, opening: "100", closing: "115" };
+  const valid = await preview(balanced);
+  const invalid = { ...balanced, closing: "110" };
+  const mismatch = await preview(invalid);
+  assert.match((await confirm({ ...invalid, previewHash: mismatch.hash }, 409)).message, /do not tie/);
+  assert.match((await confirm({ ...balanced, opening: "101", closing: "116", previewHash: valid.hash }, 409)).message, /Preview the current/);
+  assert.match((await confirm({ ...balanced, csv: input.csv.replace("Fictional fee", "Changed fee"), previewHash: valid.hash }, 409)).message, /Preview the current/);
+  assert.deepEqual(await statements(), []);
+  return { name, input, statements, async verifyImport(data, id) {
+    assert.equal((await confirm(data)).id, id);
+    assert.deepEqual((await statements()).map(row => [row.id, row.opening_cents, row.closing_cents]), [[id, "10000", "11500"]]);
+    const detail = await request("statement?id=" + id, { actor: reviewer });
+    assert.deepEqual(detail.lines.map(row => row.amount_cents).sort(), ["-1000", "2500"]);
+    assert.ok(detail.lines.every(row => row.journal_id === null));
+  } };
+}
+
 export async function statementExclusionFixture(request, { controller, preparer, reviewer }) {
   const account = "1054", name = "Fictional duplicate review", opening = "8615.00", closing = "8465.00";
   const start = "2027-06-01", end = "2027-06-30", date = "2027-06-16";
@@ -1223,6 +1257,7 @@ async function certify() {
   const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
   const runStoreLocations = browser => checkStoreLocations(request, actors, browser);
   const exclusions = await statementExclusionFixture(request, actors);
+  const balancePreview = await balancePreviewFixture(request, actors);
   const payout = await checkPayoutAndReceivables(request, actors, runBrowser && (async fixture => {
     Object.assign(fixture, { runReceipts });
     const statements = await manualStatementFixtures(request, actors);
@@ -1230,7 +1265,7 @@ async function certify() {
     const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({
       origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, controllerCookie: controller.cookie,
-      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations,
+      fixture, statements, exclusions, balancePreview, bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations,
     });
   }));
 
