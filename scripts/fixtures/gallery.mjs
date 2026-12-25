@@ -79,6 +79,8 @@ const responses = new Map([
   ["statements", statements],
   ["journal-batches", []],
   ["departments", []],
+  ["store-locations", []],
+  ["suppliers", []],
   ["financial-statements?" + new URLSearchParams(reportPeriod), financialReport],
 ]);
 

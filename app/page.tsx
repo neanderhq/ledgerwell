@@ -5,7 +5,7 @@ import { hasReversibleLines } from "@/lib/journal-lines";
 import { Field, WorkspaceForm } from "./forms";
 import { Entry } from "./entry";
 import { BankRules } from "./bank-rules";
-import { Aging, InvoiceDrafts, JournalLink, OpenItemEntry, postedInvoiceGuidance } from "./open-items";
+import { Aging, BillEntry, InvoiceDrafts, JournalLink, InvoiceEntry, postedInvoiceGuidance, type Supplier } from "./open-items";
 import { Statements } from "./statements";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
 import { AddDepartment, DepartmentField, departmentLabel, type Department } from "./departments";
@@ -398,7 +398,7 @@ function RejectJournal({ journal, refresh }: { journal: Journal; refresh: () => 
 
 export default function Page() {
   const focusWorkspace = useRef(false);
-  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[]; locations: StoreLocation[] }>();
+  const [snapshot, setSnapshot] = useState<{ member: Member; accounts: Account[]; journals: Journal[]; team: MemberRow[]; statements: Statement[]; batches: Batch[]; departments: Department[]; locations: StoreLocation[]; suppliers: Supplier[] }>();
   const [linkedJournal, setLinkedJournal] = useState<Journal>();
   const [journalLinkError, setJournalLinkError] = useState("");
   const [ready, setReady] = useState<boolean | null>(null);
@@ -413,18 +413,19 @@ export default function Page() {
     const member = await load<Member>("workspace");
     if (member.role === "department-reader") {
       const departments = member.department_code && member.department_name ? [{ code: member.department_code, name: member.department_name }] : [];
-      setSnapshot({ member,accounts:[],journals:[],team:[],statements:[],batches:[],departments,locations:[] });
+      setSnapshot({ member,accounts:[],journals:[],team:[],statements:[],batches:[],departments,locations:[],suppliers:[] });
       return;
     }
-    const [accounts, journals, team, statements, batches, departments, locations] = await Promise.all([
+    const [accounts, journals, team, statements, batches, departments, locations, suppliers] = await Promise.all([
       load<Account[]>("accounts"), load<Journal[]>("journals"),
       member.role === "controller" ? load<MemberRow[]>("team") : Promise.resolve([]),
       load<Statement[]>("statements"),
       load<Batch[]>("journal-batches"),
       load<Department[]>("departments"),
       load<StoreLocation[]>("store-locations"),
+      load<Supplier[]>("suppliers"),
     ]);
-    setSnapshot({ member, accounts, journals, team, statements, batches, departments, locations });
+    setSnapshot({ member, accounts, journals, team, statements, batches, departments, locations, suppliers });
   }, []);
   useEffect(() => {
     load<{ setupRequired: boolean }>("setup-status").then(value => setReady(value.setupRequired)).catch(() => setReady(false));
@@ -468,13 +469,13 @@ export default function Page() {
     title?.focus();
   }, [workspaceOpen]);
   if (!snapshot) return <>
-    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} load={load} onSignedIn={async () => {
+    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Neander Accounting…</p></main> : <Entry ready={ready} load={load} onSignedIn={async () => {
       focusWorkspace.current = true;
       await refresh();
     }} />}
     {error && <p className="fixed bottom-4 left-4 right-4 rounded-md border bg-background p-3 text-sm" role="alert">{error}</p>}
   </>;
-  const { member, accounts, journals, team, statements, batches, departments, locations } = snapshot;
+  const { member, accounts, journals, team, statements, batches, departments, locations, suppliers } = snapshot;
   const view = new URLSearchParams(window.location.search).get("view");
   const initialPage = view === "receivables" ? "page:receivables" : view === "new-invoice" ? "page:new-invoice" : "object:journals";
   const accountPage = { id: "account", label: "Your account", title: "Your account", icon: "settings" as const,
@@ -654,14 +655,14 @@ export default function Page() {
       { id: "receivables", label: "Receivables", title: "Receivables aging", icon: "chart",
         content: <div className="grid min-w-0 gap-6">
           <InvoiceDrafts accounts={accounts} departments={departments} load={load} refresh={refresh} />
-          <Aging kind="receivable" accounts={accounts} load={load} refresh={refresh} money={amount} />
+          <Aging kind="receivable" accounts={accounts} departments={departments} load={load} refresh={refresh} money={amount} />
         </div> },
       { id: "payables", label: "Payables", title: "Payables aging", icon: "chart",
-        content: <Aging kind="payable" accounts={accounts} load={load} refresh={refresh} money={amount} /> },
+        content: <Aging kind="payable" accounts={accounts} departments={departments} load={load} refresh={refresh} money={amount} /> },
       { id: "new-invoice", label: "New invoice", title: "New invoice", icon: "plus",
-        content: <OpenItemEntry kind="receivable" accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
+        content: <InvoiceEntry accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
       { id: "new-bill", label: "New bill", title: "New bill", icon: "plus",
-        content: <OpenItemEntry kind="payable" accounts={accounts} departments={departments} load={load} refresh={refresh} /> },
+        content: <BillEntry accounts={accounts} departments={departments} suppliers={suppliers} load={load} refresh={refresh} /> },
       ...(member.role !== "preparer" ? [{ id: "tax", label: "US tax handoff", title: "US tax handoff", icon: "folder" as const,
         content: <TaxHandoff load={load} money={amount} /> }] : []),
       ...(canClose ? [

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent, type ReactNode, type Ref } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type Ref } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,12 +18,18 @@ export function Field({ id, label, type = "text", initial, autoComplete, hint }:
   </div>;
 }
 
-export function WorkspaceForm({ children, label, onSubmit, onSuccess, errorAction, onCancel, disabled = false, variant = "default", buttonRef }: {
+export function WorkspaceForm({ children, label, onSubmit, onSuccess, onSettled, errorAction, onCancel, disabled = false, variant = "default", buttonRef }: {
   children?: ReactNode; label: string; onSubmit: Submit; onSuccess?: string; disabled?: boolean; variant?: "default" | "outline";
-  buttonRef?: Ref<HTMLButtonElement>; errorAction?: (error: Error) => ReactNode; onCancel?: () => void;
+  buttonRef?: Ref<HTMLButtonElement>; errorAction?: (error: Error) => ReactNode; onCancel?: () => void; onSettled?: () => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error?: Error }>();
+  const settled = useRef(false);
+  useLayoutEffect(() => {
+    if (busy || disabled || !settled.current) return;
+    settled.current = false;
+    onSettled?.();
+  }, [busy, disabled, onSettled]);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy || disabled) return;
@@ -37,6 +43,7 @@ export function WorkspaceForm({ children, label, onSubmit, onSuccess, errorActio
       const problem = error instanceof Error ? error : new Error("Try again.");
       setNotice({ error: problem, text: problem.message });
     } finally {
+      settled.current = true;
       setBusy(false);
     }
   }

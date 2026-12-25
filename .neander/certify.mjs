@@ -351,7 +351,8 @@ function assertAgingMatchesReceivables(report) {
 export async function checkUnappliedReceipts(request, { controller, preparer, reviewer }, {
   first, second, lockedThrough, saveReceipt, saveAllocation, approveWhileReading,
 } = {}) {
-  const early = first ?? "2026-11-30";
+  // Hosted receipts close before the structured bill's November 2 GL date.
+  const early = first ?? "2026-11-01";
   const late = second ?? "2026-12-31";
   const next = new Date(late + "T00:00:00Z");
   next.setUTCDate(next.getUTCDate() + 1);
@@ -881,6 +882,108 @@ export async function checkHostedAch(request, { controller, preparer, reviewer }
   return { id, invoices };
 }
 
+export async function checkStructuredBills(request, { controller, preparer, reviewer }, { saveInBrowser, creditInBrowser } = {}) {
+  const suffix = randomUUID().slice(0, 8);
+  const supplier = "Fictional office supplier " + suffix;
+  const invoiceDate = "2026-09-15", postingDate = "2026-11-02", asOf = "2026-11-16";
+  const reference = "BILL-" + suffix, secondReference = reference + "-2";
+  const lines = [
+    { account: "6100", amount: "20.01", department: "OPS" },
+    { account: "6100", amount: "10.09", department: "FIN" },
+    { account: "5000", amount: "5.00", department: null },
+  ];
+  const first = { id: randomUUID(), kind: "payable", counterparty: supplier, reference, invoiceDate, postingDate, termsDays: 60, lines };
+  const read = action => request(action, { actor: reviewer });
+  const create = (data, status = 201, actor = preparer) => request("open-item", { actor, data, status });
+  const aging = date => read("open-items?date=" + date);
+  const findSupplier = async () => {
+    const matches = (await read("suppliers")).filter(row => row.name === supplier);
+    assert.equal(matches.length, 1, "Both drafts use one saved supplier");
+    return matches[0];
+  };
+
+  await create({ ...first, postingDate: invoiceDate }, 409);
+  await create({ ...first, supplierId: randomUUID() }, 400);
+  await create({ ...first, termsDays: -1 }, 400);
+  await create({ ...first, termsDays: 60, due: "2026-11-14" }, 400);
+  await create({ ...first, lines: [lines[0], { ...lines[1], account: "2000" }] }, 400);
+  await create({ ...first, lines: [lines[0], { ...lines[1], department: "MISSING" }] }, 400);
+  assert.equal((await read("suppliers")).some(row => row.name === supplier), false, "Failed drafts do not create a supplier");
+
+  if (saveInBrowser) await saveInBrowser({ supplier, first, secondReference, asOf });
+  else {
+    await create(first, 201, reviewer);
+    const savedSupplier = await findSupplier();
+    await create({ ...first, id: randomUUID(), reference: secondReference, counterparty: undefined,
+      supplierId: savedSupplier.id, termsDays: undefined, due: "2026-11-25", lines: [lines[2]] });
+  }
+  const savedSupplier = await findSupplier();
+  const drafts = await aging(asOf);
+  const saved = drafts.find(row => row.reference === reference);
+  const second = drafts.find(row => row.reference === secondReference);
+  assert(saved && second, "Both bills are saved");
+  assert.deepEqual([saved.supplier_id, second.supplier_id], [savedSupplier.id, savedSupplier.id]);
+  assert.deepEqual([second.due_on, second.terms_days], ["2026-11-25", null]);
+  assert.equal(saved.posted, false);
+  assert(!(await aging("2026-11-01")).some(row => row.id === saved.id));
+  const payable = async date => BigInt((await read("trial-balance?date=" + date)).find(row => row.code === "2000").cents);
+  const priorGL = await payable("2026-11-01"), beforePost = await payable(postingDate);
+
+  const retry = { ...first, id: saved.id, counterparty: undefined, supplierId: savedSupplier.id };
+  const author = saveInBrowser ? preparer : reviewer;
+  await create(retry, 201, author);
+  await create({ ...retry, invoiceDate: "2026-09-14", termsDays: 61 }, 409, author);
+  await create({ ...retry, id: randomUUID() }, 409, author);
+  const journal = await read("journal?id=" + saved.id);
+  assert.equal(journal.book_date, postingDate);
+  assert.deepEqual(journal.lines, [
+    { account: "2000", cents: "-3510", department: null },
+    { account: "6100", cents: "2001", department: "OPS" },
+    { account: "6100", cents: "1009", department: "FIN" },
+    { account: "5000", cents: "500", department: null },
+  ]);
+  const data = { id: saved.id };
+  await request("post", { actor: author, data, status: 403 });
+  const poster = saveInBrowser ? reviewer : controller;
+  await request("post", { actor: poster, data });
+  assert.equal(await payable("2026-11-01"), priorGL);
+  assert.equal(await payable(postingDate), beforePost - 3510n, "AP changes on the GL posting date");
+  const posted = (await aging(asOf)).find(row => row.id === saved.id);
+  assert.deepEqual(
+    [posted.posted, posted.invoice_on, posted.posting_on, posted.due_on, posted.terms_days,
+      posted.age_days, posted.days_to_due, posted.outstanding_cents],
+    [true, invoiceDate, postingDate, "2026-11-14", 60, 62, -2, "3510"],
+  );
+  assert(!(await aging("2026-11-01")).some(row => row.id === saved.id), "Posted bill is excluded before its GL date");
+  assert.deepEqual(posted.credit_departments, { "6100": ["FIN", "OPS"], "5000": [null] });
+  const credit = { id: randomUUID(), item: saved.id, kind: "credit", date: asOf, account: "6100", amount: "5" };
+  const settle = (data, status = 201) => request("settlement", { actor: reviewer, data, status });
+  await settle(credit, 400);
+  await settle({ ...credit, department: "ENG" }, 400);
+  await settle({ ...credit, department: null }, 400);
+  const expense = async department => {
+    const report = await read(`financial-statements?from=${postingDate}&through=${asOf}&department=${department}`);
+    return BigInt(report.profitLoss.find(row => row.code === credit.account).cents);
+  };
+  const financeBefore = await expense("FIN"), operationsBefore = await expense("OPS");
+  const { id: creditId } = creditInBrowser
+    ? await creditInBrowser({ reference, asOf, account: credit.account, amount: credit.amount })
+    : await settle({ ...credit, department: "FIN" });
+  await settle({ ...credit, id: creditId, department: "FIN" });
+  await settle({ ...credit, id: creditId, department: "OPS" }, 409);
+  assert.equal((await read("journal?id=" + creditId)).lines[1].department, "FIN");
+  await request("post", { actor: reviewer, data: { id: creditId }, status: 403 });
+  await request("post", { actor: controller, data: { id: creditId } });
+  assert.equal(await expense("FIN"), financeBefore - 500n, "Credit reduces the selected department's expense");
+  assert.equal(await expense("OPS"), operationsBefore, "Other department's expense stays intact");
+  assert.equal((await aging(asOf)).find(row => row.id === saved.id).outstanding_cents, "3010");
+
+  const unassignedCredit = { ...credit, id: randomUUID(), account: "5000" };
+  await settle(unassignedCredit);
+  assert.equal((await read("journal?id=" + unassignedCredit.id)).lines[1].department, null);
+  return { reference, asOf };
+}
+
 export async function checkInvoiceDraftCorrection(request, { preparer, reviewer }, { save, edit, post, check = () => {} } = {}) {
   const date = "2029-02-05", due = "2029-02-20";
   const journal = { id: randomUUID(), date, memo: "Fictional customer invoice",
@@ -930,7 +1033,7 @@ export async function checkInvoiceDraftCorrection(request, { preparer, reviewer 
   assert.notEqual(savedDraft.edit.revision, original.revision);
   await update(preparer, correction, 409);
   assert.deepEqual(await readJournal(), updated);
-  check("invoice-draft-owner-update-persists-with-tax-and-stale-edit-denial", true);
+  check("invoice-draft-edits-tax-and-rejects-stale-saves", true);
 
   await request("post", { actor: preparer, data: { id, revision: updated.revision }, status: 403 });
   const missingRevision = await request("post", { actor: reviewer, data: { id }, status: 409 });
@@ -939,7 +1042,7 @@ export async function checkInvoiceDraftCorrection(request, { preparer, reviewer 
   const staleRevision = await request("post", { actor: reviewer, data: { id, revision: original.revision }, status: 409 });
   assert.match(staleRevision.message, /draft changed/);
   assert.deepEqual(await readJournal(), updated);
-  check("invoice-posting-rejects-missing-and-stale-revisions", true);
+  check("invoice-posting-rejects-invalid-revisions", true);
   if (post) await post(id, correction);
   else await request("post", { actor: reviewer, data: { id, revision: updated.revision } });
   const posted = await readJournal();
@@ -974,7 +1077,7 @@ export async function checkJournalCsvImport(request, { preparer, reviewer }, { o
   assert.equal(debit, "EXAMPLE-1,2027-01-15,Fictional payroll example,5000,125.00");
   assert.equal(credit, "EXAMPLE-1,2027-01-15,Fictional payroll example,1000,-125.00");
   assert.equal(extra.length, 0);
-  check("journal-csv-download-has-native-headers-and-balanced-example", true);
+  check("journal-csv-download-has-balanced-native-example", true);
 
   const source = "Fictional journal CSV example " + randomUUID();
   const read = action => request(action, { actor: reviewer });
@@ -994,7 +1097,7 @@ export async function checkJournalCsvImport(request, { preparer, reviewer }, { o
   assert.deepEqual(await batches(), before, "The rejected file must not create a batch");
   assert.deepEqual(await read("journals"), beforeJournals, "The rejected file must not create a journal");
   assert.deepEqual(await balance(), beforeBalance, "The rejected file must not post to the ledger");
-  check("journal-csv-unbalanced-upload-shows-validation-without-writing", true);
+  check("journal-csv-unbalanced-upload-rejected-no-writes", true);
 
   const { id } = await submit(source, csv, 201);
   const draft = (await batches()).find(batch => batch.id === id);
@@ -1011,7 +1114,7 @@ export async function checkJournalCsvImport(request, { preparer, reviewer }, { o
   assert.equal((await post(preparer, 403)).message, "A reviewer must post the batch.");
   assert.equal((await readJournal()).posted_at, null);
   assert.deepEqual(await balance(), beforeBalance, "The draft must not post to the ledger");
-  check("journal-csv-preparer-saves-one-draft-and-cannot-post", true);
+  check("journal-csv-preparer-saves-draft-but-cannot-post", true);
   await post(reviewer);
   assert.ok((await batches()).find(batch => batch.id === id)?.posted_at);
   assert.ok((await readJournal()).posted_at);
@@ -1210,6 +1313,8 @@ async function certify() {
   const runAch = async browser => ach = await checkHostedAch(request, actors, browser);
   const runOpening = async saveInBrowser => opening = await checkOpeningBalances(request, actors, saveInBrowser);
   const runSingleReceipt = async browser => singleReceipt = await checkSingleReceiptPayout(request, actors, browser);
+  let bills;
+  const runBills = async browser => bills = await checkStructuredBills(request, actors, browser);
   const runJournalCsv = (browser = {}) => checkJournalCsvImport(request, actors, { origin, ...browser });
   const runInvoiceDraft = browser => checkInvoiceDraftCorrection(request, actors, browser);
   const runStoreLocations = browser => checkStoreLocations(request, actors, browser);
@@ -1221,7 +1326,7 @@ async function certify() {
     const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({
       origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, controllerCookie: controller.cookie,
-      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runJournalCsv, runInvoiceDraft, runStoreLocations, runOpening,
+      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations, runOpening,
     });
   }));
 
@@ -1229,6 +1334,7 @@ async function certify() {
   const close = await checkSavedReconciliation(request, actors);
   singleReceipt ??= await runSingleReceipt();
   ach ??= await runAch();
+  bills ??= await runBills();
   opening ??= await runOpening();
   if (!runBrowser) {
     await exclusions.confirmByApi();
@@ -1256,6 +1362,7 @@ async function certify() {
       `Invoice ${payout.invoice} tied 300 - 200 - 25 to 75. Close ${close.first} retained the outstanding 20.`,
       "A fully matched statement with an unexplained difference stayed open without a saved report, then closed after the opening balance posted.",
       `ACH ${ach.id} recorded one 250 cash entry with two invoice links.`,
+      `Bill ${bills.reference} verified supplier reuse, balanced lines, invoice aging and a department-specific credit.`,
       "The journal CSV example imported as a Preparer draft, an unbalanced upload made no ledger changes, and a separate Reviewer posted the valid batch.",
       "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits.",
       "Two fictional card-sales journals retained their store locations through independent posting and appeared separately in location-filtered profit and loss. Untagged sales remained valid.",

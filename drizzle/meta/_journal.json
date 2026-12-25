@@ -139,7 +139,14 @@
       "idx": 19,
       "version": "7",
       "when": 1796908600003,
-      "tag": "0019_opening_balances",
+      "tag": "0019_structured_bills",
+      "breakpoints": false
+    },
+    {
+      "idx": 20,
+      "version": "7",
+      "when": 1796908600004,
+      "tag": "0020_opening_balances",
       "breakpoints": false
     }
   ]
