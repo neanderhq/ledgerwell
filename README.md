@@ -1,7 +1,6 @@
-# Neander App Starter
+# Neander Accounting
 
-Private GitHub template for new Neander projects.
-The starting source is a minimal Next.js/React/TypeScript shell and health route.
+Track invoices, bills and statement reconciliation in a shared accounting workspace.
 
 ## Development
 
@@ -96,9 +95,9 @@ in place. Run the command with an organization account that can set repository
 properties. If enrollment fails after creation, inspect the existing project
 and use `protect --repo OWNER/NAME --clone-lab` to finish setup.
 
-## Ledgerwell
+## Neander Accounting
 
-Publish in Neander, then open Ledgerwell and request a sign-in link with the
+Publish in Neander, then open Neander Accounting and request a sign-in link with the
 publisher's verified email. Complete the link to name the company and become
 its first controller. After setup, sign in with an email link or an existing
 password.
@@ -108,7 +107,7 @@ posts it. Use the ledger and trial balance to verify posting, and create a
 separate reversing draft to correct posted entries. Controllers can lock posted
 periods after outstanding drafts have been resolved.
 
-Ledgerwell tracks USD receivables and payables, partial payments, credits,
+Neander Accounting tracks USD receivables and payables, partial payments, credits,
 bank statements and posted bank matches. Import grouped journal rows from a
 payroll or expense source for independent approval. Run company statements and
 department profit and loss. Review external sales-tax amounts and flagged

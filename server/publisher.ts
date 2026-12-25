@@ -9,7 +9,7 @@ const requireRuntime = process.getBuiltinModule("module").createRequire("/run/se
 
 async function previewOwner() {
   const helper = process.env.NEANDER_PREVIEW_ACCOUNT_LINK_HELPER;
-  if (!helper) throw new Problem(503, "Publish Ledgerwell in Neander before setting up your workspace.");
+  if (!helper) throw new Problem(503, "Publish Neander Accounting in Neander before setting up your workspace.");
   if (!isAbsolute(helper)) throw new Problem(503, unavailable);
   let email: unknown;
   try {
@@ -18,7 +18,7 @@ async function previewOwner() {
   } catch {
     throw new Problem(503, unavailable);
   }
-  if (email === null) throw new Problem(403, "Only the project owner can set up Ledgerwell in Preview.");
+  if (email === null) throw new Problem(403, "Only the project owner can set up Neander Accounting in Preview.");
   if (typeof email !== "string" || !email.trim()) throw new Problem(503, unavailable);
   return email;
 }

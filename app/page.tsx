@@ -409,7 +409,7 @@ export default function Page() {
     title?.focus();
   }, [workspaceOpen]);
   if (!snapshot) return <>
-    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Ledgerwell…</p></main> : <Entry ready={ready} load={load} onSignedIn={async () => {
+    {loading ? <main className="grid min-h-svh place-items-center"><p role="status">Opening Neander Accounting…</p></main> : <Entry ready={ready} load={load} onSignedIn={async () => {
       focusWorkspace.current = true;
       await refresh();
     }} />}

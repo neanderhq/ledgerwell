@@ -55,7 +55,7 @@ try {
     await expect(main).toBeVisible();
     await expect(main.getByRole("alert")).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Sign in", exact: true })).toHaveCount(0);
-    await expect(page.getByText("Opening Ledgerwell…", { exact: true })).toHaveCount(0);
+    await expect(page.getByText("Opening Neander Accounting…", { exact: true })).toHaveCount(0);
     assert.doesNotMatch(await main.innerText(), /[\w.+-]+@[\w.-]+\.[a-z]{2,}/i, "Gallery contains an email address");
     assert(await page.evaluate(async () => {
       const fonts = await Promise.all([400, 500, 600].map(weight => document.fonts.load(`${weight} 14px Inter`)));
