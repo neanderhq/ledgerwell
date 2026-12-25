@@ -9,12 +9,12 @@ import { chromium, devices, expect, webkit } from "@playwright/test";
 import pg from "pg";
 import {
   checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, checkStatementVoid, manualStatementFixtures,
-  statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkStructuredBills, checkJournalCsvImport,
+  statementExclusionFixture, balancePreviewFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkStructuredBills, checkJournalCsvImport,
   checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture,
 } from "../.neander/certify.mjs";
 import {
   payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourneys,
-  statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
+  statementExclusionJourney, balancePreviewJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
   invoiceDraftJourney, storeLocationJourney, structuredBillJourney,
 } from "../.neander/certify-browser.mjs";
 
@@ -727,6 +727,19 @@ try {
     assert.equal(result, true, name);
     console.log(`Verified ${name}.`);
   }, manualFixtures, preparer.cookie, reviewer.cookie);
+  const balancePreview = await balancePreviewFixture(call, { controller, preparer, reviewer });
+  const previewDb = new pg.Client({ connectionString });
+  await previewDb.connect();
+  try {
+    const { rows: [writes] } = await previewDb.query(`
+      select (select count(*)::int from bank_statements where workspace_id=$1 and account_code='1055') as statements,
+             (select count(*)::int from statement_lines where workspace_id=$1 and account_code='1055') as lines,
+             (select count(*)::int from journal_lines where workspace_id=$1 and account_code='1055') as journals,
+             (select count(*)::int from audit_events where workspace_id=$1 and target=$2 and action='statement.imported') as audits
+    `, [workspaceId, balancePreview.input.id]);
+    assert.deepEqual(writes, { statements: 0, lines: 0, journals: 0, audits: 0 });
+  } finally { await previewDb.end(); }
+  await balancePreviewJourney(page, (name, result) => assert.equal(result, true, name), balancePreview, preparer.cookie);
   const exclusions = await statementExclusionFixture(call, { controller, preparer, reviewer });
   await statementExclusionJourney(page, (name, result) => {
     assert.equal(result, true, name);
@@ -739,12 +752,13 @@ try {
       select s.account_code, s.starts_on::text, count(a.id)::int as imports
       from bank_statements s left join audit_events a
         on a.workspace_id=s.workspace_id and a.target=s.id::text and a.action='statement.imported'
-      where s.workspace_id=$1 and s.account_code in ('1024', '1054', '2016')
+      where s.workspace_id=$1 and s.account_code in ('1024', '1054', '1055', '2016')
       group by s.account_code, s.starts_on order by s.account_code, s.starts_on`, [workspaceId]);
     assert.deepEqual(rows, [
       { account_code: "1024", starts_on: "2027-06-01", imports: 1 },
       { account_code: "1054", starts_on: "2027-05-01", imports: 1 },
       { account_code: "1054", starts_on: "2027-06-01", imports: 1 },
+      { account_code: "1055", starts_on: "2027-06-01", imports: 1 },
       { account_code: "2016", starts_on: "2027-06-01", imports: 1 },
     ]);
   } finally {

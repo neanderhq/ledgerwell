@@ -108,8 +108,9 @@ function parseStatement(body: Record<string, unknown>) {
   const startsOn = bookDate(body.start);
   const endsOn = bookDate(body.end);
   if (startsOn > endsOn) throw new Problem(400, "The closing date must follow the opening date.");
-  const opening = cents(body.opening);
-  const closing = cents(body.closing);
+  const balance = (value: unknown) => value === undefined || value === null || (typeof value === "string" && !value.trim()) ? null : cents(value);
+  const opening = balance(body.opening);
+  const closing = balance(body.closing);
   const csv = field(body.csv, "bank CSV", 240000);
   const [header = [], ...rows] = csvRows(csv);
   const format = csvAmountFormat(body.csvFormat);
@@ -139,16 +140,16 @@ function parseStatement(body: Record<string, unknown>) {
     return { ...line, row: number, reason: reason ?? null };
   });
   const movement = lines.reduce((total, line) => total + BigInt(line.cents), 0n);
-  const difference = opening + movement - closing;
+  const difference = opening === null || closing === null ? null : opening + movement - closing;
   const problem = !lines.length ? new Problem(400, "Include at least one transaction.")
     : new Set(lines.map(line => line.reference)).size !== lines.length ? new Problem(400, "Included bank references must be unique within a statement.")
-    : difference !== 0n ? new Problem(409, "The transactions do not tie to the opening and closing balances.") : null;
-  const payload = { account, startsOn, endsOn, opening: String(opening), closing: String(closing), lines };
+    : difference !== null && difference !== 0n ? new Problem(409, "The transactions do not tie to the opening and closing balances.") : null;
+  const payload = { account, startsOn, endsOn, opening: opening === null ? null : String(opening), closing: closing === null ? null : String(closing), lines };
   const importExclusions: ImportExclusions | null = excluded.length ? { headers: header, rows: excluded } : null;
   // Keep retries for existing imports valid when no rows were excluded.
   const hashPayload = importExclusions ? { ...payload, csv, format, importExclusions } : payload;
-  const hash = createHash("sha256").update(JSON.stringify(hashPayload)).digest("hex");
-  return { ...payload, id, hash, previewRows, problem, importExclusions, movement: String(movement), difference: String(difference), format,
+  const hash = difference === null ? null : createHash("sha256").update(JSON.stringify(hashPayload)).digest("hex");
+  return { ...payload, id, hash, previewRows, problem, importExclusions, movement: String(movement), difference: difference === null ? null : String(difference), format,
     mapping: Array.from(columns, ([field, index]) => ({ field, header: header[index].trim() })) };
 }
 
@@ -189,7 +190,7 @@ export async function previewStatement(member: Member, body: Record<string, unkn
     lines: data.previewRows.map(row => ({ ...row, referenceConflict: !row.reason && conflicts.has(row.reference) })),
     count: data.lines.length, difference: data.difference,
     problem: conflicts.size ? statementReferenceConflict : data.problem?.message ?? null,
-    hash: data.hash, alreadyImported: Boolean(existingId),
+    hash: data.hash, balancesVerified: data.difference === "0", alreadyImported: Boolean(existingId),
   };
 }
 
@@ -203,6 +204,9 @@ export type StatementImportReceipt = {
 
 export async function importStatement(member: Member, body: Record<string, unknown>): Promise<StatementImportReceipt> {
   const data = parseStatement(body);
+  if (data.opening === null || data.closing === null) {
+    throw new Problem(400, "Enter both opening and closing balances before confirming the import.");
+  }
   if (data.problem) throw data.problem;
   if ((data.format || data.importExclusions || body.previewHash !== undefined) && body.previewHash !== data.hash) {
     throw new Problem(409, "Preview the current statement before confirming the import.");
