@@ -20,6 +20,7 @@ import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
   AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { spreadsheetText } from "./forms";
 import { Label } from "@/components/ui/label";
 import {
@@ -27,11 +28,12 @@ import {
 } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import type { Line, StoreLocation } from "@/server/ledger";
+import { ACCOUNT_CLASSIFICATIONS, CONTROL_ACCOUNTS } from "@/lib/ledger-accounts";
 import { AttioFramework, type AttioFrameworkModel, type FrameworkRecord } from "@/src/neander-design-pack/attio/2.0.0/AttioFramework";
 
-type Account = { code: string; name: string; kind: string; bank_account: boolean };
+type Account = { code: string; name: string; kind: keyof typeof ACCOUNT_CLASSIFICATIONS; bank_account: boolean; unapplied_receipts: boolean };
 type PaymentAllocation = { id: string; reference: string; cents: string };
-type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; receipt_journal: boolean; receipt_reviewer: string | null; receipt_allocation: { receipt: string; receiptReference: string; invoice: string; invoiceReference: string } | null; is_invoice: boolean; tax_bearing: boolean; revision: string; allocations?: PaymentAllocation[] | null; lines: Line[]; location: string | null };
+type Journal = { id: string; book_date: string; memo: string; created_by: string; posted_at: string | null; rejected_at: string | null; batch_id: string | null; standalone: boolean; opening_balance: boolean; receipt_journal: boolean; receipt_reviewer: string | null; receipt_allocation: { receipt: string; receiptReference: string; invoice: string; invoiceReference: string } | null; is_invoice: boolean; tax_bearing: boolean; revision: string; allocations?: PaymentAllocation[] | null; lines: Line[]; location: string | null };
 type Member = { name: string; uid: string; email: string; role: "controller" | "reviewer" | "preparer" | "department-reader"; locked_through: string | null; department_code: string | null; department_name: string | null };
 type MemberRow = Pick<Member, "email" | "role"> & { active: boolean; pending: boolean; department: string | null };
 type Balance = Account & { cents: string };
@@ -109,7 +111,11 @@ function JournalTotals({ totals, feedback }: { totals: ReturnType<typeof journal
   </section>;
 }
 
-function DraftForm({ accounts, departments, locations, refresh }: { accounts: Account[]; departments: Department[]; locations: StoreLocation[]; refresh: () => Promise<void> }) {
+type DraftFormProps = { accounts: Account[]; departments: Department[]; locations: StoreLocation[]; refresh: () => Promise<void> };
+
+function DraftForm({ accounts, departments, locations, refresh, openingBalance = false, onPendingChange }: DraftFormProps & {
+  openingBalance?: boolean; onPendingChange?: (pending: boolean) => void;
+}) {
   const [rows, setRows] = useState(() => [draftLine(0), draftLine(1)]);
   const [next, setNext] = useState(2);
   const [savedId, setSavedId] = useState("");
@@ -121,7 +127,15 @@ function DraftForm({ accounts, departments, locations, refresh }: { accounts: Ac
   const feedback = incomplete ? "Totals include valid amounts only." :
     totals.difference > 0n ? "Debits exceed credits." :
       totals.difference < 0n ? "Credits exceed debits." : "Debits and credits balance.";
-  return <WorkspaceForm key={savedId} label="Save draft" errorAction={error =>
+  const confirmation = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    if (openingBalance && savedId) confirmation.current?.focus();
+  }, [openingBalance, savedId]);
+  if (openingBalance && savedId) return <>
+    <p ref={confirmation} tabIndex={-1} role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>
+    <JournalLink id={savedId}>View opening-balance draft</JournalLink>
+  </>;
+  return <WorkspaceForm key={savedId} label={openingBalance ? "Save opening-balance draft" : "Save draft"} errorAction={error =>
     error instanceof RequestError && error.code === "receivables-control-account"
       ? <a href="?view=receivables" className="inline-flex min-h-11 w-fit items-center underline">Open Receivables</a>
       : null
@@ -131,26 +145,31 @@ function DraftForm({ accounts, departments, locations, refresh }: { accounts: Ac
     const journalId = id || crypto.randomUUID();
     setId(journalId);
     const location = data.get("location");
-    await load("draft", { id: journalId, memo: data.get("memo"), date: data.get("date"), location: location === "all" ? null : location,
-      lines: rows.map((row, index) => ({ account: data.get(`account-${row.id}`), amount: amounts[index].signedAmount,
-        department: data.get(`department-${row.id}`) === "all" ? null : data.get(`department-${row.id}`) })) });
-    await refresh();
-    setId("");
-    setRows([draftLine(0), draftLine(1)]);
-    setNext(2);
-    setShowErrors(false);
-    setSavedId(journalId);
+    onPendingChange?.(true);
+    try {
+      await load(openingBalance ? "opening-balance" : "draft", { id: journalId, memo: data.get("memo"), date: data.get("date"), location: location === "all" ? null : location,
+        lines: rows.map((row, index) => ({ account: data.get(`account-${row.id}`), amount: amounts[index].signedAmount,
+          department: data.get(`department-${row.id}`) === "all" ? null : data.get(`department-${row.id}`) })) });
+      await refresh();
+      setId("");
+      setRows([draftLine(0), draftLine(1)]);
+      setNext(2);
+      setShowErrors(false);
+      setSavedId(journalId);
+    } finally {
+      onPendingChange?.(false);
+    }
   }}>
     {savedId && <div>
       <p role="status" className="text-sm">Draft saved. Ask a reviewer to post it.</p>
       <JournalLink id={savedId}>Open journal</JournalLink>
     </div>}
-    <Field id="date" label="Journal date" type="date" initial={today()} />
+    <Field id="date" label={openingBalance ? "Opening date" : "Journal date"} type="date" initial={openingBalance ? undefined : today()} />
     <Field id="memo" label="Memo" />
     {locations.length > 0 && <StoreLocationField locations={locations} allLabel="No store location" />}
     <fieldset className="grid gap-3">
       <legend className="mb-2 text-sm font-semibold">Journal lines</legend>
-      <p className="text-sm text-muted-foreground">Enter a positive amount in one column per line.</p>
+      <p className="text-sm text-muted-foreground">Enter a positive amount in one column per line.{openingBalance && " Use receivables or payables for their control accounts."}</p>
       {rows.map((row, index) => {
         const error = showErrors ? amounts[index].error : undefined;
         const errorId = `journal-line-${row.id}-error`;
@@ -192,6 +211,47 @@ function DraftForm({ accounts, departments, locations, refresh }: { accounts: Ac
       {incomplete ? "Correct the journal lines marked above." : "Debits and credits must balance."}
     </p>}
   </WorkspaceForm>;
+}
+
+function AccountSetupHelp() {
+  return <Dialog>
+    <DialogTrigger asChild>
+      <Button variant="outline" className="min-h-11">Missing an account?</Button>
+    </DialogTrigger>
+    <DialogContent showCloseButton={false}>
+      <DialogTitle>Ask your workspace controller</DialogTitle>
+      <DialogDescription>
+        Send your controller the account name, code, and classification you need. For card sales, specify the clearing,
+        fee, or tax account and whether it should be available for bank or card reconciliation. Once the controller adds it
+        under New account, you can use it in a journal draft for independent review.
+      </DialogDescription>
+      <DialogClose asChild>
+        <Button type="button" variant="outline" className="min-h-11 w-fit">Close</Button>
+      </DialogClose>
+    </DialogContent>
+  </Dialog>;
+}
+
+function OpeningBalanceAction({ accounts, departments, locations, refresh }: DraftFormProps) {
+  const [pending, setPending] = useState(false);
+  const guardDismissal = (event: { preventDefault: () => void }) => {
+    if (pending) event.preventDefault();
+  };
+  return <Dialog>
+    <DialogTrigger asChild>
+      <Button className="min-h-11 transition-shadow">Opening balances</Button>
+    </DialogTrigger>
+    <DialogContent showCloseButton={false} onEscapeKeyDown={guardDismissal} onInteractOutside={guardDismissal}
+      className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
+      <DialogTitle>Draft opening balances</DialogTitle>
+      <DialogDescription>Enter balances as of your migration date. They appear in reports after a different reviewer posts the draft.</DialogDescription>
+      <DraftForm accounts={accounts.filter(account => !CONTROL_ACCOUNTS.includes(account.code) && !account.unapplied_receipts)}
+        departments={departments} locations={locations} refresh={refresh} openingBalance onPendingChange={setPending} />
+      <DialogClose asChild>
+        <Button type="button" variant="outline" className="min-h-11 w-fit" disabled={pending}>Close</Button>
+      </DialogClose>
+    </DialogContent>
+  </Dialog>;
 }
 
 function Reports() {
@@ -458,7 +518,13 @@ export default function Page() {
           { label: "Status", icon: "check", value: status },
           ...(entry.receipt_reviewer ? [{ label: "Reviewed by", icon: "check" as const, value: entry.receipt_reviewer }] : []),
         ],
-        highlights: [{ label: "Status", icon: "check", value: status }],
+        highlights: [
+          { label: "Status", icon: "check", value: status },
+          ...(entry.opening_balance ? [
+            { label: "Journal type", icon: "note" as const, value: "Opening balance" },
+            { label: "Journal date", icon: "clock" as const, value: entry.book_date },
+          ] : []),
+        ],
         tabs: [{ id: "overview", label: "Journal", icon: "note" }],
         primaryAction: canReview && !entry.batch_id ?
           { id: "post", label: "Post journal", icon: "check" } : undefined,
@@ -534,6 +600,8 @@ export default function Page() {
       id: "accounts", label: "Chart of accounts", singular: "account", icon: "company", selectable: false, customColumns: false,
       columns: [{ key: "code", label: "Code", width: 100, sortable: true }, { key: "kind", label: "Type", width: 200, sortable: true }],
       records: accounts.map(account => ({ id: account.code, name: account.name, fields: { code: account.code, kind: account.kind } })),
+      groupBy: row => ACCOUNT_CLASSIFICATIONS[row.kind as Account["kind"]],
+      primaryAction: canClose ? <OpeningBalanceAction accounts={accounts} departments={departments} locations={locations} refresh={refresh} /> : <AccountSetupHelp />,
     }, {
       id: "statements", label: "Bank statements", singular: "statement", icon: "company", selectable: false, customColumns: false,
       columns: [

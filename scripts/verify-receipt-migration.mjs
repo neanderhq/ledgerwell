@@ -26,6 +26,8 @@ try {
   assert.ok(receiptIndex > journal.entries.findIndex(entry => entry.tag === "0017_store_locations"));
   const billIndex = journal.entries.findIndex(entry => entry.tag.endsWith("_structured_bills"));
   assert.ok(billIndex > receiptIndex, "Preserve the applied receipt migration before structured bills");
+  const openingIndex = journal.entries.findIndex(entry => entry.tag.endsWith("_opening_balances"));
+  assert.ok(openingIndex > billIndex, "Opening balances must follow the structured bill migration.");
   const previous = journal.entries.slice(0, receiptIndex);
   await mkdir(join(folder, "meta"));
   await writeFile(join(folder, "meta", "_journal.json"), JSON.stringify({ ...journal, entries: previous }));
@@ -44,6 +46,7 @@ try {
   const workspace = randomUUID();
   const location = randomUUID();
   const statement = randomUUID();
+  const existingJournal = randomUUID();
   const bill = randomUUID();
   const receipt = randomUUID();
   const exclusions = [{ reference: "Fictional duplicate" }];
@@ -51,6 +54,10 @@ try {
   await client.query("insert into accounts (workspace_id,code,name,kind,bank_account) values ($1,'1000','Cash','asset',true),($1,'2200','Existing liability','liability',false)", [workspace]);
   await client.query("insert into members (workspace_id,uid,email,role) values ($1,'fixture','fixture@example.test','controller')", [workspace]);
   await client.query("insert into store_locations (workspace_id,id,name) values ($1,$2,'Fictional branch')", [workspace, location]);
+  await client.query(
+    "insert into journals (workspace_id,id,book_date,memo,created_by,location_id) values ($1,$2,'2027-01-01','Existing journal','fixture',$3)",
+    [workspace, existingJournal, location],
+  );
   await client.query(
     `insert into bank_statements (workspace_id,id,account_code,starts_on,ends_on,opening_cents,closing_cents,source_hash,imported_by,import_exclusions)
      values ($1,$2,'1000','2027-01-01','2027-01-31',0,0,'fixture','fixture',$3)`,
@@ -75,8 +82,16 @@ try {
     [workspace, receipt],
   );
 
+  const beforeOpening = journal.entries.slice(0, openingIndex);
+  await writeFile(join(folder, "meta", "_journal.json"), JSON.stringify({ ...journal, entries: beforeOpening }));
+  for (const { tag } of beforeOpening.slice(receiptIndex)) await copyFile(`drizzle/${tag}.sql`, join(folder, `${tag}.sql`));
+  await apply(upgraded, folder);
+  assert.deepEqual(await history(upgraded), freshHistory.slice(0, openingIndex));
   await apply(upgraded);
   assert.deepEqual(await history(upgraded), freshHistory);
+  assert.deepEqual((await client.query(
+    "select opening_balance,location_id from journals where workspace_id=$1 and id=$2", [workspace, existingJournal],
+  )).rows, [{ opening_balance: false, location_id: location }]);
   assert.deepEqual((await client.query(
     `select s.name,i.invoice_on::text,i.due_on::text,i.amount_cents::text,i.terms_days
      from open_items i join suppliers s on (s.workspace_id,s.id)=(i.workspace_id,i.supplier_id)
@@ -99,7 +114,7 @@ try {
   )).rows, [{ name: "Fictional branch" }]);
   await apply(upgraded);
   assert.deepEqual(await history(upgraded), freshHistory);
-  console.log("Receipt and bill migrations passed on fresh and upgraded schemas, preserving statements, locations, and receipts and backfilling bill suppliers.");
+  console.log("Receipt, structured bill and opening balance migrations passed on fresh and upgraded schemas.");
 } finally {
   try {
     await client.query(`drop schema if exists "${fresh}" cascade; drop schema if exists "${upgraded}" cascade`);

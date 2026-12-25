@@ -4,6 +4,100 @@ import { pathToFileURL } from "node:url";
 import { writeFile } from "node:fs/promises";
 import { setTimeout as pause } from "node:timers/promises";
 
+export async function checkOpeningBalances(request, { controller, preparer, reviewer }, saveInBrowser) {
+  const accounts = [
+    { code: "1061", name: "Migration operating cash", kind: "asset", bankAccount: true },
+    { code: "2161", name: "Migration card payable", kind: "liability", bankAccount: true },
+    { code: "3061", name: "Migration capital", kind: "equity" },
+  ];
+  const balances = async date => {
+    const results = await request("trial-balance?date=" + date, { actor: reviewer });
+    return accounts.map(({ code }) => results.find(account => account.code === code)?.cents);
+  };
+  const journalIds = async () => (await request("journals", { actor: reviewer })).map(({ id }) => id).sort();
+  const date = "2030-01-02";
+  const zero = ["0", "0", "0"];
+  const setupAccounts = [
+    { code: "1062", name: "Fictional card clearing", kind: "asset", bankAccount: true },
+    { code: "6061", name: "Fictional card fees", kind: "expense" },
+    { code: "2361", name: "Fictional card sales tax", kind: "liability" },
+  ];
+  const before = await journalIds();
+  await request("account", { actor: preparer, data: setupAccounts[0], status: 403 });
+  for (const data of [...accounts, ...setupAccounts]) await request("account", { actor: controller, data, status: 201 });
+  assert.deepEqual(await journalIds(), before, "Account creation adds no journal, including drafts");
+  assert.deepEqual(await balances(date), zero, "Account creation leaves opening balances at zero");
+  const entry = {
+    id: randomUUID(), date, memo: "Fictional migration opening balances",
+    lines: accounts.map(({ code }, index) => ({ account: code, amount: ["120.00", "-20.00", "-100.00"][index] })),
+  };
+  for (const actor of [preparer, reviewer]) {
+    await request("opening-balance", { actor, data: entry, status: 403 });
+  }
+  await request("opening-balance", { actor: controller, data: { ...entry, lines: entry.lines.slice(0, 2) }, status: 400 });
+  await request("opening-balance", { actor: controller, data: { ...entry, date: "2030-02-30" }, status: 400 });
+  const controlLines = [{ account: "1100", amount: "100" }, { account: "2000", amount: "-100" }];
+  await request("opening-balance", { actor: controller, data: { ...entry, lines: controlLines }, status: 400 });
+  const accountList = await request("accounts", { actor: controller });
+  const receiptsControl = accountList.find(account => account.unapplied_receipts);
+  assert.ok(receiptsControl, "The workspace has an unapplied customer receipts control account");
+  const tieOut = () => request("receivables-tie-out?date=" + date, { actor: reviewer });
+  const originalTieOut = await tieOut();
+  const receiptLines = [{ account: accounts[0].code, amount: "100" }, { account: receiptsControl.code, amount: "-100" }];
+  const rejected = await request("opening-balance", {
+    actor: controller, data: { ...entry, lines: receiptLines }, status: 400,
+  });
+  assert.equal(rejected.code, "receivables-control-account");
+  await request("journal?id=" + entry.id, { actor: reviewer, status: 404 });
+  assert.deepEqual(await tieOut(), originalTieOut, "A rejected opening balance leaves the receivables tie-out unchanged");
+
+  const id = saveInBrowser ? await saveInBrowser({ entry, accounts, receiptsControl }) : entry.id;
+  const data = { ...entry, id };
+  if (saveInBrowser) {
+    assert.deepEqual((await journalIds()).filter(journal => !before.includes(journal)), [id],
+      "The browser saved exactly one opening-balance draft");
+  }
+  assert.deepEqual(await request("opening-balance", { actor: controller, data, status: 201 }), { id });
+  assert.deepEqual(await request("opening-balance", { actor: controller, data, status: 201 }), { id });
+  await request("draft", { actor: controller, data, status: 409 });
+  const read = () => request("journal?id=" + id, { actor: reviewer });
+  const saved = await read();
+  const owner = await request("workspace", { actor: controller });
+  assert.equal(saved.created_by, owner.uid);
+  assert.equal(saved.book_date, date);
+  assert.equal(saved.opening_balance, true);
+  assert.equal(saved.posted_at, null);
+  assert.deepEqual(await balances(date), zero, "Draft opening balances stay out of reports");
+  await request("post", { actor: controller, data: { id }, status: 403 });
+  await request("post", { actor: preparer, data: { id }, status: 403 });
+  await request("post", { actor: reviewer, data: { id } });
+  assert.ok((await read()).posted_at);
+  assert.deepEqual(await balances("2030-01-01"), zero, "Posted balances respect the report date");
+  assert.deepEqual(await balances(date), ["12000", "-2000", "-10000"]);
+  assert.deepEqual(await tieOut(), originalTieOut, "Posting eligible opening balances preserves the receivables tie-out");
+
+  const cardDraft = {
+    id: randomUUID(), date, memo: "Fictional card clearing setup",
+    lines: [
+      { account: "1062", amount: "103.00" }, { account: "6061", amount: "2.00" },
+      { account: "2361", amount: "-5.00" }, { account: "4000", amount: "-100.00" },
+    ],
+  };
+  const denied = await request("draft", {
+    actor: preparer, data: { ...cardDraft, lines: [{ account: "1100", amount: "100" }, cardDraft.lines[3]] }, status: 400,
+  });
+  assert.equal(denied.code, "receivables-control-account");
+  await request("draft", { actor: preparer, data: cardDraft, status: 201 });
+  const draft = await request("journal?id=" + cardDraft.id, { actor: reviewer });
+  assert.equal(draft.opening_balance, false);
+  assert.equal(draft.posted_at, null);
+  assert.deepEqual(draft.lines.map(line => line.account), cardDraft.lines.map(line => line.account));
+  await request("post", { actor: preparer, data: { id: cardDraft.id }, status: 403 });
+  await request("post", { actor: reviewer, data: { id: cardDraft.id, revision: draft.revision } });
+  assert.ok((await request("journal?id=" + cardDraft.id, { actor: reviewer })).posted_at);
+  return { id, ownerId: owner.uid };
+}
+
 export async function postInvoiceFixture(request, reviewer, id) {
   const journal = await request("journal?id=" + id, { actor: reviewer });
   assert.equal(journal.is_invoice, true);
@@ -1214,8 +1308,10 @@ async function certify() {
   const runReceipts = async callbacks => receipts = await checkUnappliedReceipts(request, actors, callbacks);
 
   let ach;
+  let opening;
   let singleReceipt;
   const runAch = async browser => ach = await checkHostedAch(request, actors, browser);
+  const runOpening = async saveInBrowser => opening = await checkOpeningBalances(request, actors, saveInBrowser);
   const runSingleReceipt = async browser => singleReceipt = await checkSingleReceiptPayout(request, actors, browser);
   let bills;
   const runBills = async browser => bills = await checkStructuredBills(request, actors, browser);
@@ -1230,7 +1326,7 @@ async function certify() {
     const suggestions = await suggestedMatchFixture(request, actors);
     await runBrowser({
       origin, cookie: preparer.cookie, reviewerCookie: reviewer.cookie, controllerCookie: controller.cookie,
-      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations,
+      fixture, statements, exclusions, bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations, runOpening,
     });
   }));
 
@@ -1239,6 +1335,7 @@ async function certify() {
   singleReceipt ??= await runSingleReceipt();
   ach ??= await runAch();
   bills ??= await runBills();
+  opening ??= await runOpening();
   if (!runBrowser) {
     await exclusions.confirmByApi();
     await runJournalCsv();
@@ -1270,6 +1367,7 @@ async function certify() {
       "A fictional invoice draft was corrected by its preparer, posted by a separate reviewer, and protected from further edits.",
       "Two fictional card-sales journals retained their store locations through independent posting and appeared separately in location-filtered profit and loss. Untagged sales remained valid.",
       "Excluding the duplicate bank debit tied the statement to 8465 and left one import with the excluded source row and reason in its receipt.",
+      `Opening balance ${opening.id} required a controller draft and separate reviewer posting, then appeared on the correct report date.`,
     ].join(" ") },
   }));
 }

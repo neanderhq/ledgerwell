@@ -7,7 +7,7 @@ import { bookDate, field, Problem, uuid } from "./http";
 export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
 export type Line = { account: string; cents: string; department: string | null };
-export type Entry = { id: string; book_date: string; memo: string; lines: Line[]; location?: string | null };
+export type Entry = { id: string; book_date: string; memo: string; lines: Line[]; location?: string | null; opening_balance?: boolean };
 export type StoreLocation = { id: string; name: string };
 const invoiceJournal = "exists (select 1 from open_items i where (i.workspace_id,i.id)=(j.workspace_id,j.id) and i.kind='receivable')";
 const standaloneJournal = `j.reverses is null
@@ -80,30 +80,37 @@ export async function audit(client: PoolClient, member: Member, action: string, 
 }
 
 export async function insertDraft(client: PoolClient, member: Member, entry: Entry, reverses: string | null = null) {
+  const openingBalance = entry.opening_balance ?? false;
   const location = entry.location ?? null;
   const { rows: [prior] } = await client.query(
-    "select book_date::text, memo, created_by, reverses, rejected_at, location_id from journals where workspace_id=$1 and id=$2",
+    "select book_date::text, memo, created_by, reverses, rejected_at, opening_balance, location_id from journals where workspace_id=$1 and id=$2",
     [member.workspace_id, entry.id]);
   if (prior) {
     if (prior.rejected_at) throw new Problem(409, "This journal has been rejected.");
     const previous = await client.query(
       `select account_code as account,amount_cents::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no`, [member.workspace_id, entry.id]);
     if (prior.created_by === member.uid && prior.book_date === entry.book_date && prior.memo === entry.memo &&
-      prior.reverses === reverses && prior.location_id === location && JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
+      prior.reverses === reverses && prior.opening_balance === openingBalance && prior.location_id === location &&
+      JSON.stringify(previous.rows) === JSON.stringify(entry.lines)) return;
     throw new Problem(409, "That journal reference is already in use.");
   }
-  const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [
+  const accounts = await client.query<{ code: string; unapplied_receipts: boolean }>(
+    "select code,unapplied_receipts from accounts where workspace_id=$1 and code=any($2)", [
     member.workspace_id, entry.lines.map(line => line.account),
   ]);
   const codes = new Set(accounts.rows.map(row => row.code));
   if (entry.lines.some(line => !codes.has(line.account))) throw new Problem(400, "Select accounts from this workspace.");
+  if (openingBalance && accounts.rows.some(account => account.unapplied_receipts)) {
+    throw new Problem(400, "Record unapplied customer receipts in Receivables.", "receivables-control-account");
+  }
   await requireJournalDepartments(client, member, entry.lines);
   if (location && !await findStoreLocation(member, location, client)) throw new Problem(400, "Select a store location from this workspace.");
   await client.query(
-    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses,location_id) values ($1,$2,$3,$4,$5,$6,$7)",
-    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses, location]);
+    "insert into journals (workspace_id,id,book_date,memo,created_by,reverses,location_id,opening_balance) values ($1,$2,$3,$4,$5,$6,$7,$8)",
+    [member.workspace_id, entry.id, entry.book_date, entry.memo, member.uid, reverses, location, openingBalance]);
   await insertJournalLines(client, member, entry.id, entry.lines);
-  await audit(client, member, reverses ? "journal.reversal_drafted" : "journal.drafted", entry.id);
+  const action = openingBalance ? "journal.opening_balance_drafted" : reverses ? "journal.reversal_drafted" : "journal.drafted";
+  await audit(client, member, action, entry.id);
 }
 
 export async function requireJournalDepartments(client: PoolClient, member: Member, lines: Line[]) {
@@ -121,9 +128,12 @@ export async function insertJournalLines(client: PoolClient, member: Member, id:
     [member.workspace_id, id, lines.map(line => line.account), lines.map(line => line.cents), lines.map(line => line.department)]);
 }
 
-export async function draft(member: Member, body: Record<string, unknown>) {
+export async function draft(member: Member, body: Record<string, unknown>, openingBalance = false) {
+  if (openingBalance && member.role !== "controller") {
+    throw new Problem(403, "Only a controller can draft opening balances.");
+  }
   const entry = { id: uuid(body.id), book_date: bookDate(body.date), memo: field(body.memo, "memo", 180),
-    lines: parseLines(body.lines), location: body.location == null ? null : uuid(body.location) };
+    lines: parseLines(body.lines), opening_balance: openingBalance, location: body.location == null ? null : uuid(body.location) };
   if (entry.lines.some(line => line.account === "1100")) {
     throw new Problem(400, "The Accounts Receivable control account is updated by invoices and their settlements. Record customer invoices in Receivables.", "receivables-control-account");
   }
@@ -250,7 +260,7 @@ export async function lockPeriod(member: Member, input: unknown) {
 
 export async function entries(member: Member, id: string | null = null) {
   const result = await db().query(
-    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.posted_by,j.rejected_at,j.reverses,b.batch_id,j.revision,j.location_id as location,
+    `select j.id,j.book_date::text,j.memo,j.created_by,j.posted_at,j.posted_by,j.rejected_at,j.reverses,j.opening_balance,b.batch_id,j.revision,j.location_id as location,
       ${invoiceJournal} as is_invoice,
       exists (select 1 from sales_tax_details t where (t.workspace_id,t.item_id)=(j.workspace_id,j.id)) as tax_bearing,
       (${standaloneJournal}) as standalone,
@@ -273,7 +283,7 @@ export async function entries(member: Member, id: string | null = null) {
            order by book_date desc,created_at desc,id limit 200) j
      left join journal_lines l on l.workspace_id = j.workspace_id and l.journal_id=j.id
      left join journal_batch_items b on b.workspace_id=j.workspace_id and b.journal_id=j.id
-     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.posted_by,j.rejected_at,j.reverses,j.created_at,b.batch_id,j.revision,j.location_id
+     group by j.workspace_id,j.id,j.book_date,j.memo,j.created_by,j.posted_at,j.posted_by,j.rejected_at,j.reverses,j.opening_balance,j.created_at,b.batch_id,j.revision,j.location_id
      order by j.book_date desc,j.created_at desc,j.id`, [member.workspace_id, id]);
   return result.rows;
 }

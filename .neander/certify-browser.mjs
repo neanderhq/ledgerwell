@@ -52,6 +52,102 @@ async function asActor(page, cookie, path) {
   await page.reload();
 }
 
+export async function openingBalanceJourney(page, check, { entry, accounts, receiptsControl }, controllerCookie, preparerCookie, inspect) {
+  const chartRows = page.getByRole("region", { name: "Chart of accounts", exact: true }).locator("tbody > tr:visible");
+  async function openChart(cookie) {
+    await asActor(page, cookie, "/");
+    const navigation = page.getByRole("button", { name: "Open navigation", exact: true });
+    const chart = page.getByRole("button", { name: "Chart of accounts", exact: true });
+    await navigation.or(chart).first().waitFor();
+    if (await navigation.isVisible()) await navigation.click();
+    await chart.click();
+    await chartRows.getByText(accounts[0].name, { exact: true }).waitFor();
+  }
+  const action = page.getByRole("button", { name: "Opening balances", exact: true });
+  await openChart(preparerCookie);
+  assert.equal(await action.count(), 0);
+  check("opening-balance-preparer-hidden", true);
+  await page.getByRole("button", { name: "Missing an account?" }).click();
+  const help = page.getByRole("dialog", { name: "Ask your workspace controller" });
+  await help.getByText(/account name, code, and classification/).waitFor();
+  await help.getByRole("button", { name: "Close", exact: true }).click();
+  await help.waitFor({ state: "hidden" });
+  check("preparer-can-find-account-setup-handoff", true);
+  await openChart(controllerCookie);
+  await chartRows.getByText(accounts[1].name, { exact: true }).waitFor();
+  const grouped = await chartRows.evaluateAll(items => {
+    let group = "";
+    return items.flatMap(row => {
+      if (row.classList.contains("at-data-table__group")) {
+        group = row.querySelector("strong")?.textContent ?? "";
+        return [];
+      }
+      return [[row.cells[0].textContent?.trim(), group]];
+    });
+  });
+  const groups = new Map(grouped);
+  assert.equal(groups.get(accounts[0].name), "Assets");
+  assert.equal(groups.get(accounts[1].name), "Liabilities");
+  check("chart-groups-cash-and-liabilities", true);
+  await inspect?.();
+
+  await action.focus();
+  await action.press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Draft opening balances" });
+  await dialog.waitFor();
+  await inspect?.('[role="dialog"]');
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await action.and(page.locator(":focus")).waitFor();
+  await action.click();
+  await dialog.getByLabel("Opening date").fill(entry.date);
+  await dialog.getByLabel("Memo").fill(entry.memo);
+  await dialog.getByRole("button", { name: "Add line", exact: true }).click();
+  for (const [index, account] of accounts.entries()) {
+    await dialog.getByRole("combobox", { name: `Account ${index + 1}`, exact: true }).click();
+    const option = page.getByRole("option", { name: `${account.code} · ${account.name}`, exact: true });
+    await option.waitFor();
+    assert.equal(await page.getByRole("option", { name: `${receiptsControl.code} · ${receiptsControl.name}`, exact: true }).count(), 0);
+    await option.click();
+    const amount = entry.lines[index].amount;
+    const side = amount.startsWith("-") ? "Credit" : "Debit";
+    await dialog.getByLabel(`${side} ${index + 1}`, { exact: true }).fill(amount.replace(/^-/, ""));
+  }
+  const pending = Promise.withResolvers();
+  const endpoint = "**/api/ledger/opening-balance";
+  const delaySave = async route => {
+    await pending.promise;
+    await route.fallback();
+  };
+  await page.route(endpoint, delaySave, { times: 1 });
+  try {
+    await Promise.all([
+      page.waitForRequest(request => request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/ledger/opening-balance"),
+      dialog.getByRole("button", { name: "Save opening-balance draft" }).click(),
+    ]);
+    assert.ok(await dialog.getByRole("button", { name: "Close", exact: true }).isDisabled());
+    await page.keyboard.press("Escape");
+    assert.ok(await dialog.isVisible(), "Escape keeps the dialog open while the save is pending");
+    await page.mouse.click(4, 4);
+    assert.ok(await dialog.isVisible(), "Clicking outside keeps the dialog open while the save is pending");
+  } finally {
+    pending.resolve();
+    await page.unroute(endpoint, delaySave);
+  }
+  await dialog.getByText("Draft saved. Ask a reviewer to post it.", { exact: true }).waitFor();
+  const link = dialog.getByRole("link", { name: "View opening-balance draft" });
+  const id = (await link.getAttribute("href")).split("/").at(-1);
+  await link.click();
+  const journal = page.getByRole("region", { name: "Record details" });
+  await journal.getByText("Opening balance", { exact: true }).waitFor();
+  await journal.getByText(entry.date, { exact: true }).first().waitFor();
+  assert.equal(await journal.getByRole("button", { name: "Post journal" }).count(), 0);
+  check("opening-balance-controller-draft", true);
+  check("opening-balances-exclude-unapplied-receipts-control", true);
+  return id;
+}
+
 export async function singleReceiptPayoutJourney(page, check, runSingleReceipt, preparerCookie) {
   const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
   await runSingleReceipt({
@@ -225,7 +321,9 @@ export async function manualJournalJourney(page, check, memo, preparerCookie, re
   const { id } = await saved.json();
   await page.getByText("Draft saved. Ask a reviewer to post it.", { exact: true }).waitFor();
   const recordPath = "/#journals/" + id;
-  await asActor(page, preparerCookie, recordPath);
+  const journalLink = page.getByRole("link", { name: "Open journal", exact: true });
+  assert.equal(await journalLink.getAttribute("href"), "#journals/" + id);
+  await journalLink.click();
   const details = page.getByRole("region", { name: memo + " record panel" });
   await details.getByText("Pending review", { exact: true }).first().waitFor();
   const post = details.getByRole("button", { name: "Post journal", exact: true });
@@ -1157,7 +1255,7 @@ export async function statementExclusionJourney(page, check, fixture, preparerCo
 
 export async function checkHostedPayout({
   origin, cookie, reviewerCookie, controllerCookie, fixture, statements, exclusions,
-  bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations,
+  bankRules, suggestions, runSingleReceipt, runAch, runBills, runJournalCsv, runInvoiceDraft, runStoreLocations, runOpening,
 }) {
   const runtime = "/certification-browser/probe.mjs";
   const { verifyBrowser } = await import(runtime);
@@ -1183,6 +1281,8 @@ export async function checkHostedPayout({
     await manualJournalJourney(page, check, "Manual journal browser certification", cookie, reviewerCookie);
     await invoiceDraftJourney(page, check, runInvoiceDraft, cookie, reviewerCookie);
     await storeLocationJourney(page, check, runStoreLocations, { controllerCookie, preparerCookie: cookie, reviewerCookie });
+    await runOpening(opening => openingBalanceJourney(page, check, opening, controllerCookie, cookie));
+    check("opening-balance-approval-and-report-date", true);
   });
 }
 

@@ -10,12 +10,12 @@ import pg from "pg";
 import {
   checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, checkStatementVoid, manualStatementFixtures,
   statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkStructuredBills, checkJournalCsvImport,
-  checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture,
+  checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture, checkOpeningBalances,
 } from "../.neander/certify.mjs";
 import {
   payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourneys,
   statementExclusionJourney, bankRuleJourney, suggestedMatchJourney, achBatchJourney, journalCsvBrowserJourney,
-  invoiceDraftJourney, storeLocationJourney, structuredBillJourney,
+  invoiceDraftJourney, storeLocationJourney, structuredBillJourney, openingBalanceJourney,
 } from "../.neander/certify-browser.mjs";
 
 const origin = process.env.LEDGERWELL_TEST_ORIGIN;
@@ -719,7 +719,7 @@ await call("journal?id=" + foreignJournal, { actor: preparer, status: 404 });
 const manualPhone = process.env.NEANDER_CERTIFICATION_BROWSER_PROFILE === "iphone-webkit";
 const manualBrowser = await (manualPhone ? webkit : chromium).launch();
 try {
-  // Axe opens a second page in this context during the store location scans.
+  // Axe opens a second page in this context.
   const context = await manualBrowser.newContext({ baseURL: origin, ...(manualPhone ? devices["iPhone SE (3rd gen)"] : {}) });
   const page = await context.newPage();
   await page.goto("/");
@@ -852,6 +852,50 @@ try {
     await isolationDb.end();
   }
   console.log("Store locations and location totals stayed isolated from a second fictional company.");
+  const check = (name, result) => assert.equal(result, true, name);
+  const { id, ownerId } = await checkOpeningBalances(call, { controller, preparer, reviewer }, fixture =>
+    openingBalanceJourney(page, check, fixture, controller.cookie, preparer.cookie, async dialog => {
+      const original = page.viewportSize();
+      const selector = dialog ?? ".at-framework__object-collection";
+      const target = page.locator(selector);
+      for (const viewport of [{ width: 375, height: 812 }, { width: 1440, height: 900 }]) {
+        await page.setViewportSize(viewport);
+        const fits = await target.evaluate(element => element.scrollWidth <= element.clientWidth + 1
+          && document.documentElement.scrollWidth <= innerWidth + 1);
+        assert.ok(fits, "Opening balances fit viewport " + viewport.width);
+        for (const dark of [false, true]) {
+          await target.evaluate(async (element, dark) => {
+            document.documentElement.classList.toggle("dark", dark);
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const transitions = element.getAnimations({ subtree: true }).filter(animation =>
+              animation.playState === "running" && Number.isFinite(animation.effect?.getComputedTiming().endTime));
+            await Promise.allSettled(transitions.map(animation => animation.finished));
+          }, dark);
+          const { violations } = await new AxeBuilder({ page }).include(selector)
+            .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+          assert.deepEqual(violations.map(({ id, nodes }) =>
+            [id, nodes.map(node => ({ target: node.target, summary: node.failureSummary }))]), [],
+            `Opening balances accessibility (${dialog ? "dialog" : "chart"}, ${viewport.width}px, ${dark ? "dark" : "light"})`);
+        }
+        await page.evaluate(() => document.documentElement.classList.remove("dark"));
+      }
+      if (original) await page.setViewportSize(original);
+    }));
+  const auditDb = new pg.Client({ connectionString, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
+  await auditDb.connect();
+  try {
+    const { rows } = await auditDb.query(
+      "select action,actor from audit_events where workspace_id=$1 and target=$2 order by id",
+      [workspaceId, id],
+    );
+    assert.deepEqual(rows, [
+      { action: "journal.opening_balance_drafted", actor: ownerId },
+      { action: "journal.posted", actor: reviewerId },
+    ]);
+  } finally {
+    await auditDb.end();
+  }
+  console.log("Grouped chart and dated opening balances passed controller authorization, independent posting, audit and reporting checks.");
 } finally {
   await manualBrowser.close();
 }
