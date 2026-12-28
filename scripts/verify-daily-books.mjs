@@ -10,7 +10,7 @@ import pg from "pg";
 import {
   checkPayoutAndReceivables, checkSingleReceiptPayout, checkSavedReconciliation, checkStatementVoid, manualStatementFixtures,
   statementExclusionFixture, bankRuleFixtures, suggestedMatchFixture, checkHostedAch, checkStructuredBills, checkJournalCsvImport,
-  checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture, checkOpeningBalances,
+  checkInvoiceDraftCorrection, checkStoreLocations, postInvoiceFixture, checkOpeningBalances, checkLinkedDraftRejection,
 } from "../.neander/certify.mjs";
 import {
   payoutBrowserJourney, singleReceiptPayoutJourney, manualJournalJourney, manualStatementJourneys,
@@ -130,10 +130,6 @@ console.log("Pending invitations require verified redemption. Legacy credentials
 
 const create = (action, data, status = 201) => call(action, { data, actor: preparer, status });
 const post = id => call("post", { actor: reviewer, data: { id } });
-const assertLinkedDraft = async id => {
-  const result = await call("reject", { actor: reviewer, data: { id }, status: 409 });
-  assert.equal(result.message, "Only standalone drafts can be rejected.");
-};
 const readBank = id => call("statement?id=" + id, { actor: reviewer });
 const approveBank = (id, matchRevision, status = 200, actor = reviewer) =>
   call("bank-reconcile", { actor, data: { id, matchRevision }, status });
@@ -196,6 +192,57 @@ try {
   await page.goto(origin + "/?" + new URLSearchParams({ entry: "sign-in", oobCode: await emailCode(reviewer.email) }));
   await page.getByLabel("Email").fill(reviewer.email);
   await page.getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("button", { name: journal.memo, exact: true })).toBeVisible();
+
+  const linkedRejection = await checkLinkedDraftRejection(call, { controller, preparer, reviewer }, async record => {
+    await page.reload();
+    await page.getByRole("button", { name: "Journal batches", exact: true }).click();
+    await page.getByRole("button", { name: record.source, exact: true }).click();
+    const panel = page.getByRole("region", { name: `${record.source} record panel` });
+    const reject = panel.getByRole("button", { name: "Reject batch" });
+    const dialog = page.getByRole("alertdialog", { name: "Reject this batch?" });
+    const confirm = dialog.getByRole("button", { name: "Confirm rejection" });
+    for (const [width, height] of [[1440, 900], [820, 900], [1280, 600], [375, 600], [375, 812]]) {
+      await page.setViewportSize({ width, height });
+      await reject.press("Enter");
+      await expect(dialog.getByRole("button", { name: "Cancel" })).toBeFocused();
+      await expect.poll(() => dialog.evaluate(element => getComputedStyle(element).opacity)).toBe("1");
+      const box = await dialog.boundingBox();
+      assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= width + 1 && box.y + box.height <= height + 1);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      if (width === 1440 || (width === 375 && height === 812)) {
+        const { violations } = await new AxeBuilder({ page }).include('[role="alertdialog"]')
+          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"]).analyze();
+        assert.deepEqual(violations, [], `Batch rejection confirmation accessibility at ${width}x${height}`);
+      }
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+      await expect(reject).toBeFocused();
+    }
+    await reject.press("Enter");
+    const [response] = await Promise.all([
+      page.waitForResponse(result => new URL(result.url()).pathname === "/api/ledger/batch-reject" &&
+        result.request().method() === "POST"),
+      confirm.press("Enter"),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.deepEqual(response.request().postDataJSON(), { id: record.id });
+    await expect(panel.getByText("Batch rejected.", { exact: true })).toBeVisible();
+    await expect(panel.getByRole("button", { name: "Post batch" })).toBeHidden();
+    await expect(reject).toBeHidden();
+    await page.getByRole("button", { name: "Close record" }).click();
+    await page.getByRole("navigation", { name: "Workspace", exact: true })
+      .getByRole("button", { name: "Journals", exact: true }).click();
+    await page.setViewportSize({ width: 1440, height: 900 });
+  });
+  const { rows: linkedAudit } = await rejectionDb.query(
+    "select actor,action,target from audit_events where workspace_id=$1 and target in ($2,$3) and action like '%.rejected' order by action",
+    [workspaceId, linkedRejection.bill, linkedRejection.batch]);
+  assert.deepEqual(linkedAudit, [
+    { actor: reviewerId, action: "journal.rejected", target: linkedRejection.bill },
+    { actor: reviewerId, action: "journal_batch.rejected", target: linkedRejection.batch },
+  ]);
+  console.log("Independent rejection retired a linked bill and an entire CSV batch, prevented posting, and allowed period close.");
 
   await page.getByRole("button", { name: journal.memo, exact: true }).click();
   const journalReview = page.getByRole("region", { name: `${journal.memo} record panel` });
@@ -337,14 +384,17 @@ const bill = { id: randomUUID(), kind: "payable", counterparty: "Wren Office", r
 for (const item of [invoice, bill]) {
   await create("open-item", item);
   await create("open-item", item);
-  await assertLinkedDraft(item.id);
   if (item.kind === "receivable") await postInvoiceFixture(call, reviewer, item.id);
   else await post(item.id);
 }
 
 const payment = { id: randomUUID(), kind: "payment", item: invoice.id, account: "1000", date: "2026-09-16", amount: "200.00" };
+const rejectedSettlement = { ...payment, id: randomUUID(), amount: "500.00" };
+await create("settlement", rejectedSettlement);
+await create("settlement", payment, 409);
+await call("reject", { actor: reviewer, data: { id: rejectedSettlement.id } });
+assert.match((await call("post", { actor: reviewer, data: { id: rejectedSettlement.id }, status: 409 })).message, /has been rejected/);
 await create("settlement", payment);
-await assertLinkedDraft(payment.id);
 await create("settlement", { ...payment, id: randomUUID(), amount: "301.00" }, 409);
 await post(payment.id);
 const transfer = { id: randomUUID(), kind: "payment", item: bill.id, account: "1000", date: "2026-09-19", amount: "120.00" };
@@ -481,7 +531,7 @@ const payrollJournals = await call("batch-detail?id=" + payroll.id, { actor: rev
 assert.equal(payrollJournals.length, 1);
 assert.deepEqual(payrollJournals[0].lines.map(line => line.department), [null, null]);
 await call("post", { actor: reviewer, data: { id: payrollJournals[0].id }, status: 409 });
-await assertLinkedDraft(payrollJournals[0].id);
+assert.match((await call("reject", { actor: reviewer, data: { id: payrollJournals[0].id }, status: 409 })).message, /as part of its import batch/);
 await call("batch-post", { actor: preparer, data: { id: payroll.id }, status: 403 });
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });
 await call("batch-post", { actor: reviewer, data: { id: payroll.id } });

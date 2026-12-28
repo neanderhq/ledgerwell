@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { csvRows } from "./csv";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
@@ -39,21 +39,27 @@ export async function importBatch(member: Member, body: Record<string, unknown>)
     raw.set(reference, entry);
   });
   if (raw.size > 500) throw new Problem(400, "Import at most 500 journals per batch.");
-  const entries = [...raw].map(([reference, entry]) => ({
+  const sourceEntries = [...raw].map(([reference, entry]) => ({
     id: sourceId(member.workspace_id, source, reference), book_date: entry.date, memo: entry.memo, lines: parseLines(entry.lines),
   }));
-  const hash = createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+  const hash = createHash("sha256").update(JSON.stringify(sourceEntries)).digest("hex");
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const exists = await client.query("select id,source,file_hash from journal_batches where workspace_id=$1 and (id=$2 or (source=$3 and file_hash=$4))",
+    const exists = await client.query(
+      `select id,source,file_hash,rejected_at from journal_batches where workspace_id=$1
+        and (id=$2 or (source=$3 and file_hash=$4 and rejected_at is null))`,
       [member.workspace_id, id, source, hash]);
-    const duplicate = exists.rows.find(row => row.source === source && row.file_hash === hash);
+    if (exists.rows.some(row => row.id === id && row.rejected_at)) throw new Problem(409, "This batch has been rejected.");
+    const duplicate = exists.rows.find(row => row.source === source && row.file_hash === hash && !row.rejected_at);
     if (duplicate) return { id: duplicate.id };
     if (exists.rowCount) throw new Problem(409, "This batch reference is already in use.");
-    if (lock && entries.some(entry => entry.book_date <= lock)) throw new Problem(409, "The batch contains a locked period.");
-    const existing = await client.query("select 1 from journals where workspace_id=$1 and id=any($2) limit 1",
-      [member.workspace_id, entries.map(entry => entry.id)]);
+    if (lock && sourceEntries.some(entry => entry.book_date <= lock)) throw new Problem(409, "The batch contains a locked period.");
+    const existing = await client.query(
+      `select 1 from journal_batch_items i join journal_batches b on (b.workspace_id,b.id)=(i.workspace_id,i.batch_id)
+       where i.workspace_id=$1 and coalesce(i.source_journal_id,i.journal_id)=any($2) and b.rejected_at is null limit 1`,
+      [member.workspace_id, sourceEntries.map(entry => entry.id)]);
     if (existing.rowCount) throw new Problem(409, "The batch includes a journal already imported from this source.");
+    const entries = sourceEntries.map(entry => ({ ...entry, source_journal_id: entry.id, id: randomUUID() }));
     const codes = [...new Set(entries.flatMap(entry => entry.lines.map(line => line.account)))];
     const departments = [...new Set(entries.flatMap(entry => entry.lines.flatMap(line => line.department ? [line.department] : [])))];
     const accounts = await client.query("select code from accounts where workspace_id=$1 and code=any($2)", [member.workspace_id,codes]);
@@ -74,8 +80,11 @@ export async function importBatch(member: Member, body: Record<string, unknown>)
        from jsonb_to_recordset($2) as entry(id uuid,lines jsonb)
        cross join lateral jsonb_array_elements(entry.lines) with ordinality as line(data,ordinality)`,
       [member.workspace_id,JSON.stringify(entries)]);
-    await client.query("insert into journal_batch_items select $1,$2,unnest($3::uuid[])",
-      [member.workspace_id,id,entries.map(entry => entry.id)]);
+    await client.query(
+      `insert into journal_batch_items (workspace_id,batch_id,journal_id,source_journal_id)
+       select $1,$2,entry.id,entry.source_journal_id
+       from jsonb_to_recordset($3) as entry(id uuid,source_journal_id uuid)`,
+      [member.workspace_id,id,JSON.stringify(entries)]);
     await audit(client, member, "journal_batch.imported", id);
     return { id };
   });
@@ -83,7 +92,7 @@ export async function importBatch(member: Member, body: Record<string, unknown>)
 
 export async function listBatches(member: Member) {
   const { rows } = await db().query(
-    `select b.id,b.source,b.created_by,b.created_at,b.posted_at,
+    `select b.id,b.source,b.created_by,b.created_at,b.posted_at,b.rejected_at,
        count(i.journal_id)::int as journals, min(j.book_date)::text as first_date,max(j.book_date)::text as last_date
      from journal_batches b join journal_batch_items i on i.workspace_id=b.workspace_id and i.batch_id=b.id
      join journals j on j.workspace_id=i.workspace_id and j.id=i.journal_id
@@ -96,18 +105,20 @@ export async function postBatch(member: Member, input: unknown) {
   const id = uuid(input);
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const result = await client.query("select created_by,posted_by from journal_batches where workspace_id=$1 and id=$2",
+    const result = await client.query("select created_by,posted_by,rejected_at from journal_batches where workspace_id=$1 and id=$2",
       [member.workspace_id, id]);
     const batch = result.rows[0];
     if (!batch) throw new Problem(404, "Batch unavailable.");
+    if (batch.rejected_at) throw new Problem(409, "This batch has been rejected.");
     if (batch.posted_by === member.uid) return { id };
     if (batch.posted_by) throw new Problem(409, "This batch was already posted.");
     if (batch.created_by === member.uid) throw new Problem(403, "Ask another reviewer to post your batch.");
     const validation = await client.query(
-      `select j.id,j.book_date::text,j.posted_at,count(l.line_no)::int as line_count,coalesce(sum(l.amount_cents),0)::text as net
+      `select j.id,j.book_date::text,j.posted_at,j.rejected_at,count(l.line_no)::int as line_count,coalesce(sum(l.amount_cents),0)::text as net
        from journal_batch_items i join journals j on j.workspace_id=i.workspace_id and j.id=i.journal_id
        left join journal_lines l on l.workspace_id=j.workspace_id and l.journal_id=j.id
        where i.workspace_id=$1 and i.batch_id=$2 group by j.workspace_id,j.id`, [member.workspace_id,id]);
+    if (validation.rows.some(row => row.rejected_at)) throw new Problem(409, "The batch contains a rejected journal.");
     if (!validation.rowCount || validation.rows.some(row => row.posted_at || row.line_count < 2 || row.net !== "0" || (lock && row.book_date <= lock))) {
       throw new Problem(409, "Every journal in the batch must be balanced, unposted and in an open period.");
     }
@@ -118,6 +129,37 @@ export async function postBatch(member: Member, input: unknown) {
     await client.query("update journal_batches set posted_by=$3,posted_at=now() where workspace_id=$1 and id=$2",
       [member.workspace_id,id,member.uid]);
     await audit(client, member, "journal_batch.posted", id);
+    return { id };
+  });
+}
+
+export async function rejectBatch(member: Member, input: unknown) {
+  if (member.role !== "reviewer" && member.role !== "controller") {
+    throw new Problem(403, "A reviewer must reject the batch.");
+  }
+  const id = uuid(input);
+  return transaction(async client => {
+    const lock = await requireOpen(client, member);
+    const { rows: [batch] } = await client.query(
+      "select created_by,posted_at,rejected_at from journal_batches where workspace_id=$1 and id=$2",
+      [member.workspace_id, id]);
+    if (!batch) throw new Problem(404, "Batch unavailable.");
+    if (batch.created_by === member.uid) throw new Problem(403, "Ask another reviewer to reject your batch.");
+    if (batch.rejected_at) return { id };
+    if (batch.posted_at) throw new Problem(409, "This batch was already posted.");
+    const journals = await client.query(
+      `select j.book_date::text,j.posted_at,j.rejected_at
+       from journal_batch_items i join journals j on (j.workspace_id,j.id)=(i.workspace_id,i.journal_id)
+       where i.workspace_id=$1 and i.batch_id=$2`, [member.workspace_id, id]);
+    if (!journals.rowCount || journals.rows.some(row => row.posted_at || row.rejected_at || (lock && row.book_date <= lock))) {
+      throw new Problem(409, "Every journal in the batch must be pending and in an open period.");
+    }
+    await client.query(
+      `update journals j set rejected_at=now() from journal_batch_items i
+       where (j.workspace_id,j.id)=(i.workspace_id,i.journal_id) and i.workspace_id=$1 and i.batch_id=$2`,
+      [member.workspace_id, id]);
+    await client.query("update journal_batches set rejected_at=now() where workspace_id=$1 and id=$2", [member.workspace_id, id]);
+    await audit(client, member, "journal_batch.rejected", id);
     return { id };
   });
 }

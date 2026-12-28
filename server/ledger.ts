@@ -192,16 +192,14 @@ export async function reject(member: Member, input: unknown) {
   return transaction(async client => {
     const lock = await requireOpen(client, member);
     const { rows: [entry] } = await client.query(
-      `select j.book_date::text, j.created_by, j.posted_at, j.rejected_at, (${standaloneJournal}) as standalone,
-        (${receiptJournal}) as receipt_journal,
-        (select count(*) > 1 from item_settlements s where s.workspace_id=j.workspace_id and s.id=j.id
-          and s.kind='payment' and s.payment_method='ach') as ach_batch
+      `select j.book_date::text, j.created_by, j.posted_at, j.rejected_at,
+        exists (select 1 from journal_batch_items b where (b.workspace_id,b.journal_id)=(j.workspace_id,j.id)) as in_batch
        from journals j where j.workspace_id=$1 and j.id=$2`, [member.workspace_id, id]);
     if (!entry) throw new Problem(404, "Journal unavailable.");
     if (entry.created_by === member.uid) throw new Problem(403, "Ask another reviewer to reject your journal.");
     if (entry.rejected_at) return { id };
     if (entry.posted_at) throw new Problem(409, "This journal has already been posted.");
-    if (!entry.standalone && !entry.ach_batch && !entry.receipt_journal) throw new Problem(409, "Only standalone drafts can be rejected.");
+    if (entry.in_batch) throw new Problem(409, "Reject this journal as part of its import batch.");
     if (lock && entry.book_date <= lock) throw new Problem(409, "This period is locked.");
     await client.query("update journals set rejected_at=now() where workspace_id=$1 and id=$2", [member.workspace_id, id]);
     await audit(client, member, "journal.rejected", id);
@@ -225,7 +223,8 @@ export async function reverse(member: Member, body: Record<string, unknown>) {
        union all select id from customer_receipts where workspace_id=$1 and id=$2`,
       [member.workspace_id, source]);
     if (linked.rowCount) throw new Problem(409, "Correct this item through its receivable or payable workflow.");
-    const previous = await client.query("select id from journals where workspace_id=$1 and reverses=$2", [member.workspace_id, source]);
+    const previous = await client.query(
+      "select id from journals where workspace_id=$1 and reverses=$2 and rejected_at is null", [member.workspace_id, source]);
     if (previous.rowCount && previous.rows[0].id !== id) throw new Problem(409, "A reversal already exists.");
     const { rows: lines } = await client.query<Line>(
       "select account_code as account,(-amount_cents)::text as cents,department_code as department from journal_lines where workspace_id=$1 and journal_id=$2 order by line_no",

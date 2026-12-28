@@ -7,11 +7,12 @@ import { Label } from "@/components/ui/label";
 import type { Line } from "@/server/ledger";
 import { departmentLabel, type Department } from "./departments";
 import { Field, WorkspaceForm } from "./forms";
+import { RejectDraft } from "./reject-draft";
 
 type Load = <T>(action: string, input?: Record<string, unknown>) => Promise<T>;
 type Journal = { id: string; memo: string; book_date: string; lines: (Line & { name: string })[] };
 export type Batch = {
-  id: string; source: string; created_by: string; posted_at: string | null;
+  id: string; source: string; created_by: string; posted_at: string | null; rejected_at: string | null;
   journals: number; first_date: string; last_date: string;
 };
 
@@ -42,8 +43,8 @@ export function BatchImport({ load, refresh }: { load: Load; refresh: () => Prom
   </WorkspaceForm>;
 }
 
-export function BatchDetail({ batch, departments, canPost, load, money, refresh }: {
-  batch: Batch; departments: Department[]; canPost: boolean; load: Load; money: (value: string) => string; refresh: () => Promise<void>;
+export function BatchDetail({ batch, departments, canReview, load, money, refresh }: {
+  batch: Batch; departments: Department[]; canReview: boolean; load: Load; money: (value: string) => string; refresh: () => Promise<void>;
 }) {
   const [data, setData] = useState<Journal[]>();
   const [error, setError] = useState("");
@@ -53,6 +54,7 @@ export function BatchDetail({ batch, departments, canPost, load, money, refresh 
   }, [batch.id, load]);
   const start = page * 20;
   return <div className="grid gap-4">
+    {batch.rejected_at && <p role="status" className="text-sm">Batch rejected.</p>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {!data && !error && <p role="status">Loading batch journals…</p>}
     {data && <ol className="grid divide-y">
@@ -72,9 +74,15 @@ export function BatchDetail({ batch, departments, canPost, load, money, refresh 
       <span className="text-sm">Page {page+1}</span>
       <Button variant="outline" className="min-h-11" onClick={() => setPage(page+1)} disabled={start+20 >= data.length}>Next</Button>
     </div>}
-    {data && canPost && !batch.posted_at && <WorkspaceForm label="Post batch" onSuccess="Batch posted." onSubmit={async () => {
-      await load("batch-post", { id: batch.id });
-      await refresh();
-    }} />}
+    {data && canReview && !batch.posted_at && !batch.rejected_at && <div className="grid justify-items-start gap-3">
+      <WorkspaceForm label="Post batch" onSuccess="Batch posted." onSubmit={async () => {
+        await load("batch-post", { id: batch.id });
+        await refresh();
+      }} />
+      <RejectDraft kind="batch" name={batch.source} onReject={async () => {
+        await load("batch-reject", { id: batch.id });
+        await refresh();
+      }} />
+    </div>}
   </div>;
 }

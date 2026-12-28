@@ -1121,6 +1121,73 @@ export async function checkJournalCsvImport(request, { preparer, reviewer }, { o
   check("journal-csv-separate-reviewer-posts-the-batch", true);
 }
 
+export async function checkLinkedDraftRejection(request, { controller, preparer, reviewer }, rejectBatchInBrowser) {
+  const date = "2026-06-30";
+  const close = { actor: controller, data: { date } };
+  const expectBlockedClose = async () => assert.match(
+    (await request("lock", { ...close, status: 409 })).message, /outstanding journals/);
+  const reject = id => request("reject", { actor: reviewer, data: { id } });
+  const balance = () => request(`trial-balance?date=${date}`, { actor: reviewer });
+  const expectRejectedJournal = async id => {
+    const entry = await request(`journal?id=${id}`, { actor: reviewer });
+    assert.ok(entry.rejected_at);
+    assert.equal(entry.posted_at, null);
+    assert.match((await request("post", { actor: reviewer, data: { id }, status: 409 })).message, /has been rejected/);
+  };
+  const before = await balance();
+  const bill = { id: randomUUID(), kind: "payable", counterparty: "Fictional Paper Co.", reference: "DRAFT-56",
+    date, due: date, account: "6100", amount: "12.00" };
+  await request("open-item", { actor: preparer, data: bill, status: 201 });
+  await expectBlockedClose();
+  await request("reject", { actor: preparer, data: { id: bill.id }, status: 403 });
+  assert.deepEqual(await reject(bill.id), { id: bill.id });
+  assert.deepEqual(await reject(bill.id), { id: bill.id });
+  await expectRejectedJournal(bill.id);
+  const correctedBill = { ...bill, id: randomUUID(), amount: "11.00" };
+  await request("open-item", { actor: preparer, data: correctedBill, status: 201 });
+  await reject(correctedBill.id);
+
+  const batch = {
+    id: randomUUID(), source: "Fictional payroll draft",
+    csv: [
+      "reference,date,memo,account,amount",
+      `wages,${date},Draft wages,5000,25.00`,
+      `wages,${date},Draft wages,1000,-25.00`,
+      `fees,${date},Draft fees,6100,2.00`,
+      `fees,${date},Draft fees,1000,-2.00`,
+    ].join("\n"),
+  };
+  const batchDetail = id => request(`batch-detail?id=${id}`, { actor: reviewer });
+  const draftBatch = await request("batch-import", { actor: preparer, data: batch, status: 201 });
+  const journals = await batchDetail(draftBatch.id);
+  assert.equal(journals.length, 2);
+  await expectBlockedClose();
+  const single = await request("reject", { actor: reviewer, data: { id: journals[0].id }, status: 409 });
+  assert.match(single.message, /as part of its import batch/);
+  const rejectBatch = { actor: reviewer, data: { id: batch.id } };
+  await request("batch-reject", { ...rejectBatch, actor: preparer, status: 403 });
+  if (rejectBatchInBrowser) await rejectBatchInBrowser(batch);
+  assert.deepEqual(await request("batch-reject", rejectBatch), { id: batch.id });
+  assert.deepEqual(await request("batch-reject", rejectBatch), { id: batch.id });
+  const rejectedBatch = (await request("journal-batches", { actor: reviewer })).find(item => item.id === batch.id);
+  assert.ok(rejectedBatch?.rejected_at);
+  assert.equal(rejectedBatch.posted_at, null);
+  assert.deepEqual(await batchDetail(batch.id), journals);
+  for (const { id } of journals) await expectRejectedJournal(id);
+  assert.match((await request("batch-post", { ...rejectBatch, status: 409 })).message, /has been rejected/);
+  await request("batch-import", { actor: preparer, data: batch, status: 409 });
+  const replacement = { ...batch, id: randomUUID() };
+  assert.deepEqual(await request("batch-import", { actor: preparer, data: replacement, status: 201 }), { id: replacement.id });
+  const originalIds = new Set(journals.map(journal => journal.id));
+  const replacements = await batchDetail(replacement.id);
+  assert.equal(replacements.length, 2);
+  assert.ok(replacements.every(journal => !originalIds.has(journal.id)));
+  await request("batch-reject", { actor: reviewer, data: { id: replacement.id } });
+  assert.deepEqual(await request("lock", close), { lockedThrough: date });
+  assert.deepEqual(await balance(), before);
+  return { bill: bill.id, batch: batch.id };
+}
+
 async function certify() {
   const configured = new URL(process.env.NEANDER_CERTIFICATION_ORIGIN ?? "");
   const origin = configured.origin;
@@ -1244,6 +1311,7 @@ async function certify() {
     assert.equal((await request("workspace", { actor })).role, actor.role);
   }
 
+  await checkLinkedDraftRejection(request, { controller, preparer, reviewer });
   const date = "2026-09-15";
   const journal = {
     id: randomUUID(), date, memo: `Opening cash ${suffix}`,
@@ -1293,8 +1361,11 @@ async function certify() {
   await request("draft", { actor: preparer, data: { ...journal, id: randomUUID() }, status: 409 });
   const reversal = { id: randomUUID(), source: journal.id, date: "2026-10-01" };
   await request("reverse", { actor: preparer, data: reversal, status: 201 });
-  assert.match((await request("reject", { actor: reviewer, data: { id: reversal.id }, status: 409 })).message, /standalone drafts/);
-  await request("post", { actor: reviewer, data: { id: reversal.id } });
+  await request("reject", { actor: reviewer, data: { id: reversal.id } });
+  assert.match((await request("post", { actor: reviewer, data: { id: reversal.id }, status: 409 })).message, /has been rejected/);
+  const correctedReversal = { ...reversal, id: randomUUID() };
+  await request("reverse", { actor: preparer, data: correctedReversal, status: 201 });
+  await request("post", { actor: reviewer, data: { id: correctedReversal.id } });
   const subsequent = await request("trial-balance?date=2026-10-01", { actor: reviewer });
   assert.equal(subsequent.find(account => account.code === "1000").cents, "0");
   assert.equal((await request(`trial-balance?date=${date}`, { actor: reviewer })).find(account => account.code === "1000").cents, "217553");
@@ -1356,6 +1427,7 @@ async function certify() {
     storage: { status: "passed", reference: "Private download and anonymous rejection for attachment " + attachmentId },
     database: { status: "passed", reference: [
       "Independent draft rejection blocked posting and cleared period close.",
+      "An independent reviewer rejected a linked bill and a two-journal CSV batch. The originals stayed in history, posting was denied, their references could be reused, and close succeeded with unchanged ledger balances.",
       "A controller could not void their own import. An independent reviewer voided it, retained its match history, and released the cutoff and reference for a corrected import. The reconciled replacement could not be voided.",
       `Payout ${payout.statement} tied 100 + 150 - 5 to 245 and reused the components retained in the voided original's history.`,
       `Single-receipt payout ${singleReceipt} tied 2500 - 75 to 2425 with invoice and fee links and no duplicate postings after rematch.`,

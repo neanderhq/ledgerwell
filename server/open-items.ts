@@ -85,10 +85,12 @@ async function requireOpenItemAccounts(client: PoolClient, member: Member, accou
 }
 
 async function insertSourceTax(client: PoolClient, member: Member, id: string, tax: NonNullable<ReturnType<typeof salesTax>>) {
-  const copy = await client.query("select 1 from sales_tax_details where workspace_id=$1 and source_reference=$2",
+  const copy = await client.query("select 1 from sales_tax_details where workspace_id=$1 and source_reference=$2 and rejected_at is null",
     [member.workspace_id, tax.reference]);
   if (copy.rowCount) throw new Problem(409, "The tax provider reference is already in use.");
-  await client.query("insert into sales_tax_details values ($1,$2,$3,$4,$5,$6,$7)",
+  await client.query(
+    `insert into sales_tax_details (workspace_id,item_id,regime,jurisdiction,source_reference,taxable_cents,amount_cents)
+     values ($1,$2,$3,$4,$5,$6,$7)`,
     [member.workspace_id, id, US_SALES_TAX_REGIME, tax.jurisdiction, tax.reference, tax.taxable, tax.charged]);
 }
 
@@ -112,7 +114,7 @@ export async function createOpenItem(member: Member, body: Record<string, unknow
     const existing = await client.query(
       `select id,kind,counterparty,supplier_id,reference,invoice_on::text,terms_days,due_on::text,amount_cents::text,reporting_vendor
        from open_items where workspace_id=$1
-       and (id=$2 or (kind=$3 and counterparty=$4 and reference=$5))`,
+       and (id=$2 or (kind=$3 and counterparty=$4 and reference=$5 and rejected_at is null))`,
       [member.workspace_id, id, kind, counterparty, reference]);
     if (existing.rows.some(row => row.id !== id || row.kind !== kind || row.counterparty !== counterparty ||
       row.supplier_id !== (supplier?.id ?? null) || row.reference !== reference || row.invoice_on !== billInvoiceOn ||
@@ -200,7 +202,8 @@ export async function updateInvoiceDraft(member: Member, body: Record<string, un
     await requireOpenItemAccounts(client, member, accounts, true);
     await requireJournalDepartments(client, member, lines);
     const duplicate = await client.query(
-      `select 1 from open_items where workspace_id=$1 and kind='receivable' and counterparty=$2 and reference=$3 and id<>$4`,
+      `select 1 from open_items where workspace_id=$1 and kind='receivable' and counterparty=$2 and reference=$3
+        and id<>$4 and rejected_at is null`,
       [member.workspace_id, counterparty, reference, id]);
     if (duplicate.rowCount) throw new Problem(409, "An item with this reference already exists.");
 
@@ -393,7 +396,7 @@ export const openItemAging = `select i.id,i.kind,i.counterparty,i.reference,i.re
      join journals j on j.workspace_id=i.workspace_id and j.id=i.id
      left join item_settlements s on s.workspace_id=i.workspace_id and s.item_id=i.id
      left join journals settled on settled.workspace_id=s.workspace_id and settled.id=s.id and settled.posted_at is not null and settled.book_date<=$2
-     where i.workspace_id=$1 and j.book_date<=$2 and ($3::text is null or i.kind=$3)
+     where i.workspace_id=$1 and j.book_date<=$2 and j.rejected_at is null and ($3::text is null or i.kind=$3)
      group by i.workspace_id,i.id,j.posted_at,j.book_date`;
 
 export async function listOpenItems(member: Member, input: unknown) {
