@@ -42,7 +42,7 @@ async function call(action, { actor, data, status = 200 } = {}) {
     signal: AbortSignal.timeout(10000),
   });
   const value = await response.json();
-  assert.equal(response.status, status, `${action}: ${value.message ?? ""}`);
+  assert.equal(response.status, status, `${action}: ${value?.message ?? ""}`);
   const session = response.headers.getSetCookie().find(value => /^ledgerwell_session=[^;]/.test(value))?.split(";")[0];
   if (["setup", "redeem-sign-in-link"].includes(action) && response.ok) {
     assert.ok(actor && session, "Verified redemption must issue a session");
@@ -495,7 +495,7 @@ assert.equal(octoberMatches[0].id,payrollJournals[0].id);
 await create("bank-match", { id: octoberBank.id, reference: "pp-oct-4", journal: octoberMatches[0].id, line: octoberMatches[0].line_no }, 200);
 await approveBank(octoberBank.id, (await readBank(octoberBank.id)).matchRevision);
 let reapprovedStatement;
-const voidedStatement = await checkStatementVoid(call, { controller, preparer, reviewer }, { voidInBrowser: async (id, reason) => {
+async function voidInBrowser(id, reason) {
   const browser = await chromium.launch();
   try {
     const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 } });
@@ -523,7 +523,9 @@ const voidedStatement = await checkStatementVoid(call, { controller, preparer, r
   } finally {
     await browser.close();
   }
-}, reapproveInBrowser: async id => {
+}
+
+async function reapproveInBrowser(id) {
   reapprovedStatement = id;
   const browser = await chromium.launch();
   try {
@@ -539,7 +541,7 @@ const voidedStatement = await checkStatementVoid(call, { controller, preparer, r
       await page.setViewportSize({ width, height });
       await expect(approve).toBeVisible();
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Reconciliation review fits the viewport");
-      if (height === 900 && width === 1440 || height === 812) {
+      if (width === 1440 || height === 812) {
         const scan = await new AxeBuilder({ page }).include('[aria-label="Reconciliation reapproval"]')
           .withTags(["wcag2a", "wcag2aa"]).analyze();
         assert.deepEqual(scan.violations.map(violation => violation.id), [], "Reconciliation reapproval accessibility");
@@ -555,7 +557,9 @@ const voidedStatement = await checkStatementVoid(call, { controller, preparer, r
   } finally {
     await browser.close();
   }
-} });
+}
+
+const voidedStatement = await checkStatementVoid(call, { controller, preparer, reviewer }, { voidInBrowser, reapproveInBrowser });
 const voidAudit = new pg.Pool({ connectionString });
 try {
   const { rows } = await voidAudit.query(

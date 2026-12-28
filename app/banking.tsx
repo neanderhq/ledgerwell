@@ -599,12 +599,12 @@ function SavedReport({ id, load, money, reviewRevision }: {
 
   async function reloadReview() {
     const current = await load<ReconciliationReview | null>("reconciliation-review" + query);
-    setReview(current);
-    setReviewError("");
     if (!current) {
       setReport(await load<SavedReconciliationReport>("reconciliation-report" + query));
       heading.current?.focus();
     }
+    setReview(current);
+    setReviewError("");
   }
 
   return <>
@@ -624,6 +624,8 @@ function SavedReport({ id, load, money, reviewRevision }: {
         </div>
       </>}
     </section>
+    {reviewRevision !== undefined && review === undefined && !reviewError &&
+      <p role="status" className="text-sm text-muted-foreground">Checking reconciliation approval…</p>}
     {reviewError && reviewRevision !== undefined && <WorkspaceForm label="Retry loading current reconciliation" variant="outline" onSubmit={reloadReview}>
       <p role="alert" className="text-sm text-destructive">{reviewError}</p>
     </WorkspaceForm>}
@@ -641,35 +643,35 @@ function SavedReport({ id, load, money, reviewRevision }: {
           setReview(null);
           setNotice("Reconciliation reapproved.");
           heading.current?.focus();
-        }} /> : <p className="text-sm">Resolve the unexplained ledger difference, then reopen the statement to review again.</p>}
+        }} /> : <p className="text-sm">Resolve the unexplained ledger difference, then open this statement again to review it.</p>}
     </section>}
   </>;
 }
 
 function ReportDetails({ report, money }: { report: ReconciliationReport; money: (value: string) => string }) {
   return <>
-      <dl className="grid grid-cols-2 gap-3">
-        {([["Statement close", report.statementClose], ["Ledger close", report.ledgerClose],
-          ["Outstanding net", report.outstandingNet], ["Unexplained difference", report.unexplained]] as const)
-          .map(([label, value]) => <div key={label}><dt className="text-sm text-muted-foreground">{label}</dt><dd className="break-words">{money(value)}</dd></div>)}
-      </dl>
-      <div className="grid gap-2">
-        <h4 className="text-sm font-semibold">Matched journal lines</h4>
-        <ul className="grid max-h-60 gap-2 overflow-auto text-sm">
-          {report.matched.map(line => <li key={line.reference}>
-            <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
-            <span className="text-muted-foreground"> · {line.reference} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
-          </li>)}
-        </ul>
-      </div>
-      <div className="grid gap-2">
-        <h4 className="text-sm font-semibold">Outstanding journal lines</h4>
-        {report.outstanding.length ? <ul className="grid gap-2 text-sm">
-          {report.outstanding.map(line => <li key={line.journal_id + ":" + line.line_no}>
-            <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
-            <span className="text-muted-foreground"> · {line.book_date} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
-          </li>)}
-        </ul> : <p className="text-sm text-muted-foreground">No outstanding journal lines at this close.</p>}
-      </div>
+    <dl className="grid grid-cols-2 gap-3">
+      {([["Statement close", report.statementClose], ["Ledger close", report.ledgerClose],
+        ["Outstanding net", report.outstandingNet], ["Unexplained difference", report.unexplained]] as const)
+        .map(([label, value]) => <div key={label}><dt className="text-sm text-muted-foreground">{label}</dt><dd className="break-words">{money(value)}</dd></div>)}
+    </dl>
+    <div className="grid gap-2">
+      <h4 className="text-sm font-semibold">Matched journal lines</h4>
+      <ul className="grid max-h-60 gap-2 overflow-auto text-sm">
+        {report.matched.map(line => <li key={line.reference}>
+          <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
+          <span className="text-muted-foreground"> · {line.reference} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
+        </li>)}
+      </ul>
+    </div>
+    <div className="grid gap-2">
+      <h4 className="text-sm font-semibold">Outstanding journal lines</h4>
+      {report.outstanding.length ? <ul className="grid gap-2 text-sm">
+        {report.outstanding.map(line => <li key={line.journal_id + ":" + line.line_no}>
+          <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
+          <span className="text-muted-foreground"> · {line.book_date} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
+        </li>)}
+      </ul> : <p className="text-sm text-muted-foreground">No outstanding journal lines at this close.</p>}
+    </div>
   </>;
 }

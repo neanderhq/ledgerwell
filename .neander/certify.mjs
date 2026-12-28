@@ -219,11 +219,11 @@ export async function checkStatementVoid(request, { controller, preparer, review
   assert.deepEqual(archived.lines, reviewed.lines, "Voiding retains the original statement rows and match evidence");
   await request("bank-reconcile", { actor: reviewer, data, status: 409 });
   await importBank({ ...corrected, id: statement.id }, 409);
-  assert.equal((await importBank(corrected)).id, corrected.id);
+  assert.equal((await request("bank-import", { actor: controller, data: corrected, status: 201 })).id, corrected.id);
   await match(corrected.id);
   const replacement = { id: corrected.id, matchRevision: (await read(corrected.id)).matchRevision };
   await request("bank-reconcile", { actor: reviewer, data: replacement });
-  await request("bank-void", { actor: controller, data: { ...replacement, reason }, status: 409 });
+  await request("bank-void", { actor: reviewer, data: { ...replacement, reason }, status: 409 });
 
   const reportPath = "reconciliation-report?id=" + corrected.id;
   const reviewPath = "reconciliation-review?id=" + corrected.id;
@@ -249,17 +249,29 @@ export async function checkStatementVoid(request, { controller, preparer, review
   assert.equal((await request("lock", { ...period, status: 409 })).code, "stale-reconciliation",
     "Retrying the original approval does not approve newly posted activity");
 
-  const secondLate = await laterPosting(date, "Fictional bank review adjustment");
+  const batch = {
+    id: randomUUID(), source: "Fictional bank review batch",
+    csv: [
+      "reference,date,memo,account,amount",
+      `review-adjustment,${date},Fictional bank review adjustment,${account},1`,
+      `review-adjustment,${date},Fictional bank review adjustment,${offset},-1`,
+    ].join("\n"),
+  };
+  await request("batch-import", { actor: preparer, data: batch, status: 201 });
+  await request("batch-post", { actor: reviewer, data: { id: batch.id } });
+  const [secondLate] = await request("batch-detail?id=" + batch.id, { actor: reviewer });
   const approve = (reviewToken, actor = reviewer, status = 200) =>
     request("bank-reconcile", { actor, data: { ...replacement, reviewToken }, status });
   assert.equal((await approve(firstReview.reviewToken, reviewer, 409)).code, "reconciliation-review-changed");
   const current = await request(reviewPath, { actor: reviewer });
   assert.equal(current.report.ledgerClose, "700");
   assert.equal(current.report.unexplained, "0");
-  assert.deepEqual(new Set(current.report.outstanding.map(line => line.journal_id)), new Set([firstLate, secondLate]));
+  assert.deepEqual(new Set(current.report.outstanding.map(line => line.journal_id)), new Set([firstLate, secondLate.id]));
   assert(!current.report.outstanding.some(line => line.journal_id === later));
   await request(reviewPath, { actor: preparer, status: 403 });
   await approve(current.reviewToken, preparer, 403);
+  await request(reviewPath, { actor: controller, status: 403 });
+  await approve(current.reviewToken, controller, 403);
   if (reapproveInBrowser) await reapproveInBrowser(corrected.id);
   else await approve(current.reviewToken);
   await approve(current.reviewToken);
