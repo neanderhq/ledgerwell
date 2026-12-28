@@ -3,6 +3,7 @@ import type { PoolClient } from "pg";
 import { db, transaction } from "./db";
 import { requirePayoutReversalDate } from "./payouts";
 import { bookDate, field, Problem, uuid } from "./http";
+import { requireCurrentReconciliations } from "./reconciliation-report";
 
 export type Role = "controller" | "reviewer" | "preparer" | "department-reader";
 export type Member = { uid: string; workspace_id: string; role: Role };
@@ -252,6 +253,7 @@ export async function lockPeriod(member: Member, input: unknown) {
       "select 1 from bank_statements where workspace_id=$1 and ends_on <= $2 and reconciled_at is null and voided_at is null limit 1",
       [member.workspace_id, date]);
     if (openStatements.rowCount) throw new Problem(409, "Reconcile outstanding statements before closing this period.");
+    await requireCurrentReconciliations(client, member, current, date);
     await client.query("update workspaces set locked_through=$2 where id=$1", [member.workspace_id, date]);
     await audit(client, member, "period.locked", date);
     return { lockedThrough: date };

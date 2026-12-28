@@ -171,7 +171,7 @@ export async function checkStoreLocations(request, { controller, preparer, revie
   return { locations, reportQuery, foreignDraft: untagged, date };
 }
 
-export async function checkStatementVoid(request, { controller, preparer, reviewer }, reviewBrowser) {
+export async function checkStatementVoid(request, { controller, preparer, reviewer }, { voidInBrowser, reapproveInBrowser } = {}) {
   const date = "2026-10-31";
   const account = "1057";
   const offset = "1058";
@@ -208,7 +208,7 @@ export async function checkStatementVoid(request, { controller, preparer, review
   assert.match((await request("bank-void", { actor: controller, data, status: 403 })).message, /void your statement/);
   assert.deepEqual(await read(statement.id), reviewed, "A controller cannot void their own current import");
   await request("bank-void", { actor: reviewer, data: { ...data, matchRevision: 0 }, status: 409 });
-  if (reviewBrowser) await reviewBrowser(statement.id, reason);
+  if (voidInBrowser) await voidInBrowser(statement.id, reason);
   else await request("bank-void", { actor: reviewer, data });
   assert.deepEqual(await request("bank-void", { actor: reviewer, data }), { id: statement.id });
 
@@ -224,7 +224,51 @@ export async function checkStatementVoid(request, { controller, preparer, review
   const replacement = { id: corrected.id, matchRevision: (await read(corrected.id)).matchRevision };
   await request("bank-reconcile", { actor: reviewer, data: replacement });
   await request("bank-void", { actor: controller, data: { ...replacement, reason }, status: 409 });
+
+  const reportPath = "reconciliation-report?id=" + corrected.id;
+  const reviewPath = "reconciliation-review?id=" + corrected.id;
+  const original = await request(reportPath, { actor: reviewer });
+  const laterPosting = async (date, memo) => {
+    const id = randomUUID();
+    await request("draft", { actor: preparer, status: 201, data: {
+      id, date, memo, lines: [{ account, amount: "1" }, { account: offset, amount: "-1" }],
+    } });
+    await request("post", { actor: reviewer, data: { id } });
+    return id;
+  };
+  const later = await laterPosting("2026-11-01", "Fictional next-period bank entry");
+  assert.equal(await request(reviewPath, { actor: reviewer }), null, "A posting after the statement cutoff leaves its approval current");
+  const firstLate = await laterPosting(date, "Fictional additional bank entry");
+  const stale = await request("lock", { ...period, status: 409 });
+  assert.equal(stale.code, "stale-reconciliation", "A changed approved balance blocks the period lock");
+  const firstReview = await request(reviewPath, { actor: reviewer });
+  assert.equal(firstReview.approvedLedgerClose, "500");
+  assert.equal(firstReview.report.ledgerClose, "600");
+  assert.deepEqual(firstReview.report.outstanding.map(line => line.journal_id), [firstLate]);
+  await request("bank-reconcile", { actor: reviewer, data: replacement });
+  assert.equal((await request("lock", { ...period, status: 409 })).code, "stale-reconciliation",
+    "Retrying the original approval does not approve newly posted activity");
+
+  const secondLate = await laterPosting(date, "Fictional bank review adjustment");
+  const approve = (reviewToken, actor = reviewer, status = 200) =>
+    request("bank-reconcile", { actor, data: { ...replacement, reviewToken }, status });
+  assert.equal((await approve(firstReview.reviewToken, reviewer, 409)).code, "reconciliation-review-changed");
+  const current = await request(reviewPath, { actor: reviewer });
+  assert.equal(current.report.ledgerClose, "700");
+  assert.equal(current.report.unexplained, "0");
+  assert.deepEqual(new Set(current.report.outstanding.map(line => line.journal_id)), new Set([firstLate, secondLate]));
+  assert(!current.report.outstanding.some(line => line.journal_id === later));
+  await request(reviewPath, { actor: preparer, status: 403 });
+  await approve(current.reviewToken, preparer, 403);
+  if (reapproveInBrowser) await reapproveInBrowser(corrected.id);
+  else await approve(current.reviewToken);
+  await approve(current.reviewToken);
+  assert.equal(await request(reviewPath, { actor: reviewer }), null);
+  assert.deepEqual(await request(reportPath, { actor: reviewer }), { ...current.report, reapproved: true });
+  assert.deepEqual(await request(reportPath + "&view=original", { actor: reviewer }), original,
+    "The original reconciliation report remains available after reapproval");
   assert.deepEqual(await request("lock", period), { lockedThrough: date });
+  await approve(current.reviewToken, reviewer, 409);
   assert.deepEqual((await read(statement.id)).lines, archived.lines, "The replacement does not change the archived evidence");
   return statement.id;
 }
@@ -1357,6 +1401,7 @@ async function certify() {
     database: { status: "passed", reference: [
       "Independent draft rejection blocked posting and cleared period close.",
       "A controller could not void their own import. An independent reviewer voided it, retained its match history, and released the cutoff and reference for a corrected import. The reconciled replacement could not be voided.",
+      "A changed bank balance at the statement cutoff blocked period close until explicit reapproval of the current report. A later-dated posting left the approval current, and reapproval preserved the original report.",
       `Payout ${payout.statement} tied 100 + 150 - 5 to 245 and reused the components retained in the voided original's history.`,
       `Single-receipt payout ${singleReceipt} tied 2500 - 75 to 2425 with invoice and fee links and no duplicate postings after rematch.`,
       `Invoice ${payout.invoice} tied 300 - 200 - 25 to 75. Close ${close.first} retained the outstanding 20.`,

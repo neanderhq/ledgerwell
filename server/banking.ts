@@ -3,7 +3,10 @@ import type { PoolClient } from "pg";
 import { csvRows } from "./csv";
 import { db, transaction } from "./db";
 import { bookDate, field, Problem, uuid } from "./http";
-import { saveReconciliationReport } from "./reconciliation-report";
+import {
+  approvedLedgerClose, buildReconciliationReport, reconciliationReviewToken, saveReconciliationReport,
+  type ReconciliationReview,
+} from "./reconciliation-report";
 import { addPayoutSources, parsePayoutSources } from "./payouts";
 import { audit, requireOpen, type Member } from "./ledger";
 import { bankRulePreview } from "./bank-rules";
@@ -501,16 +504,57 @@ export async function voidStatement(member: Member, body: Record<string, unknown
   });
 }
 
-export async function reconcile(member: Member, input: unknown, matchRevision: unknown) {
+async function statementForReconciliation(client: PoolClient, member: Member, id: string) {
+  const { rows: [statement] } = await client.query(
+    `select account_code,starts_on::text,ends_on::text,opening_cents::text,closing_cents::text,
+     imported_by,reconciled_by,voided_at,match_revision from bank_statements where workspace_id=$1 and id=$2`, [member.workspace_id, id]);
+  if (!statement) throw new Problem(404, "Statement unavailable.");
+  return statement;
+}
+
+function requireReconciliationReviewer(member: Member) {
+  if (member.role !== "reviewer" && member.role !== "controller") throw new Problem(403, "A reviewer must reconcile the statement.");
+}
+
+export async function previewReconciliationReview(member: Member, input: unknown): Promise<ReconciliationReview | null> {
+  requireReconciliationReviewer(member);
   const id = uuid(input);
-  if (member.role === "preparer") throw new Problem(403, "A reviewer must reconcile the statement.");
   return transaction(async client => {
     const lock = await requireOpen(client, member);
-    const { rows } = await client.query(
-      `select account_code,starts_on::text,ends_on::text,opening_cents::text,closing_cents::text,
-       imported_by,reconciled_by,voided_at,match_revision from bank_statements where workspace_id=$1 and id=$2`, [member.workspace_id, id]);
-    const statement = rows[0];
-    if (!statement) throw new Problem(404, "Statement unavailable.");
+    const statement = await statementForReconciliation(client, member, id);
+    if (statement.imported_by === member.uid) throw new Problem(403, "Ask another reviewer to reconcile your statement.");
+    if (!statement.reconciled_by || statement.voided_at || (lock && statement.ends_on <= lock)) return null;
+    const approvedBalance = await approvedLedgerClose(client, member, id);
+    if (approvedBalance === undefined) return null;
+    const report = await buildReconciliationReport(client, member, id, statement);
+    if (report.ledgerClose === approvedBalance) return null;
+    return { report, reviewToken: reconciliationReviewToken(id, report), approvedLedgerClose: approvedBalance };
+  });
+}
+
+export async function reconcile(member: Member, input: unknown, matchRevision: unknown, reviewToken?: unknown) {
+  const id = uuid(input);
+  requireReconciliationReviewer(member);
+  return transaction(async client => {
+    const lock = await requireOpen(client, member);
+    const statement = await statementForReconciliation(client, member, id);
+    if (reviewToken !== undefined) {
+      if (!statement.reconciled_by || statement.voided_at || (lock && statement.ends_on <= lock)) {
+        throw new Problem(409, "This statement is unavailable for reapproval.");
+      }
+      if (statement.imported_by === member.uid) throw new Problem(403, "Ask another reviewer to reconcile your statement.");
+      const approvedBalance = await approvedLedgerClose(client, member, id);
+      if (approvedBalance === undefined) throw new Problem(409, "No saved reconciliation is available for reapproval.");
+      const report = await buildReconciliationReport(client, member, id, statement);
+      if (statement.match_revision !== matchRevision || reviewToken !== reconciliationReviewToken(id, report)) {
+        throw new Problem(409, "The reconciliation changed. Load the current review before approving.", "reconciliation-review-changed");
+      }
+      if (report.ledgerClose !== approvedBalance) {
+        await saveReconciliationReport(client, member, id, report, true);
+        await audit(client, member, "statement.reapproved", id);
+      }
+      return { id };
+    }
     if (statement.reconciled_by === member.uid) return { id };
     if (statement.reconciled_by || statement.voided_at || (lock && statement.ends_on <= lock)) throw new Problem(409, "This statement is closed.");
     if (statement.imported_by === member.uid) throw new Problem(403, "Ask another reviewer to reconcile your statement.");
@@ -530,7 +574,8 @@ export async function reconcile(member: Member, input: unknown, matchRevision: u
     if (result.rows[0].unmatched || BigInt(statement.opening_cents) + BigInt(result.rows[0].matched_cents) !== BigInt(statement.closing_cents)) {
       throw new Problem(409, "Match every bank transaction and resolve the statement difference.");
     }
-    await saveReconciliationReport(client, member, id, statement);
+    const report = await buildReconciliationReport(client, member, id, statement);
+    await saveReconciliationReport(client, member, id, report);
     await client.query("update bank_statements set reconciled_by=$3,reconciled_at=now() where workspace_id=$1 and id=$2",
       [member.workspace_id, id, member.uid]);
     await audit(client, member, "statement.reconciled", id);
