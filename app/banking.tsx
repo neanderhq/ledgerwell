@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { ImportExclusions, MatchPreview, StatementImportReceipt, previewStatement } from "@/server/banking";
-import type { ReconciliationReport } from "@/server/reconciliation-report";
+import type { ReconciliationReport, ReconciliationReview, SavedReconciliationReport } from "@/server/reconciliation-report";
 import { BankRuleReview } from "./bank-rules";
 import { PayoutForm, PayoutSummary, type PayoutSource } from "./payout-form";
 import { Field, WorkspaceForm } from "./forms";
@@ -426,7 +426,8 @@ export function StatementPanel({ statement, load, money, refresh, canReview, can
       <span className="text-sm">Page {page + 1}</span>
       <Button type="button" variant="outline" className="min-h-11" onClick={() => setPage(page + 1)} disabled={start + 25 >= lines.length}>Next</Button>
     </div>}
-    {canReadReport && statement.reconciled_at && <SavedReport key={statement.id} id={statement.id} load={load} money={money} />}
+    {canReadReport && statement.reconciled_at && <SavedReport key={statement.id} id={statement.id}
+      load={load} money={money} reviewRevision={canReview ? details?.matchRevision : undefined} />}
     {canReview && isOpen && details && <>
       <WorkspaceForm label="Reconcile statement" onSuccess="Statement reconciled." onSubmit={async () => {
         await load("bank-reconcile", { id: statement.id, matchRevision: details.matchRevision });
@@ -566,49 +567,111 @@ function SuggestedMatches({ statement, matchRevision, load, money, readStatement
   </section>;
 }
 
-function SavedReport({ id, load, money }: { id: string; load: Load; money: (value: string) => string }) {
-  const [report, setReport] = useState<ReconciliationReport>();
+function SavedReport({ id, load, money, reviewRevision }: {
+  id: string; load: Load; money: (value: string) => string; reviewRevision?: number;
+}) {
+  const [report, setReport] = useState<SavedReconciliationReport>();
   const [error, setError] = useState("");
+  const [review, setReview] = useState<ReconciliationReview | null>();
+  const [reviewError, setReviewError] = useState("");
+  const [notice, setNotice] = useState("");
+  const heading = useRef<HTMLHeadingElement>(null);
   const query = "?id=" + encodeURIComponent(id);
   useEffect(() => {
     let current = true;
-    load<ReconciliationReport>("reconciliation-report" + query).then(value => {
+    load<SavedReconciliationReport>("reconciliation-report" + query).then(value => {
       if (current) setReport(value);
     }, reason => {
       if (current) setError(reason instanceof Error ? reason.message : "Could not load the saved report.");
     });
     return () => { current = false; };
   }, [load, query]);
-  return <section className="grid gap-3 rounded-md border p-4">
-    <h3 className="font-semibold">Saved reconciliation report</h3>
-    {error ? <p className="text-sm text-muted-foreground">{error}</p> :
-      !report ? <p role="status" className="text-sm text-muted-foreground">Loading saved report…</p> : <>
-      <dl className="grid grid-cols-2 gap-3">
-        {([["Statement close", report.statementClose], ["Ledger close", report.ledgerClose],
-          ["Outstanding net", report.outstandingNet], ["Unexplained difference", report.unexplained]] as const)
-          .map(([label, value]) => <div key={label}><dt className="text-sm text-muted-foreground">{label}</dt><dd>{money(value)}</dd></div>)}
-      </dl>
-      <div className="grid gap-2">
-        <h4 className="text-sm font-semibold">Matched journal lines</h4>
-        <ul className="grid max-h-60 gap-2 overflow-auto text-sm">
-          {report.matched.map(line => <li key={line.reference}>
-            <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
-            <span className="text-muted-foreground"> · {line.reference} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
-          </li>)}
-        </ul>
-      </div>
-      <div className="grid gap-2">
-        <h4 className="text-sm font-semibold">Outstanding journal lines</h4>
-        {report.outstanding.length ? <ul className="grid gap-2 text-sm">
-          {report.outstanding.map(line => <li key={line.journal_id + ":" + line.line_no}>
-            <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
-            <span className="text-muted-foreground"> · {line.book_date} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
-          </li>)}
-        </ul> : <p className="text-sm text-muted-foreground">No outstanding journal lines at this close.</p>}
-      </div>
-      <Button asChild variant="outline" className="w-fit">
-        <a href={"/api/ledger/reconciliation-export" + query} download>Download CSV</a>
-      </Button>
-    </>}
-  </section>;
+  useEffect(() => {
+    if (reviewRevision === undefined) return;
+    let current = true;
+    load<ReconciliationReview | null>("reconciliation-review" + query).then(value => {
+      if (current) setReview(value);
+    }, reason => {
+      if (current) setReviewError(reason instanceof Error ? reason.message : "Could not load the current reconciliation.");
+    });
+    return () => { current = false; };
+  }, [load, query, reviewRevision]);
+
+  async function reloadReview() {
+    const current = await load<ReconciliationReview | null>("reconciliation-review" + query);
+    if (!current) {
+      setReport(await load<SavedReconciliationReport>("reconciliation-report" + query));
+      heading.current?.focus();
+    }
+    setReview(current);
+    setReviewError("");
+  }
+
+  return <>
+    <section className="grid gap-3 rounded-md border p-4">
+      <h3 ref={heading} tabIndex={-1} className="font-semibold">Saved reconciliation report</h3>
+      <p role="status" className={notice ? "text-sm" : "sr-only"}>{notice}</p>
+      {error ? <p className="text-sm text-muted-foreground">{error}</p> :
+        !report ? <p role="status" className="text-sm text-muted-foreground">Loading saved report…</p> : <>
+        <ReportDetails report={report} money={money} />
+        <div className="flex flex-wrap gap-2">
+          <Button asChild variant="outline" className="min-h-11 w-fit">
+            <a href={"/api/ledger/reconciliation-export" + query} download>Download CSV</a>
+          </Button>
+          {report.reapproved && <Button asChild variant="outline" className="min-h-11 w-fit">
+            <a href={"/api/ledger/reconciliation-export" + query + "&view=original"} download>Download original CSV</a>
+          </Button>}
+        </div>
+      </>}
+    </section>
+    {reviewRevision !== undefined && review === undefined && !reviewError &&
+      <p role="status" className="text-sm text-muted-foreground">Checking reconciliation approval…</p>}
+    {reviewError && reviewRevision !== undefined && <WorkspaceForm label="Retry loading current reconciliation" variant="outline" onSubmit={reloadReview}>
+      <p role="alert" className="text-sm text-destructive">{reviewError}</p>
+    </WorkspaceForm>}
+    {review && reviewRevision !== undefined && <section aria-label="Reconciliation reapproval" className="grid gap-3 rounded-md border p-4">
+      <h3 className="font-semibold">Review updated reconciliation</h3>
+      <p className="text-sm">The approved ledger balance was {money(review.approvedLedgerClose)}. Review the current report before closing this period.</p>
+      <ReportDetails report={review.report} money={money} />
+      {review.report.unexplained === "0" ? <WorkspaceForm key={review.reviewToken} label="Reapprove reconciliation"
+        errorAction={() => <Button type="button" variant="outline" className="min-h-11 w-fit" onClick={() => {
+          void reloadReview().catch(reason => setReviewError(reason.message));
+        }}>Load current review</Button>}
+        onSubmit={async () => {
+          await load("bank-reconcile", { id, matchRevision: reviewRevision, reviewToken: review.reviewToken });
+          setReport({ ...review.report, reapproved: true });
+          setReview(null);
+          setNotice("Reconciliation reapproved.");
+          heading.current?.focus();
+        }} /> : <p className="text-sm">Resolve the unexplained ledger difference, then open this statement again to review it.</p>}
+    </section>}
+  </>;
+}
+
+function ReportDetails({ report, money }: { report: ReconciliationReport; money: (value: string) => string }) {
+  return <>
+    <dl className="grid grid-cols-2 gap-3">
+      {([["Statement close", report.statementClose], ["Ledger close", report.ledgerClose],
+        ["Outstanding net", report.outstandingNet], ["Unexplained difference", report.unexplained]] as const)
+        .map(([label, value]) => <div key={label}><dt className="text-sm text-muted-foreground">{label}</dt><dd className="break-words">{money(value)}</dd></div>)}
+    </dl>
+    <div className="grid gap-2">
+      <h4 className="text-sm font-semibold">Matched journal lines</h4>
+      <ul className="grid max-h-60 gap-2 overflow-auto text-sm">
+        {report.matched.map(line => <li key={line.reference}>
+          <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
+          <span className="text-muted-foreground"> · {line.reference} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
+        </li>)}
+      </ul>
+    </div>
+    <div className="grid gap-2">
+      <h4 className="text-sm font-semibold">Outstanding journal lines</h4>
+      {report.outstanding.length ? <ul className="grid gap-2 text-sm">
+        {report.outstanding.map(line => <li key={line.journal_id + ":" + line.line_no}>
+          <a className="break-words underline" href={"#journals/" + line.journal_id}>{line.memo}</a>
+          <span className="text-muted-foreground"> · {line.book_date} · <span className="whitespace-nowrap">{money(line.cents)}</span></span>
+        </li>)}
+      </ul> : <p className="text-sm text-muted-foreground">No outstanding journal lines at this close.</p>}
+    </div>
+  </>;
 }

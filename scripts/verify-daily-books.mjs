@@ -42,7 +42,7 @@ async function call(action, { actor, data, status = 200 } = {}) {
     signal: AbortSignal.timeout(10000),
   });
   const value = await response.json();
-  assert.equal(response.status, status, `${action}: ${value.message ?? ""}`);
+  assert.equal(response.status, status, `${action}: ${value?.message ?? ""}`);
   const session = response.headers.getSetCookie().find(value => /^ledgerwell_session=[^;]/.test(value))?.split(";")[0];
   if (["setup", "redeem-sign-in-link"].includes(action) && response.ok) {
     assert.ok(actor && session, "Verified redemption must issue a session");
@@ -494,7 +494,8 @@ assert.equal(octoberMatches.length,1);
 assert.equal(octoberMatches[0].id,payrollJournals[0].id);
 await create("bank-match", { id: octoberBank.id, reference: "pp-oct-4", journal: octoberMatches[0].id, line: octoberMatches[0].line_no }, 200);
 await approveBank(octoberBank.id, (await readBank(octoberBank.id)).matchRevision);
-const voidedStatement = await checkStatementVoid(call, { controller, preparer, reviewer }, async (id, reason) => {
+let reapprovedStatement;
+async function voidInBrowser(id, reason) {
   const browser = await chromium.launch();
   try {
     const context = await browser.newContext({ baseURL: origin, viewport: { width: 1440, height: 900 } });
@@ -522,7 +523,43 @@ const voidedStatement = await checkStatementVoid(call, { controller, preparer, r
   } finally {
     await browser.close();
   }
-});
+}
+
+async function reapproveInBrowser(id) {
+  reapprovedStatement = id;
+  const browser = await chromium.launch();
+  try {
+    const context = await browser.newContext({ baseURL: origin });
+    const name = "ledgerwell_session";
+    await context.addCookies([{ name, value: reviewer.cookie.slice(name.length + 1), url: origin }]);
+    const page = await context.newPage();
+    await page.goto("/#statements/" + id);
+    const review = page.getByRole("region", { name: "Reconciliation reapproval" });
+    const approve = review.getByRole("button", { name: "Reapprove reconciliation", exact: true });
+    await expect(review.getByText("Fictional bank review adjustment", { exact: true })).toBeVisible();
+    for (const [width, height] of [[1440, 900], [820, 900], [375, 812], [1280, 600], [375, 600]]) {
+      await page.setViewportSize({ width, height });
+      await expect(approve).toBeVisible();
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "Reconciliation review fits the viewport");
+      if (width === 1440 || height === 812) {
+        const scan = await new AxeBuilder({ page }).include('[aria-label="Reconciliation reapproval"]')
+          .withTags(["wcag2a", "wcag2aa"]).analyze();
+        assert.deepEqual(scan.violations.map(violation => violation.id), [], "Reconciliation reapproval accessibility");
+      }
+    }
+    await approve.focus();
+    await approve.press("Enter");
+    await expect(page.getByRole("status").filter({ hasText: "Reconciliation reapproved." })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Saved reconciliation report" })).toBeFocused();
+    await expect(review).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Download original CSV" })).toHaveAttribute("href",
+      "/api/ledger/reconciliation-export?id=" + id + "&view=original");
+  } finally {
+    await browser.close();
+  }
+}
+
+const voidedStatement = await checkStatementVoid(call, { controller, preparer, reviewer }, { voidInBrowser, reapproveInBrowser });
 const voidAudit = new pg.Pool({ connectionString });
 try {
   const { rows } = await voidAudit.query(
@@ -530,10 +567,16 @@ try {
     [workspaceId, voidedStatement],
   );
   assert.deepEqual(rows, [{ actor: reviewerId }], "Voiding and retrying records exactly one reviewer audit event");
+  const reapprovals = await voidAudit.query(
+    "select actor from audit_events where workspace_id=$1 and target=$2 and action='statement.reapproved'",
+    [workspaceId, reapprovedStatement],
+  );
+  assert.deepEqual(reapprovals.rows, [{ actor: reviewerId }], "Reapproval and retry record exactly one reviewer audit event");
 } finally {
   await voidAudit.end();
 }
 console.log("The controller could not void their own import. Independent statement void preserved history, released the corrected import and cleared the period close.");
+console.log("Period close required current bank reconciliation evidence. Reapproval preserved the original report, and postings after the cutoff left approval current.");
 
 const october = await call("financial-statements?from=2026-10-01&through=2026-10-31", { actor: reviewer });
 assert.equal(october.netIncome, "-3734");

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import { db } from "./db";
 import { Problem, uuid } from "./http";
@@ -17,14 +18,45 @@ export type ReconciliationReport = {
   outstanding: ReconciliationLine[];
 };
 type Statement = { account_code: string; starts_on: string; ends_on: string; closing_cents: string };
+export type ReconciliationReview = { report: ReconciliationReport; reviewToken: string; approvedLedgerClose: string };
+export type SavedReconciliationReport = ReconciliationReport & { reapproved?: true };
 
-export async function saveReconciliationReport(client: PoolClient, member: Member, id: string, statement: Statement) {
-  const args = [member.workspace_id, id, statement.account_code, statement.ends_on];
-  const { rows: [ledger] } = await client.query<{ balance: string }>(`
-    select coalesce(sum(l.amount_cents),0)::text as balance
+function postedBalance(workspace: string, account: string, through: string) {
+  return `(
+    select coalesce(sum(l.amount_cents),0)::text
     from journal_lines l join journals j on j.workspace_id=l.workspace_id and j.id=l.journal_id
-    where l.workspace_id=$1 and l.account_code=$2 and j.book_date<=$3 and j.posted_at is not null
-  `, [member.workspace_id, statement.account_code, statement.ends_on]);
+    where l.workspace_id=${workspace} and l.account_code=${account} and j.book_date<=${through} and j.posted_at is not null
+  )`;
+}
+
+export async function requireCurrentReconciliations(client: PoolClient, member: Member, from: string | null, through: string) {
+  const { rows: [stale] } = await client.query<{ account_code: string; ends_on: string }>(`
+    select s.account_code, s.ends_on::text
+    from bank_statements s
+    join bank_reconciliation_current_reports r on (r.workspace_id,r.statement_id)=(s.workspace_id,s.id)
+    where s.workspace_id=$1 and s.ends_on<=$2 and ($3::date is null or s.ends_on>$3)
+      and s.reconciled_at is not null and s.voided_at is null
+      and r.snapshot->>'ledgerClose' is distinct from ${postedBalance("s.workspace_id", "s.account_code", "s.ends_on")}
+    order by s.ends_on,s.id
+    limit 1
+  `, [member.workspace_id, through, from]);
+  if (stale) {
+    throw new Problem(409, `Review and reapprove the reconciliation for account ${stale.account_code} through ${stale.ends_on} before closing this period.`,
+      "stale-reconciliation");
+  }
+}
+
+export async function approvedLedgerClose(client: PoolClient, member: Member, id: string) {
+  const { rows: [row] } = await client.query<{ balance: string }>(
+    "select snapshot->>'ledgerClose' as balance from bank_reconciliation_current_reports where workspace_id=$1 and statement_id=$2",
+    [member.workspace_id, id]);
+  return row?.balance;
+}
+
+export async function buildReconciliationReport(client: PoolClient, member: Member, id: string, statement: Statement) {
+  const args = [member.workspace_id, id, statement.account_code, statement.ends_on];
+  const { rows: [ledger] } = await client.query<{ balance: string }>(
+    `select ${postedBalance("$1", "$2", "$3")} as balance`, [member.workspace_id, statement.account_code, statement.ends_on]);
   const { rows: matched } = await client.query<Matched>(`
     select sl.reference,sl.bank_date::text,l.journal_id,l.line_no,j.memo,j.book_date::text,l.amount_cents::text as cents
     from statement_lines sl
@@ -52,25 +84,40 @@ export async function saveReconciliationReport(client: PoolClient, member: Membe
   `, args);
   const outstandingNet = outstanding.reduce((net, row) => net + BigInt(row.cents), 0n);
   const unexplained = BigInt(statement.closing_cents) - BigInt(ledger.balance) + outstandingNet;
-  if (unexplained !== 0n) throw new Problem(409, "Resolve the unexplained ledger difference before reconciling.");
   const snapshot: ReconciliationReport = {
     account: statement.account_code, startsOn: statement.starts_on, endsOn: statement.ends_on,
     statementClose: statement.closing_cents, ledgerClose: ledger.balance,
     outstandingNet: String(outstandingNet), unexplained: String(unexplained), matched, outstanding,
   };
+  return snapshot;
+}
+
+export function reconciliationReviewToken(id: string, snapshot: ReconciliationReport) {
+  return createHash("sha256").update(JSON.stringify([id, snapshot])).digest("hex");
+}
+
+export async function saveReconciliationReport(client: PoolClient, member: Member, id: string, snapshot: ReconciliationReport, reapproval = false) {
+  if (snapshot.unexplained !== "0") throw new Problem(409, "Resolve the unexplained ledger difference before reconciling.");
+  if (reapproval) {
+    await client.query(
+      "insert into bank_reconciliation_reapprovals(workspace_id,statement_id,snapshot,approved_by) values ($1,$2,$3,$4)",
+      [member.workspace_id, id, JSON.stringify(snapshot), member.uid]);
+    return;
+  }
   await client.query("insert into bank_reconciliation_reports(workspace_id,statement_id,snapshot) values ($1,$2,$3)",
     [member.workspace_id, id, JSON.stringify(snapshot)]);
 }
 
-export async function reconciliationReport(member: Member, input: unknown) {
+export async function reconciliationReport(member: Member, input: unknown, original = false): Promise<SavedReconciliationReport> {
   if (member.role === "preparer" || member.role === "department-reader") {
     throw new Problem(403, "A controller or reviewer can read the saved reconciliation report.");
   }
-  const result = await db().query<{ snapshot: ReconciliationReport }>(
-    "select snapshot from bank_reconciliation_reports where workspace_id=$1 and statement_id=$2",
-    [member.workspace_id, uuid(input)]);
-  if (!result.rows.length) throw new Problem(404, "No report was saved for this statement.");
-  return result.rows[0].snapshot;
+  const { rows: [row] } = await db().query<{ snapshot: ReconciliationReport; reapproved: boolean }>(original
+    ? "select snapshot, false as reapproved from bank_reconciliation_reports where workspace_id=$1 and statement_id=$2"
+    : "select snapshot, reapproved from bank_reconciliation_current_reports where workspace_id=$1 and statement_id=$2",
+  [member.workspace_id, uuid(input)]);
+  if (!row) throw new Problem(404, "No report was saved for this statement.");
+  return row.reapproved ? { ...row.snapshot, reapproved: true } : row.snapshot;
 }
 
 function csvCell(value: string) {
