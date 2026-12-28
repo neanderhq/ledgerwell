@@ -1148,7 +1148,7 @@ export async function checkLinkedDraftRejection(request, { controller, preparer,
   await reject(correctedBill.id);
 
   const batch = {
-    id: randomUUID(), source: "Fictional payroll draft",
+    id: randomUUID(), source: "fictional payroll draft",
     csv: [
       "reference,date,memo,account,amount",
       `wages,${date},Draft wages,5000,25.00`,

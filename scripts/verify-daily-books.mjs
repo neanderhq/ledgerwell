@@ -230,10 +230,10 @@ try {
     await expect(panel.getByText("Batch rejected.", { exact: true })).toBeVisible();
     await expect(panel.getByRole("button", { name: "Post batch" })).toBeHidden();
     await expect(reject).toBeHidden();
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByRole("button", { name: "Close record" }).click();
     await page.getByRole("navigation", { name: "Workspace", exact: true })
       .getByRole("button", { name: "Journals", exact: true }).click();
-    await page.setViewportSize({ width: 1440, height: 900 });
   });
   const { rows: linkedAudit } = await rejectionDb.query(
     "select actor,action,target from audit_events where workspace_id=$1 and target in ($2,$3) and action like '%.rejected' order by action",

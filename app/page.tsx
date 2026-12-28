@@ -339,6 +339,7 @@ function Reversal({ original, refresh }: { original: Journal; refresh: () => Pro
     const reversalId = id || crypto.randomUUID();
     setId(reversalId);
     await load("reverse", { id: reversalId, source: original.id, date: data.get("reversal-date") });
+    setId("");
     await refresh();
   }}>
     <Field id="reversal-date" label="Reversal date" type="date" initial={today()} />
