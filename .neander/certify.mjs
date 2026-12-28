@@ -172,7 +172,8 @@ export async function checkStoreLocations(request, { controller, preparer, revie
 }
 
 export async function checkStatementVoid(request, { controller, preparer, reviewer }, { voidInBrowser, reapproveInBrowser } = {}) {
-  const date = "2026-10-31";
+  const statementCutoff = "2026-10-29";
+  const closeDate = "2026-10-31";
   const account = "1057";
   const offset = "1058";
   for (const [code, name] of [[account, "Statement correction bank"], [offset, "Statement correction transfer"]]) {
@@ -181,20 +182,20 @@ export async function checkStatementVoid(request, { controller, preparer, review
   }
   const journal = randomUUID();
   await request("draft", { actor: preparer, status: 201, data: {
-    id: journal, date, memo: "Fictional bank transfer", lines: [{ account, amount: "5" }, { account: offset, amount: "-5" }],
+    id: journal, date: statementCutoff, memo: "Fictional bank transfer", lines: [{ account, amount: "5" }, { account: offset, amount: "-5" }],
   } });
   await request("post", { actor: reviewer, data: { id: journal } });
 
   const reference = "transfer-void-check";
   const statement = {
-    id: randomUUID(), account, start: date, end: date, opening: "0", closing: "5",
-    csv: `reference,date,description,amount\n${reference},${date},Incorrect transfer memo,5`,
+    id: randomUUID(), account, start: statementCutoff, end: statementCutoff, opening: "0", closing: "5",
+    csv: `reference,date,description,amount\n${reference},${statementCutoff},Incorrect transfer memo,5`,
   };
   const corrected = { ...statement, id: randomUUID(), csv: statement.csv.replace("Incorrect transfer memo", "Corrected transfer memo") };
   const importBank = (data, status = 201) => request("bank-import", { actor: preparer, data, status });
   const read = id => request("statement?id=" + id, { actor: reviewer });
   const match = id => request("bank-match", { actor: preparer, data: { id, reference, journal, line: 1 } });
-  const period = { actor: controller, data: { date } };
+  const period = { actor: controller, data: { date: closeDate } };
   await request("bank-import", { actor: controller, data: statement, status: 201 });
   await match(statement.id);
   const reviewed = await read(statement.id);
@@ -236,9 +237,9 @@ export async function checkStatementVoid(request, { controller, preparer, review
     await request("post", { actor: reviewer, data: { id } });
     return id;
   };
-  const later = await laterPosting("2026-11-01", "Fictional next-period bank entry");
+  const later = await laterPosting("2026-10-30", "Fictional bank entry after the statement cutoff");
   assert.equal(await request(reviewPath, { actor: reviewer }), null, "A posting after the statement cutoff leaves its approval current");
-  const firstLate = await laterPosting(date, "Fictional additional bank entry");
+  const firstLate = await laterPosting(statementCutoff, "Fictional additional bank entry");
   const stale = await request("lock", { ...period, status: 409 });
   assert.equal(stale.code, "stale-reconciliation", "A changed approved balance blocks the period lock");
   const firstReview = await request(reviewPath, { actor: reviewer });
@@ -253,8 +254,8 @@ export async function checkStatementVoid(request, { controller, preparer, review
     id: randomUUID(), source: "Fictional bank review batch",
     csv: [
       "reference,date,memo,account,amount",
-      `review-adjustment,${date},Fictional bank review adjustment,${account},1`,
-      `review-adjustment,${date},Fictional bank review adjustment,${offset},-1`,
+      `review-adjustment,${statementCutoff},Fictional bank review adjustment,${account},1`,
+      `review-adjustment,${statementCutoff},Fictional bank review adjustment,${offset},-1`,
     ].join("\n"),
   };
   await request("batch-import", { actor: preparer, data: batch, status: 201 });
@@ -279,7 +280,11 @@ export async function checkStatementVoid(request, { controller, preparer, review
   assert.deepEqual(await request(reportPath, { actor: reviewer }), { ...current.report, reapproved: true });
   assert.deepEqual(await request(reportPath + "&view=original", { actor: reviewer }), original,
     "The original reconciliation report remains available after reapproval");
-  assert.deepEqual(await request("lock", period), { lockedThrough: date });
+  const closingBalances = await request("trial-balance?date=" + closeDate, { actor: reviewer });
+  assert.equal(closingBalances.find(row => row.code === account)?.cents, "800",
+    "The period balance includes the posting after the statement cutoff, while the approved report remains at 700 cents");
+  assert.deepEqual(await request("lock", period), { lockedThrough: closeDate },
+    "The period closes using each statement cutoff even when the period balance is different");
   await approve(current.reviewToken, reviewer, 409);
   assert.deepEqual((await read(statement.id)).lines, archived.lines, "The replacement does not change the archived evidence");
   return statement.id;
@@ -1413,7 +1418,7 @@ async function certify() {
     database: { status: "passed", reference: [
       "Independent draft rejection blocked posting and cleared period close.",
       "A controller could not void their own import. An independent reviewer voided it, retained its match history, and released the cutoff and reference for a corrected import. The reconciled replacement could not be voided.",
-      "A changed bank balance at the statement cutoff blocked period close until explicit reapproval of the current report. A later-dated posting left the approval current, and reapproval preserved the original report.",
+      "A changed bank balance at the statement cutoff blocked period close until explicit reapproval of the current report. A posting after the statement cutoff and within the closing period did not block close. Reapproval preserved the original report.",
       `Payout ${payout.statement} tied 100 + 150 - 5 to 245 and reused the components retained in the voided original's history.`,
       `Single-receipt payout ${singleReceipt} tied 2500 - 75 to 2425 with invoice and fee links and no duplicate postings after rematch.`,
       `Invoice ${payout.invoice} tied 300 - 200 - 25 to 75. Close ${close.first} retained the outstanding 20.`,
