@@ -236,7 +236,9 @@ try {
       .getByRole("button", { name: "Journals", exact: true }).click();
   });
   const { rows: linkedAudit } = await rejectionDb.query(
-    "select actor,action,target from audit_events where workspace_id=$1 and target in ($2,$3) and action like '%.rejected' order by action",
+    `select actor,action,target from audit_events
+     where workspace_id=$1 and target in ($2,$3) and action like '%.rejected'
+     order by action collate "C"`,
     [workspaceId, linkedRejection.bill, linkedRejection.batch]);
   assert.deepEqual(linkedAudit, [
     { actor: reviewerId, action: "journal.rejected", target: linkedRejection.bill },
