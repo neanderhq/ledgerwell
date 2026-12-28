@@ -7,6 +7,7 @@ import { Entry } from "./entry";
 import { BankRules } from "./bank-rules";
 import { Aging, BillEntry, InvoiceDrafts, JournalLink, InvoiceEntry, postedInvoiceGuidance, type Supplier } from "./open-items";
 import { Statements } from "./statements";
+import { RejectDraft } from "./reject-draft";
 import { BatchDetail, BatchImport, type Batch } from "./batches";
 import { AddDepartment, DepartmentField, departmentLabel, type Department } from "./departments";
 import { AddStoreLocation, StoreLocationField } from "./store-locations";
@@ -16,10 +17,6 @@ import { AccountForm } from "./account-form";
 import { ImportStatementForm, StatementPanel, type Statement } from "./banking";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
-  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { spreadsheetText } from "./forms";
 import { Label } from "@/components/ui/label";
@@ -342,58 +339,11 @@ function Reversal({ original, refresh }: { original: Journal; refresh: () => Pro
     const reversalId = id || crypto.randomUUID();
     setId(reversalId);
     await load("reverse", { id: reversalId, source: original.id, date: data.get("reversal-date") });
+    setId("");
     await refresh();
   }}>
     <Field id="reversal-date" label="Reversal date" type="date" initial={today()} />
   </WorkspaceForm>;
-}
-
-function RejectJournal({ journal, refresh }: { journal: Journal; refresh: () => Promise<void> }) {
-  const [open, setOpen] = useState(false);
-  const [pending, setPending] = useState(false);
-  const [error, setError] = useState("");
-  const trigger = useRef<HTMLButtonElement>(null);
-  const returnFocus = useRef<HTMLButtonElement | null>(null);
-
-  return <AlertDialog open={open} onOpenChange={next => {
-    if (pending) return;
-    setError("");
-    setOpen(next);
-  }}>
-    <AlertDialogTrigger asChild><Button ref={trigger} variant="outline" className="min-h-11">Reject journal</Button></AlertDialogTrigger>
-    <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto motion-reduce:animate-none"
-      onEscapeKeyDown={event => { if (pending) event.preventDefault(); }} onCloseAutoFocus={event => {
-      if (returnFocus.current && !trigger.current?.isConnected) {
-        event.preventDefault();
-        returnFocus.current.focus();
-      }
-    }}>
-      <AlertDialogHeader>
-        <AlertDialogTitle>Reject this journal?</AlertDialogTitle>
-        <AlertDialogDescription className="wrap-anywhere">
-          “{journal.memo}” will stay in the journal history. It can no longer be posted.
-        </AlertDialogDescription>
-      </AlertDialogHeader>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-      <AlertDialogFooter>
-        <AlertDialogCancel disabled={pending} className="min-h-11">Cancel</AlertDialogCancel>
-        <Button type="button" variant="destructive" className="min-h-11" disabled={pending} onClick={async () => {
-          setPending(true);
-          setError("");
-          try {
-            await load("reject", { id: journal.id });
-            returnFocus.current = trigger.current?.closest(".at-framework")?.querySelector('button[aria-label="Close record"]') ?? null;
-            await refresh();
-            setOpen(false);
-          } catch (cause) {
-            setError(cause instanceof Error ? cause.message : "The journal could not be rejected. Try again.");
-          } finally {
-            setPending(false);
-          }
-        }}>{pending ? "Rejecting…" : "Confirm rejection"}</Button>
-      </AlertDialogFooter>
-    </AlertDialogContent>
-  </AlertDialog>;
 }
 
 export default function Page() {
@@ -505,7 +455,7 @@ export default function Page() {
     const status = entry.rejected_at ? "Rejected" : entry.posted_at ? "Posted" : "Pending review";
     const canReview = pending && (member.role === "reviewer" || member.role === "controller") && member.uid !== entry.created_by;
     const batchAllocation = (entry.allocations?.length ?? 0) > 1;
-    const canReject = canReview && (entry.standalone || entry.receipt_journal || batchAllocation) && (!member.locked_through || entry.book_date > member.locked_through);
+    const canReject = canReview && !entry.batch_id && (!member.locked_through || entry.book_date > member.locked_through);
     const totals = journalTotals(entry.lines.map(line => BigInt(line.cents)));
     const debit = amount(String(totals.debit));
     const credit = amount(String(totals.credit));
@@ -530,11 +480,14 @@ export default function Page() {
           { id: "post", label: "Post journal", icon: "check" } : undefined,
         sections: [
           ...(pending ? [{ id: "posting", title: "Posting", content: <p className="text-sm text-muted-foreground">
-            {entry.batch_id ? "This draft is pending review. A separate reviewer must post the journal batch." :
+            {entry.batch_id ? "This draft is pending review. A separate reviewer can post or reject it in Journal batches." :
               canReview ? "Review the draft below, then choose Post journal." :
                 "This draft is pending review. Ask a separate reviewer to open this journal and choose Post journal."}
           </p> }] : []),
-          ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectJournal key={entry.id} journal={entry} refresh={refresh} /> }] : []),
+          ...(canReject ? [{ id: "review", title: "Journal review", content: <RejectDraft key={entry.id} kind="journal" name={entry.memo} onReject={async () => {
+            await load("reject", { id: entry.id });
+            await refresh();
+          }} /> }] : []),
           ...(entry.receipt_allocation ? [{ id: "receipt-allocation", title: "Allocation sources", content:
             <ul className="grid divide-y">
               <li><JournalLink id={entry.receipt_allocation.receipt}>Receipt {entry.receipt_allocation.receiptReference}</JournalLink></li>
@@ -572,7 +525,7 @@ export default function Page() {
             <JournalTotals totals={totals} />
           </div> }, { id: "attachments", title: "Supporting files", content: <Attachments journal={entry.id} load={load}
           allowUpload={pending && (member.uid === entry.created_by || member.role === "controller")} /> },
-        ...(entry.is_invoice ? [{
+        ...(entry.is_invoice && !entry.rejected_at ? [{
           id: "invoice", title: "Invoice corrections", content: <div className="grid gap-2">
             <p className="text-sm">{entry.posted_at
               ? postedInvoiceGuidance(entry.tax_bearing)
@@ -632,11 +585,12 @@ export default function Page() {
       ],
       records: batches.map(batch => ({
         id: batch.id, name: batch.source,
-        fields: { start: batch.first_date, end: batch.last_date, count: String(batch.journals), status: batch.posted_at ? "Posted" : "Draft" },
+        fields: { start: batch.first_date, end: batch.last_date, count: String(batch.journals), status: batch.rejected_at ? "Rejected" : batch.posted_at ? "Posted" : "Draft" },
         recordPage: {
           tabs: [{ id: "overview", label: "Batch journals", icon: "note" }],
           sections: [{ id: "journals", title: "Journals in this batch", content: <BatchDetail key={batch.id}
-            batch={batch} departments={departments} canPost={member.role !== "preparer" && member.uid !== batch.created_by}
+            batch={batch} departments={departments} canReview={(member.role === "reviewer" || member.role === "controller") && member.uid !== batch.created_by
+              && (!member.locked_through || batch.first_date > member.locked_through)}
             load={load} money={amount} refresh={refresh} /> }],
         },
       })),

@@ -6,7 +6,7 @@ import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listInvoiceDrafts, listOpenItems, listSuppliers, recordAchBatch, recordSettlement, updateInvoiceDraft } from "@/server/open-items";
 import { allocateCustomerReceipt, createCustomerReceipt, receivablesTieOut } from "@/server/customer-receipts";
 import { financialStatements } from "@/server/statements";
-import { batchDetail, importBatch, listBatches, postBatch } from "@/server/journal-batches";
+import { batchDetail, importBatch, listBatches, postBatch, rejectBatch } from "@/server/journal-batches";
 import { taxReport, vendorReport } from "@/server/jurisdictions/us";
 import { listAttachments } from "@/server/attachments";
 import { db } from "@/server/db";
@@ -173,6 +173,7 @@ export function POST(request: Request, context: Context) {
     if (action === "settlement") return response(await recordSettlement(member, body), 201);
     if (action === "batch-import") return response(await importBatch(member, body), 201);
     if (action === "batch-post") return response(await postBatch(member, body.id));
+    if (action === "batch-reject") return response(await rejectBatch(member, body.id));
     if (action === "bank-rule") return response(await saveBankRule(member, body));
     if (action === "bank-import-preview") return response(await previewStatement(member, body));
     if (action === "bank-import") return response(await importStatement(member, body), 201);
