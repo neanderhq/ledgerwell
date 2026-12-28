@@ -1,6 +1,6 @@
 import { bankRulePreview, bankRules, saveBankRule } from "@/server/bank-rules";
 import { cancelInvitation, inviteMember, requestEmailLink, setMemberAccess, setup, signedIn, signInWithLink, signOut } from "@/server/auth";
-import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewStatement, reconcile, statementDetails, updateMatch, voidStatement } from "@/server/banking";
+import { candidates, confirmMatches, importStatement, listStatements, previewMatches, previewReconciliationReview, previewStatement, reconcile, statementDetails, updateMatch, voidStatement } from "@/server/banking";
 import { reconciliationCsv, reconciliationReport } from "@/server/reconciliation-report";
 import { payoutSources } from "@/server/payouts";
 import { createOpenItem, listInvoiceDrafts, listOpenItems, listSuppliers, recordAchBatch, recordSettlement, updateInvoiceDraft } from "@/server/open-items";
@@ -90,8 +90,10 @@ export function GET(request: Request, context: Context) {
     if (action === "bank-rule-preview") return response(await bankRulePreview(member, new URL(request.url).searchParams.get("id")));
     if (action === "bank-match-preview") return response(await previewMatches(member, new URL(request.url).searchParams.get("id")));
     if (action === "statements") return response(await listStatements(member));
+    if (action === "reconciliation-review") return response(await previewReconciliationReview(member, new URL(request.url).searchParams.get("id")));
     if (action === "reconciliation-report" || action === "reconciliation-export") {
-      const report = await reconciliationReport(member, new URL(request.url).searchParams.get("id"));
+      const query = new URL(request.url).searchParams;
+      const report = await reconciliationReport(member, query.get("id"), query.get("view") === "original");
       return action === "reconciliation-export" ? reconciliationCsv(report) : response(report);
     }
     if (action === "payout-sources") return response(await payoutSources(member, new URL(request.url).searchParams));
@@ -178,7 +180,7 @@ export function POST(request: Request, context: Context) {
     if (action === "bank-match") return response(await updateMatch(member, body));
     if (action === "bank-match-confirm") return response(await confirmMatches(member, body));
     if (action === "bank-rule-match") return response(await updateMatch(member, body, true));
-    if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision));
+    if (action === "bank-reconcile") return response(await reconcile(member, body.id, body.matchRevision, body.reviewToken));
     if (action === "bank-void") return response(await voidStatement(member, body));
     if (action === "department") return response(await addDepartment(member, body), 201);
     if (action === "store-location") return response(await addStoreLocation(member, body), 201);

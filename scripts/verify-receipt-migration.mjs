@@ -28,6 +28,10 @@ try {
   assert.ok(billIndex > receiptIndex, "Preserve the applied receipt migration before structured bills");
   const openingIndex = journal.entries.findIndex(entry => entry.tag.endsWith("_opening_balances"));
   assert.ok(openingIndex > billIndex, "Opening balances must follow the structured bill migration.");
+  const reconciliationIndex = journal.entries.findIndex(entry => entry.tag.endsWith("_reconciliation_reapprovals"));
+  const rejectionIndex = journal.entries.findIndex(entry => entry.tag.endsWith("_linked_draft_rejection"));
+  assert.ok(reconciliationIndex > openingIndex && rejectionIndex > reconciliationIndex,
+    "Preserve the applied reconciliation migration before linked draft rejection.");
   const previous = journal.entries.slice(0, receiptIndex);
   await mkdir(join(folder, "meta"));
   await writeFile(join(folder, "meta", "_journal.json"), JSON.stringify({ ...journal, entries: previous }));
@@ -87,8 +91,28 @@ try {
   for (const { tag } of beforeOpening.slice(receiptIndex)) await copyFile(`drizzle/${tag}.sql`, join(folder, `${tag}.sql`));
   await apply(upgraded, folder);
   assert.deepEqual(await history(upgraded), freshHistory.slice(0, openingIndex));
+  const beforeRejection = journal.entries.slice(0, rejectionIndex);
+  await writeFile(join(folder, "meta", "_journal.json"), JSON.stringify({ ...journal, entries: beforeRejection }));
+  for (const { tag } of beforeRejection.slice(openingIndex)) await copyFile(`drizzle/${tag}.sql`, join(folder, `${tag}.sql`));
+  await apply(upgraded, folder);
+  assert.deepEqual(await history(upgraded), freshHistory.slice(0, rejectionIndex));
+  const originalSnapshot = { balance: "4500" };
+  const reapprovedSnapshot = { balance: "5000" };
+  await client.query(
+    "insert into bank_reconciliation_reports (workspace_id,statement_id,snapshot) values ($1,$2,$3)",
+    [workspace, statement, originalSnapshot]);
+  await client.query(
+    "insert into bank_reconciliation_reapprovals (workspace_id,statement_id,approved_by,snapshot) values ($1,$2,'fixture',$3)",
+    [workspace, statement, reapprovedSnapshot]);
+
   await apply(upgraded);
   assert.deepEqual(await history(upgraded), freshHistory);
+  assert.deepEqual((await client.query(
+    `select original.snapshot as original, current_report.snapshot as current, current_report.reapproved
+     from bank_reconciliation_reports original
+     join bank_reconciliation_current_reports current_report using (workspace_id,statement_id)
+     where workspace_id=$1 and statement_id=$2`, [workspace, statement],
+  )).rows, [{ original: originalSnapshot, current: reapprovedSnapshot, reapproved: true }]);
   assert.deepEqual((await client.query(
     "select opening_balance,location_id from journals where workspace_id=$1 and id=$2", [workspace, existingJournal],
   )).rows, [{ opening_balance: false, location_id: location }]);
@@ -112,9 +136,22 @@ try {
   assert.deepEqual((await client.query(
     "select name from store_locations where workspace_id=$1 and id=$2", [workspace, location],
   )).rows, [{ name: "Fictional branch" }]);
+  await client.query("update journals set rejected_at=now() where workspace_id=$1 and id=$2", [workspace, bill]);
+  const replacementBill = randomUUID();
+  await client.query(
+    "insert into journals (workspace_id,id,book_date,memo,created_by) values ($1,$2,'2027-01-06','Corrected fictional bill','fixture')",
+    [workspace, replacementBill]);
+  await client.query(
+    `insert into open_items (workspace_id,id,kind,counterparty,reference,due_on,amount_cents,supplier_id,invoice_on,terms_days)
+     select workspace_id,$3,kind,counterparty,reference,due_on,amount_cents,supplier_id,invoice_on,terms_days
+     from open_items where workspace_id=$1 and id=$2`, [workspace, bill, replacementBill]);
+  assert.deepEqual((await client.query(
+    `select id,rejected_at is not null as rejected from open_items where workspace_id=$1 and reference='BILL-1'
+     order by rejected_at nulls last`, [workspace],
+  )).rows, [{ id: bill, rejected: true }, { id: replacementBill, rejected: false }]);
   await apply(upgraded);
   assert.deepEqual(await history(upgraded), freshHistory);
-  console.log("Receipt, structured bill and opening balance migrations passed on fresh and upgraded schemas.");
+  console.log("Fresh and upgraded migration histories match. Linked draft rejection preserves reconciliation history and releases a rejected bill reference.");
 } finally {
   try {
     await client.query(`drop schema if exists "${fresh}" cascade; drop schema if exists "${upgraded}" cascade`);
